@@ -8,6 +8,9 @@ from do_again.browser.errors import BrowserError, BrowserSubmissionUncertain
 class OneGestureDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.target = cdp.Target("synthetic", "https://chatgpt.com/c/synthetic", "", "ws://127.0.0.1/synthetic")
+        self.before = dict(url=self.target.url, focused=True, users=1, empty=True)
+        self.ready = dict(self.before, empty=False, matches=True)
+        self.waiting = dict(self.before, accepted=False)
 
     def mocks(self):
         from contextlib import ExitStack
@@ -16,7 +19,7 @@ class OneGestureDeliveryTests(unittest.TestCase):
         stack.enter_context(patch.object(browser, "_assistant_snapshot", return_value={"busy": False}))
         stack.enter_context(patch.object(browser, "_context_limit_warning", return_value=""))
         stack.enter_context(patch.object(browser.time, "sleep"))
-        evaluate = stack.enter_context(patch.object(cdp, "evaluate", side_effect=["ready"] + [False]*20))
+        evaluate = stack.enter_context(patch.object(cdp, "evaluate", side_effect=[self.before, self.ready] + [self.waiting]*20))
         insert = stack.enter_context(patch.object(cdp, "insert_text"))
         enter = stack.enter_context(patch.object(cdp, "press_enter"))
         return evaluate, insert, enter
@@ -30,7 +33,7 @@ class OneGestureDeliveryTests(unittest.TestCase):
 
     def test_generic_error_after_gesture_is_uncertain(self):
         evaluate, _, enter = self.mocks()
-        evaluate.side_effect = ["ready", BrowserError("renderer lost")]
+        evaluate.side_effect = [self.before, self.ready, BrowserError("renderer lost")]
         with self.assertRaises(BrowserSubmissionUncertain):
             browser.send_message(self.target, "synthetic", wait_for_response=False)
         enter.assert_called_once()

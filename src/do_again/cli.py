@@ -495,7 +495,9 @@ def verify_project(path: str = ".", *, timeout_seconds: float = 90.0) -> int:
                     "ChatGPT is still generating; no verification request was sent"
                 )
             time.sleep(1.0)
-        send_message(target, prompt, timeout=180.0, wait_for_response=False)
+        from .browser.dispatch import project_route
+        send_message(target, prompt, timeout=180.0, wait_for_response=False,
+                     expected_chat_url=chat_url, required_route=project_route(repo))
 
         control = layout.control_worktree
         deadline = time.monotonic() + timeout_seconds

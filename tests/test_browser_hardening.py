@@ -295,7 +295,7 @@ class BrowserHardeningTests(unittest.TestCase):
     def test_context_limit_after_submission_rolls_over_once(self):
         self.bind()
         new = cdp.Target("new", "https://chatgpt.com/c/new", "", "ws://127.0.0.1/new")
-        with patch.object(browser, "ensure_browser_running", return_value={"port": 9223}), patch.object(browser, "_find_chatgpt_target", return_value=self.target), patch.object(browser, "wait_for_authenticated", return_value=(self.target, {})), patch.object(browser, "_page_contains", return_value=False), patch.object(browser, "_assistant_snapshot", return_value={"busy": False}), patch.object(browser, "_context_limit_warning", side_effect=["", "maximum length"]), patch.object(browser, "_rollover_project_chat", return_value=(new, {})) as rollover, patch.object(browser, "send_message", side_effect=[browser.BrowserError("limit"), {"response": "continued"}]) as send:
+        with patch.object(browser, "ensure_browser_running", return_value={"port": 9223}), patch.object(browser, "_find_chatgpt_target", return_value=self.target), patch.object(browser, "wait_for_authenticated", return_value=(self.target, {})), patch.object(browser, "_page_contains", return_value=False), patch.object(browser, "_assistant_snapshot", return_value={"busy": False}), patch.object(browser, "_context_limit_warning", side_effect=["", "maximum length"]), patch.object(browser, "_rollover_project_chat", return_value=(new, {"chat_url": new.url})) as rollover, patch.object(browser, "send_message", side_effect=[browser.BrowserError("limit"), {"response": "continued"}]) as send:
             self.assertEqual(browser.notify_receipt(self.repo, {"request_id": "req-after"})["response"], "continued")
         rollover.assert_called_once()
         self.assertEqual(send.call_count, 2)
@@ -433,7 +433,8 @@ class BrowserHardeningTests(unittest.TestCase):
         ), patch.object(browser, "send_message", side_effect=send), patch.object(
             browser, "process_archive_queue", return_value={"items": []}
         ), patch.object(cdp, "close_target"):
-            browser._rollover_project_chat(self.repo, record, port=9223, old_target=self.target)
+            successor, _ = browser._rollover_project_chat(self.repo, record, port=9223, old_target=self.target)
+        self.assertEqual(successor.url, "https://chatgpt.com/c/new")
         self.assertNotIn("Reply exactly: DO_AGAIN_PROJECT_READY", captured["prompt"])
         self.assertIn("reply exactly: DO_AGAIN_HANDOFF_READY fixedtoken", captured["prompt"])
 

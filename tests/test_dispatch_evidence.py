@@ -1,0 +1,98 @@
+import hashlib
+import json
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from do_again.browser import cdp, runtime
+from do_again.browser.dispatch import chat_id, project_route
+from do_again.browser.errors import BrowserError, BrowserSubmissionUncertain
+
+
+class DispatchEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.url = "https://chatgpt.com/c/alpha"
+        self.tab = cdp.Target("tab", self.url, "", "offline")
+        self.pin = dict(surface="Chat", model="GPT-6.2", effort="High")
+        self.before = dict(url=self.url, surfaces=["Chat"], controls=["6.2 High"],
+                           focused=True, users=4, empty=True)
+        self.ready = dict(self.before, empty=False, matches=True)
+        self.post = dict(self.before, accepted=True, users=5)
+        self.proof = {}
+        mocks = ExitStack()
+        self.addCleanup(mocks.close)
+        mocks.enter_context(patch.object(runtime, "_assistant_snapshot", return_value={"count": 3}))
+        mocks.enter_context(patch.object(runtime, "_context_limit_warning", return_value=""))
+        mocks.enter_context(patch.object(runtime.time, "sleep"))
+        self.evaluate = mocks.enter_context(patch.object(cdp, "evaluate"))
+        self.insert = mocks.enter_context(patch.object(cdp, "insert_text"))
+        self.enter = mocks.enter_context(patch.object(cdp, "press_enter"))
+
+    def send(self, *states, **kwargs):
+        self.evaluate.side_effect = states
+        return runtime.send_message(self.tab, "test", wait_for_response=False,
+                                    expected_chat_url=self.url, required_route=self.pin,
+                                    evidence=self.proof, **kwargs)
+
+    def test_find_never_selects_a_prefix_query_or_another_project(self):
+        for url in (self.url+"-other", "https://chatgpt.com/?next=/c/alpha",
+                    "https://chatgpt.com/g/example/c/alpha", "https://other.invalid/c/alpha"):
+            with patch.object(cdp, "targets", return_value=[cdp.Target("x", url, "", "")]):
+                self.assertIsNone(runtime._find_chatgpt_target(1, self.url))
+        self.assertEqual(chat_id("https://other.invalid/c/alpha"), "")
+        self.assertEqual(chat_id("https://chatgpt.com/c/local-abc"), "")
+        with patch.object(cdp, "targets", return_value=[self.tab]):
+            self.assertEqual(runtime._find_chatgpt_target(1, self.url+"?foo=1"), self.tab)
+
+    def test_no_typed_prompt_on_redirect_draft_or_unverified_route(self):
+        for delta in [
+            dict(url=self.url+"-other"), dict(empty=False), dict(surfaces=[]),
+            dict(surfaces=["Work"]), dict(surfaces=["Chat", "Work"]),
+            dict(controls=["GPT-6.2 Medium"]), dict(controls=["Latest High"]),
+            dict(controls=["6.2 High", "6.3 High"]), dict(controls=["GPT-6.2 Pro"]),
+            dict(controls=["GPT-6.2"]), dict(controls=["High"]),
+        ]:
+            with self.subTest(delta=delta), self.assertRaises(BrowserError):
+                self.send(dict(self.before, **delta))
+        self.insert.assert_not_called()
+        self.enter.assert_not_called()
+
+    def test_last_moment_drift_prevents_enter(self):
+        for delta in (dict(url=self.url+"-other"), dict(users=5), dict(matches=False),
+                      dict(focused=False), dict(controls=["6.2 Medium"])):
+            with self.subTest(delta=delta), self.assertRaises(BrowserError):
+                self.send(self.before, dict(self.ready, **delta))
+        self.enter.assert_not_called()
+        self.assertEqual(self.proof, {})
+
+    def test_new_exact_user_turn_and_durable_dispatch_hook(self):
+        captured = []
+        result = self.send(self.before, self.ready, self.post,
+                           before_dispatch=lambda: captured.append(self.proof.copy()))
+        self.assertEqual(result["dispatch"], captured[0])
+        self.assertEqual(captured[0]["observed_route"], self.pin)
+        self.assertEqual(captured[0]["prompt_sha256"], hashlib.sha256(b"test").hexdigest())
+        self.assertEqual(captured[0]["chat_url"], self.url)
+        self.enter.assert_called_once_with(self.tab)
+
+    def test_empty_composer_without_a_new_matching_user_turn_is_uncertain(self):
+        for delta in (dict(accepted=False), dict(users=4), dict(url=self.url+"-other"), dict(controls=["6.2 Medium"])):
+            self.enter.reset_mock()
+            with self.subTest(delta=delta), self.assertRaises(BrowserSubmissionUncertain):
+                self.send(self.before, self.ready, *([dict(self.post, **delta)]*20))
+            self.enter.assert_called_once()
+
+    def test_malformed_pin_cannot_silently_fall_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self.assertIsNone(project_route(repo))
+            path = repo / "do-again-chat-route.json"
+            path.write_text(json.dumps(self.pin))
+            self.assertEqual(project_route(repo), self.pin)
+            for invalid in (dict(self.pin, surface="Work"), dict(self.pin, effort="Auto"),
+                            dict(self.pin, activate=True), dict(self.pin, model="Latest")):
+                path.write_text(json.dumps(invalid))
+                with self.assertRaises(BrowserError):
+                    project_route(repo)

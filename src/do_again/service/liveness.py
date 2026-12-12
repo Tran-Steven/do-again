@@ -442,7 +442,10 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         atomic_json(path, value)
         try:
             # This only proves the browser submit step, never consumption.
-            browser.send_message(target, prompt, wait_for_response=False)
+            value["ci_dispatch"] = {}
+            browser.send_message(target, prompt, wait_for_response=False, expected_chat_url=url,
+                                 required_route=browser.project_route(repo), evidence=value["ci_dispatch"],
+                                 before_dispatch=lambda: atomic_json(path, value))
         except Exception as exc:
             # The browser may have clicked before disconnecting. Reconcile
             # the bound conversation; do NOT send again on restart.
@@ -551,7 +554,10 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         value["state"] = "idle_delivery_uncertain"
         atomic_json(path, value)
         try:
-            browser.send_message(target, marker + ": " + prompt, wait_for_response=False)
+            value["idle_dispatch"] = {}
+            browser.send_message(target, marker + ": " + prompt, wait_for_response=False,
+                                 expected_chat_url=url, required_route=browser.project_route(repo),
+                                 evidence=value["idle_dispatch"], before_dispatch=lambda: atomic_json(path, value))
         except Exception as exc:
             value["idle_resume_probe_error"] = type(exc).__name__
             atomic_json(path, value)

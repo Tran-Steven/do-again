@@ -246,6 +246,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
         "schema_version": 1, "request_id": call_id,
         "state": "reserved", "conversation_id": conversation,
         "execution_context_sha256": execution_context,
+        "required_chat_route": runtime.project_route(chat_repo),
         "source_head": head, "goal_sha256": _digest(basis),
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "recorded_at_utc": utc_now().isoformat(),
@@ -256,14 +257,17 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
     else:
         identity_fields = (
             "schema_version", "request_id", "conversation_id", "source_head",
-            "goal_sha256", "prompt_sha256", "dispatch_hook_version", "execution_context_sha256",
+            "goal_sha256", "prompt_sha256", "dispatch_hook_version", "execution_context_sha256", "required_chat_route",
         )
         if any(retry_intent.get(key) != intent_info[key] for key in identity_fields):
             raise OperatorError("planning pre-dispatch retry identity changed")
         intent_info["pre_dispatch_attempts"] = retry_intent["pre_dispatch_attempts"] + 1
         atomic_json(intent, intent_info)
 
+    dispatch = {}
+
     def before_dispatch() -> None:
+        intent_info["dispatch"] = dispatch
         intent_info["state"] = "dispatch_started"
         intent_info["dispatched_at_utc"] = utc_now().isoformat()
         atomic_json(intent, intent_info)
@@ -272,7 +276,8 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
     try:
         result = runtime.send_message(
             target, prompt, timeout=120.0, wait_for_response=True,
-            before_dispatch=before_dispatch)
+            before_dispatch=before_dispatch, expected_chat_url=bound,
+            required_route=intent_info["required_chat_route"], evidence=dispatch)
     except Exception as exc:
         if intent_info["state"] == "reserved" and not isinstance(exc, BrowserSubmissionUncertain):
             intent_info["state"] = "pre_dispatch_failed"

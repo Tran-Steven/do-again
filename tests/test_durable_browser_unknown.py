@@ -31,7 +31,7 @@ class DurableBrowserUncertaintyTests(unittest.TestCase):
         st.enter_context(patch.object(browser, "_find_chatgpt_target", return_value=object()))
         contain = st.enter_context(patch.object(browser, "_page_contains", return_value=False))
         st.enter_context(patch.object(browser, "_assistant_snapshot", return_value={"busy": True, "latest": ""}))
-        def dispatch(repo, receipts, *, before_dispatch):
+        def dispatch(repo, receipts, *, before_dispatch, evidence):
             before_dispatch("https://chatgpt.com/c/bound")
             raise BrowserSubmissionUncertain("unknown after click")
 
@@ -118,7 +118,7 @@ class DurableBrowserUncertaintyTests(unittest.TestCase):
     def test_clicked_without_chat_ack_is_not_considered_delivered(self):
         a=self._enqueue("req-submitted")
         contain,notify=self._mocks()
-        def submit(repo, receipts, *, before_dispatch):
+        def submit(repo, receipts, *, before_dispatch, evidence):
             before_dispatch("https://chatgpt.com/c/bound")
             return {"response": "submitted"}
 
@@ -177,7 +177,11 @@ class DurableBrowserUncertaintyTests(unittest.TestCase):
                     daemon._drain_browser_outbox_locked(self.repo,self.state)
                 ack_send.assert_called_once()
                 self.assertTrue(original.exists())
-                snap["latest"]=token
+                snap.update(latest=token, url="https://chatgpt.com/c/wrong")
+                with self.assertRaises(BrowserSubmissionUncertain):
+                    daemon._drain_browser_outbox_locked(self.repo,self.state)
+                self.assertTrue(original.exists())
+                snap["url"]="https://chatgpt.com/c/bound"
                 self.assertEqual(daemon._drain_browser_outbox_locked(self.repo,self.state),1)
                 self.assertFalse(original.exists())
                 self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())

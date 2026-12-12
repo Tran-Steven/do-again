@@ -174,6 +174,7 @@ def _acknowledge_uncertain_batch(state_dir: Path, paths: list[Path]) -> None:
         atomic_json(state_dir / "browser_deliveries.json", {
             "schema_version": 1,
             "receipts": delivered,
+            "last_dispatch": state.get("dispatch"),
         })
         for path in paths:
             path.unlink(missing_ok=True)
@@ -233,7 +234,8 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
         # to ask the model to acknowledge the durable receipt, not execute.
         if target is not None:
             snapshot = browser_runtime._assistant_snapshot(target)
-            if str(snapshot.get("latest") or "").strip() == ack_token:
+            if (snapshot.get("url") == chat_url
+                    and str(snapshot.get("latest") or "").strip() == ack_token):
                 _acknowledge_uncertain_batch(state_dir, paths)
                 return len(paths)
     elif age >= 300 and target is not None:
@@ -261,7 +263,9 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
                 "The daemon will then independently continue its existing goal."
             )
             try:
-                browser_runtime.send_message(target, prompt, wait_for_response=False)
+                browser_runtime.send_message(target, prompt, wait_for_response=False,
+                                             expected_chat_url=chat_url,
+                                             required_route=browser_runtime.project_route(repo))
             except Exception as exc:
                 state["ack_probe_error"] = type(exc).__name__
                 atomic_json(_uncertain_delivery_path(state_dir), state)
@@ -306,6 +310,8 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
     receipts = [_read_outbox(path) for path in batch_paths]
     ids = [str(r.get("request_id") or "") for r in receipts]
 
+    dispatch = {}
+
     def record_dispatch(chat_url: str) -> None:
         atomic_json(_uncertain_delivery_path(state_dir), {
             "schema_version": 1,
@@ -316,12 +322,13 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
             },
             "batch_marker": "DO_AGAIN_RECEIPTS_READY request_ids=" + ",".join(ids),
             "chat_url": chat_url,
+            "dispatch": dispatch,
             "first_seen_epoch": time.time(),
             "state": "dispatching",
         })
 
     try:
-        outcome = notify_receipts(repo, receipts, before_dispatch=record_dispatch)
+        outcome = notify_receipts(repo, receipts, before_dispatch=record_dispatch, evidence=dispatch)
         if not isinstance(outcome, dict) or outcome.get("response") != "already_delivered":
             # A browser submitted result is just a click, not in-chat proof.
             raise BrowserSubmissionUncertain(

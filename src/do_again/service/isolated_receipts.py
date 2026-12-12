@@ -157,7 +157,11 @@ def _report_with_agent(agent, *, repo: Path, chat_repo: Path,
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "recorded_at_utc": utc_now().isoformat(),
     }
+    required_route = runtime.project_route(chat_repo)
+    if planned.get("required_chat_route") != required_route:
+        raise OperatorError("project Chat route changed since planning")
     _private_exclusive_json(report_path, journal)
+    journal["dispatch"] = {}
 
     def before_dispatch() -> None:
         journal["state"] = "dispatch_started"
@@ -166,7 +170,8 @@ def _report_with_agent(agent, *, repo: Path, chat_repo: Path,
 
     response = runtime.send_message(
         target, prompt, timeout=120.0, wait_for_response=True,
-        before_dispatch=before_dispatch)
+        before_dispatch=before_dispatch, expected_chat_url=bound,
+        required_route=required_route, evidence=journal["dispatch"])
     if runtime._chat_id(str(response.get("chat_url") or "")) != conversation:
         raise OperatorError("receipt acknowledgment came from the wrong conversation")
     try:

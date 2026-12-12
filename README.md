@@ -157,6 +157,24 @@ This deliberately separates three states:
 
 A sent browser message is therefore not treated as proof that a task is complete.
 
+### Binding a project to ordinary Chat
+
+A project may restrict browser delivery with a tracked `do-again-chat-route.json` at the root of its original checkout. A minimal pin looks like this.
+
+```json
+{"surface":"Chat","model":"GPT-6.2","effort":"High"}
+```
+
+The pin grants no permission to launch a browser or service. It checks the existing UI selection. It does not operate the picker. A pinned project requires positive evidence of the selected Chat control and the exact model and effort in visible controls outside message history. Unknown controls, automatic model labels, ambiguity and mismatches stop the send. The private project checkout must contain the pin. A project without this file has no exact model requirement. Browser setup's standalone self-test has no project binding. UI observations cannot attest provider model internals or billing.
+
+Project messages require the intended conversation, an empty focused editor and the exact inserted text before Enter. Acceptance requires a new matching user turn in the same destination. Only a new-chat bootstrap or rollover can acquire a new conversation ID. A changed destination, a missing turn or a timeout after Enter requires reconciliation. Never resend an uncertain turn. The private journal records the prompt digest, target and selection evidence for the isolated planner, its receipt, the successor handoff and receipt batches. The bounded rollover packet uses the same request order as the watchdog and retains the latest receipts by finish time. A readiness token alone cannot prove the agent retrieved additional context.
+
+### Interrupted isolated work
+
+A single isolated plan runs only its fingerprinted request. If the controller lost the local journal update after publication, it can recover from a request with the same canonical JSON fingerprint under the original ID on the designated remote branch. A dirty or divergent checkout or an absent or changed request prevents recovery. Confirmation reads the remote before any sync that could push local commits. Older records without the new binding evidence require reconciliation. Do not delete a planning journal to force a retry.
+
+Receipt reuse checks the planned conversation and exact receipt digest. Sandbox advancement journals the proposed Git object before updating the private ref. A restart can adopt that exact clean commit after verifying the parent, tree, patch and receipt. A dirty working tree, changed ref or ambiguous earlier interruption remains blocked. Completion of a test cycle, delivery of a message and a model declaration of completion remain separate from product acceptance.
+
 ## Diagnostics
 
 Recent history:

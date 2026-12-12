@@ -15,6 +15,9 @@ from do_again.service import daemon
 class ControllerTimeoutTests(unittest.TestCase):
     def setUp(self):
         self.target = cdp.Target("test-id", "https://chatgpt.com/c/test", "test", "ws://127.0.0.1:9223/devtools/page/test")
+        self.before = dict(url=self.target.url, focused=True, users=1, empty=True)
+        self.ready = dict(self.before, empty=False, matches=True)
+        self.waiting = dict(self.before, accepted=False)
 
     def test_socket_timeout_is_typed_and_websocket_is_closed(self):
         ws = Mock()
@@ -33,7 +36,7 @@ class ControllerTimeoutTests(unittest.TestCase):
         with (
             patch.object(browser, "_assistant_snapshot", return_value={"busy": False}),
             patch.object(browser, "_context_limit_warning", return_value=""),
-            patch.object(cdp, "evaluate", side_effect=["ready", cdp.CdpTimeoutError("CDP Runtime.evaluate response timed out")]) as evaluate,
+            patch.object(cdp, "evaluate", side_effect=[self.before, self.ready, cdp.CdpTimeoutError("CDP Runtime.evaluate response timed out")]) as evaluate,
             patch.object(cdp, "insert_text") as insert,
             patch.object(cdp, "press_enter") as enter,
             patch.object(browser.time, "sleep"),
@@ -42,12 +45,12 @@ class ControllerTimeoutTests(unittest.TestCase):
                 browser.send_message(self.target, "DO_AGAIN_TEST id=unique", wait_for_response=False)
         insert.assert_called_once()
         enter.assert_called_once()
-        self.assertEqual(evaluate.call_count, 2)  # No duplicate click after an uncertain submit.
+        self.assertEqual(evaluate.call_count, 3)  # No duplicate click after an uncertain submit.
 
     def test_former_fallback_click_is_never_attempted(self):
         # The former click fallback is unreachable even when the composer
         # never clears; only the original Enter may have caused an effect.
-        outcomes = ["ready"] + [False] * 20 + [cdp.CdpTimeoutError("CDP Runtime.evaluate response timed out")]
+        outcomes = [self.before, self.ready] + [self.waiting] * 20 + [cdp.CdpTimeoutError("CDP Runtime.evaluate response timed out")]
         with (
             patch.object(browser, "_assistant_snapshot", return_value={"busy": False}),
             patch.object(browser, "_context_limit_warning", return_value=""),
@@ -60,20 +63,20 @@ class ControllerTimeoutTests(unittest.TestCase):
                 browser.send_message(self.target, "DO_AGAIN_TEST id=clicked", wait_for_response=False)
         insert.assert_called_once()
         enter.assert_called_once()
-        self.assertEqual(evaluate.call_count, 21)
+        self.assertEqual(evaluate.call_count, 22)
 
     def test_enter_then_no_send_button_is_uncertain(self):
         with (
             patch.object(browser,"_assistant_snapshot",return_value={"busy":False}),
             patch.object(browser,"_context_limit_warning",return_value=""),
-            patch.object(cdp,"evaluate",side_effect=["ready"]+[False]*20+["no_button"]) as evaluate,
+            patch.object(cdp,"evaluate",side_effect=[self.before, self.ready]+[self.waiting]*20+["no_button"]) as evaluate,
             patch.object(cdp,"insert_text") as insert,
             patch.object(cdp,"press_enter") as enter,
             patch.object(browser.time,"sleep"),
         ):
             with self.assertRaisesRegex(BrowserSubmissionUncertain,"delivery outcome must be reconciled"):
                 browser.send_message(self.target,"DO_AGAIN_RECEIPT_NOT_CONFIRMED",wait_for_response=False)
-        self.assertEqual(evaluate.call_count,21)
+        self.assertEqual(evaluate.call_count,22)
         insert.assert_called_once()
         enter.assert_called_once()
 

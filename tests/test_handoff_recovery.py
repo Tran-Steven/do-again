@@ -66,13 +66,19 @@ class HandoffRecoveryTests(unittest.TestCase):
             side_effect=lambda repo, record, **kwargs: (self.new, self.bind(self.new)),
         ))
         contains = stack.enter_context(patch.object(browser, "_page_contains", return_value=False))
-        stack.enter_context(patch.object(cdp, "evaluate", return_value="ready"))
+        stack.enter_context(patch.object(cdp, "evaluate", side_effect=lambda tab, js, **kw: dict(
+            url=tab.url, users=0, focused=True, empty=kw["user_gesture"], matches=not kw["user_gesture"],
+        )))
         insert = stack.enter_context(patch.object(cdp, "insert_text"))
         stack.enter_context(patch.object(browser.time, "sleep"))
 
         def enter(target):
             intent = daemon._read_uncertain_delivery(self.state)
             self.assertEqual(intent["chat_url"], target.url)
+            self.assertEqual(intent["dispatch"]["target_id"], target.id)
+            self.assertEqual(intent["dispatch"]["chat_url"], target.url)
+            self.assertEqual(intent["dispatch"]["prompt_sha256"],
+                             hashlib.sha256(insert.call_args.args[1].encode()).hexdigest())
             self.assertEqual(intent["request_ids"], [self.receipt["request_id"]])
             self.assertEqual(
                 intent["receipt_fingerprints"][self.receipt["request_id"]],

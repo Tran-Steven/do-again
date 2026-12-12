@@ -316,6 +316,7 @@ class CiGoalLifecycleTests(unittest.TestCase):
             patch.object(liveness.browser, "ensure_browser_running", return_value={"port":9223}),
             patch.object(liveness.browser, "project_record", return_value={"chat_url":"https://chatgpt.com/c/x"}),
             patch.object(liveness.browser, "_find_chatgpt_target", return_value={"id":"target"}),
+            patch.object(liveness.browser, "_page_contains", return_value=False),
             patch.object(liveness.browser, "send_message"),
         ]
         mocks=[p.start() for p in patches]

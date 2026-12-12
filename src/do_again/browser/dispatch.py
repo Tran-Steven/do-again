@@ -1,0 +1,106 @@
+"""Fail closed on an ambiguous project destination, draft, or required UI selection."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+from .errors import BrowserError
+
+
+def chat_id(url: str) -> str:
+    parts = urlsplit(url)
+    if (parts.scheme, parts.netloc) != ("https", "chatgpt.com"):
+        return ""
+    match = re.fullmatch(r"/(?:g/[^/]+/)?c/([A-Za-z0-9_-]+)/?", parts.path)
+    return match[1] if match and not match[1].startswith("local-") else ""
+
+
+def check_destination(expected: str, observed: str, *, after: bool = False) -> None:
+    """New-chat navigation is valid only after the dispatch gesture."""
+    if not expected or not observed:
+        raise BrowserError("missing browser destination evidence")
+    before, live = urlsplit(expected), urlsplit(observed)
+    if (before.scheme, before.netloc) == ("https", "chatgpt.com"):
+        if chat_id(expected):
+            if chat_id(expected) == chat_id(observed) and before.path.rstrip("/") == live.path.rstrip("/"):
+                return
+        elif before.path in {"", "/"}:
+            if (after and chat_id(observed)) or (not after and observed == expected):
+                return
+    elif before.scheme == "http" and before.hostname == "127.0.0.1" and expected == observed:
+        return  # The existing offline browser smoke fixture has no ChatGPT navigation.
+    raise BrowserError("live tab differs from the authorized ChatGPT destination")
+
+
+def project_route(repo: Path) -> dict | None:
+    """A pin can restrict a send. It never enables service, browser or execution access."""
+    path = Path(repo) / "do-again-chat-route.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024:
+        raise BrowserError("unsafe project Chat route pin")
+    try:
+        policy = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise BrowserError("unreadable project Chat route pin") from exc
+    if (not isinstance(policy, dict) or set(policy) != {"surface", "model", "effort"}
+            or policy["surface"] != "Chat"
+            or not isinstance(policy["model"], str)
+            or not re.fullmatch(r"GPT-[0-9]+[.][0-9]+", policy["model"])
+            or policy["effort"] not in ("Low", "Medium", "High", "Extra High")):
+        raise BrowserError("invalid project Chat route pin")
+    return policy
+
+
+def observe_route(state: dict, required: dict | None) -> dict:
+    surfaces = set(state.get("surfaces", []))
+    if surfaces - {"Chat"}:
+        raise BrowserError("another surface is selected instead of ordinary Chat")
+    models, efforts = set(), set()
+    for text in state.get("controls", []):
+        if not isinstance(text, str):
+            raise BrowserError("invalid composer control evidence")
+        if re.search(r"\b(Work|Pro|Codex)\b", text, re.I):
+            raise BrowserError("unexpected composer route")
+        label = " ".join(text.strip().split())
+        if re.search(r"\b(Latest|Auto)\b", label, re.I) and required:
+            raise BrowserError("automatic model selection does not establish the required model")
+        match = re.fullmatch(
+            r"(?:(?:Model|Switch model|Current model)[,: ]+)?(?:GPT[- ]?)?"
+            r"([0-9]+[.][0-9]+)(?:[ ,·-]+(Low|Medium|High|Extra High))?", label, re.I)
+        if match:
+            models.add("GPT-" + match[1])
+            if match[2]:
+                efforts.add(match[2].title())
+        match = re.fullmatch(r"(?:(?:Reasoning effort|Effort)[,: ]+)?(Low|Medium|High|Extra High)", label, re.I)
+        if match:
+            efforts.add(match[1].title())
+    observed = {key: next(iter(values)) if len(values) == 1 else None
+                for key, values in (("surface", surfaces), ("model", models), ("effort", efforts))}
+    if required is not None and observed != required:
+        raise BrowserError("required Chat surface, model and effort were not uniquely verified")
+    return observed
+
+
+# Inspect selected controls outside message history. No text from assistant turns
+# or user messages is searched for route settings. Never change the picker.
+COMPOSER_JS = r"""
+const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+const scoped = selector => Array.from(document.querySelectorAll(selector)).filter(el =>
+  visible(el) && !el.closest('[data-message-author-role],[data-testid^="conversation-turn-"],article,#messages'));
+const preferred = scoped('#prompt-textarea,[data-testid="prompt-textarea"]');
+const editors = preferred.length ? preferred :
+  scoped('textarea[placeholder],div[contenteditable="true"][role="textbox"]');
+const el = editors.length === 1 ? editors[0] : null;
+const value = el ? ('value' in el ? el.value : el.innerText) : null;
+const selected = scoped('[aria-selected="true"],[aria-pressed="true"],[aria-checked="true"]');
+const labels = el => [el.getAttribute('aria-label'), el.innerText].filter(Boolean).map(s => s.trim());
+const surfaces = selected.flatMap(labels).filter(s => /^(Chat|Work|Codex)$/.test(s));
+const controls = scoped('[data-testid="model-switcher-dropdown-button"],button[aria-label*="model" i],button[aria-label*="effort" i],form button[aria-haspopup="menu"],[data-testid="composer"] button[aria-haspopup="menu"]').flatMap(labels);
+const users = messageNodes('user');
+const lastUser = users[users.length-1];
+const latest = lastUser ? (lastUser.innerText || lastUser.textContent || '').replace(/^You said:\s*\n/, '') : '';
+const stop = document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop response"]');
+"""

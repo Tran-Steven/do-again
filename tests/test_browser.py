@@ -434,7 +434,9 @@ class BrowserRuntimeTests(unittest.TestCase):
                     )
                 saved = project_record(repo)
 
-            self.assertEqual(target, new_target)
+            self.assertEqual(target.id, new_target.id)
+            self.assertEqual(target.websocket_url, new_target.websocket_url)
+            self.assertEqual(target.url, updated["chat_url"])
             self.assertEqual(updated["chat_url"], "https://chatgpt.com/c/new")
             self.assertEqual(saved["previous_chat_url"], "https://chatgpt.com/c/old")
             self.assertEqual(saved["rollover_count"], 1)

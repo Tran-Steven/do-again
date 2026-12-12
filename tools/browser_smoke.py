@@ -21,6 +21,9 @@ class Handler(BaseHTTPRequestHandler):
         body = b"<!doctype html><title>Do Again Browser Smoke</title><div>ready</div>"
         if modern or legacy or labeled:
             body = ("""<!doctype html><title>Do Again Browser Smoke</title>
+<button aria-pressed="true">Chat</button>
+<button aria-pressed="false">Work</button>
+<button data-testid="model-switcher-dropdown-button">6.2 High</button>
 <main id="messages"></main>
 <div contenteditable="true" role="textbox" aria-label="Ask ChatGPT" style="width:600px;min-height:30px"></div>
 <button aria-label="Send">Send</button>
@@ -164,7 +167,10 @@ def main() -> int:
                 fixture = cdp.create_target(int(first["port"]), url + variant, background=True)
                 wait_title(cdp, fixture, "Do Again Browser Smoke")
                 prompt = "DO_AGAIN_RECEIPT_READY request_id=smoke state=succeeded. Quoted: maximum length for this conversation."
-                result = send_message(fixture, prompt, timeout=15.0)
+                route = {"surface": "Chat", "model": "GPT-6.2", "effort": "High"}
+                result = send_message(fixture, prompt, timeout=15.0, required_route=route)
+                if result["dispatch"]["observed_route"] != route:
+                    raise RuntimeError("selected route was not bound to the send")
                 if result.get("response") != "DO_AGAIN_BROWSER_OK":
                     raise RuntimeError(f"{variant} composer/response fixture failed: {result!r}")
                 if not _page_contains(fixture, "DO_AGAIN_RECEIPT_READY request_id=smoke state="):
