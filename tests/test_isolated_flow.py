@@ -116,6 +116,76 @@ class IsolatedFullCycleTests(unittest.TestCase):
             }
         return answer
 
+    def test_confirm_remote_publication_after_crash_without_replanning(self):
+        from do_again.core.schema import atomic_json
+        task, git, head, before, chat = self.fixture("Restart")
+        sent, tested = self.browser(chat, self.reply(task, head, before, chat))
+
+        def die_after_push(path, data):
+            if data.get("state") == "published":
+                raise InterruptedError("lost local publication update")
+            atomic_json(path, data)
+
+        with patch("do_again.service.isolated_planner.atomic_json", side_effect=die_after_push):
+            with self.assertRaises(InterruptedError):
+                run_isolated_once(**task)
+        sent.assert_called_once()
+        tested.assert_not_called()
+        with self.assertRaises(OperatorError):
+            run_isolated_once(**dict(task, image="python@sha256:" + "b" * 64))
+        result = run_isolated_once(**task)
+        self.assertTrue(result["planning_reused"])
+        self.assertTrue(result["chatgpt_acknowledged"])
+        tested.assert_called_once()
+        self.assertEqual(sent.call_count, 2)
+        journal = task["state_dir"] / "planning-intents" / (result["request_id"] + ".json")
+        self.assertEqual(len(json.loads(journal.read_text())["recovered_publication_head"]), 40)
+
+    def test_failed_push_cannot_turn_into_a_second_send_or_automatic_publish(self):
+        task, git, head, before, chat = self.fixture("NoPush")
+        sent, tested = self.browser(chat, self.reply(task, head, before, chat))
+        with patch("do_again.core.agent.Agent.publish_json", side_effect=InterruptedError("lost publication")):
+            with self.assertRaises(InterruptedError):
+                run_isolated_once(**task)
+        with self.assertRaises(OperatorError):
+            run_isolated_once(**task)
+        sent.assert_called_once()
+        tested.assert_not_called()
+        git("fetch", "origin", "isolated-control")
+        self.assertEqual(git("rev-parse", "FETCH_HEAD"), head)
+
+    def test_completed_flow_requires_receipt_and_planning_destination_match(self):
+        task, _, head, before, chat = self.fixture("Bind")
+        sent, tested = self.browser(chat, self.reply(task, head, before, chat))
+        result = run_isolated_once(**task)
+        journal = task["state_dir"] / "receipt-reports" / (result["request_id"] + ".json")
+        actual = json.loads(journal.read_text())
+        for field, value in (("receipt_sha256", "0"*64), ("conversation_id", "different")):
+            journal.write_text(json.dumps({**actual, field: value}))
+            with self.assertRaisesRegex(OperatorError, "uncertain"):
+                run_isolated_once(**task)
+        tested.assert_called_once()
+        self.assertEqual(sent.call_count, 2)
+
+    def test_single_plan_never_executes_another_queued_request(self):
+        from do_again.core.agent import Agent
+        task, _, head, before, chat = self.fixture("Scoped")
+        sent, tested = self.browser(chat, self.reply(task, head, before, chat))
+        publish = Agent.publish_json
+        other = "isolated-" + "b"*24
+
+        def append_unrelated(agent, path, value, message):
+            publish(agent, path, value, message)
+            if path.parent.name == "requests":
+                publish(agent, path.with_name(other + ".json"), dict(value, request_id=other), "other")
+
+        with patch.object(Agent, "publish_json", append_unrelated):
+            self.assertEqual(run_isolated_once(**task)["state"], "completed")
+        tested.assert_called_once()
+        self.assertEqual(sent.call_count, 2)
+        receipts = task["control_worktree"] / "automation/do_again/receipts"
+        self.assertFalse((receipts / (other + ".json")).exists())
+
     def test_two_project_fixtures_complete_independent_cycles(self):
         for name in ("Sonary", "jobpipe"):
             with self.subTest(project=name):

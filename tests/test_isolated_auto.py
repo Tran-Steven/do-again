@@ -125,6 +125,30 @@ class BoundedAutoTests(unittest.TestCase):
             return_value=True))
         return sent, tested
 
+    def test_interrupted_advance_recovers_the_exact_commit_then_continues(self):
+        from do_again.core.schema import atomic_json
+        sent, tested = self.browser(self.sender())
+
+        def lose_completed(path, data):
+            if data.get("state") == "completed":
+                raise InterruptedError("committed before local journal")
+            atomic_json(path, data)
+
+        with patch("do_again.service.isolated_sandbox.atomic_json", side_effect=lose_completed):
+            with self.assertRaises(InterruptedError):
+                run_isolated_auto(**self.task)
+        workspace = self.state / "isolated-source"
+        committed = self.git(workspace, "rev-parse", "HEAD")
+        self.assertEqual(sent.call_count, 2)
+        tested.assert_called_once()
+        result = run_isolated_auto(**self.task)
+        self.assertEqual(result["state"], "completed_bounded_cycles")
+        self.assertEqual(result["commits"][0], committed)
+        self.assertEqual(self.git(workspace, "rev-parse", "HEAD^"), committed)
+        self.assertEqual(self.git(self.source, "rev-parse", "HEAD"), self.original_head)
+        self.assertEqual(tested.call_count, 2)
+        self.assertEqual(sent.call_count, 4)
+
     def test_two_consecutive_cycles_advance_only_private_source_and_resume_idempotently(self):
         sent, tested = self.browser(self.sender())
         result = run_isolated_auto(**self.task)

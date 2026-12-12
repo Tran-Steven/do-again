@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
 
 from ..core.schema import OperatorError, atomic_json, utc_now
 from .isolated_cycle import _export, _git
-from .isolated_receipts import _load_verified_receipt
+from .isolated_receipts import _load_verified_receipt, _receipt_digest
 
 
 def _private_state(state_dir: Path) -> None:
@@ -114,9 +113,7 @@ def advance_isolated_sandbox(agent, *, request_id: str) -> dict:
         acknowledged = json.loads(report.read_text(encoding="utf-8"))
     except (ValueError, OSError) as exc:
         raise OperatorError("receipt acknowledgment journal is unreadable") from exc
-    receipt_digest = hashlib.sha256(
-        json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    receipt_digest = _receipt_digest(receipt)
     if (not isinstance(acknowledged, dict)
             or acknowledged.get("state") != "acknowledged"
             or acknowledged.get("request_id") != request_id
@@ -134,12 +131,24 @@ def advance_isolated_sandbox(agent, *, request_id: str) -> dict:
         except (ValueError, OSError) as exc:
             raise OperatorError("isolated advancement journal is unreadable") from exc
         if (not isinstance(previous, dict)
-                or previous.get("state") != "completed"
+                or previous.get("state") not in {"completed", "commit_prepared"}
+                or previous.get("receipt_sha256") != receipt_digest
                 or previous.get("request_id") != request_id
                 or previous.get("source_head") != patch["source_head"]
                 or previous.get("patch_sha256") != patch["patch_sha256"]
                 or previous.get("sandbox_commit") != head):
             raise OperatorError("prior isolated advancement is uncertain or changed")
+        if _git(workspace, "status", "--porcelain", "--untracked-files=all").stdout.strip():
+            raise OperatorError("advanced workspace is dirty")
+        if previous["state"] == "commit_prepared":
+            # The ref already points to the object we journaled. Never apply or
+            # commit again. A different ref, tree, parent or receipt is ambiguous.
+            actual = _git(workspace, "show", "-s", "--format=%P%n%T", "HEAD").stdout.decode().splitlines()
+            if actual != [patch["source_head"], previous.get("sandbox_tree")]:
+                raise OperatorError("advanced commit differs from the journal")
+            previous.update(state="completed", completed_at_utc=utc_now().isoformat(),
+                            recovered_after_ref_update=True)
+            atomic_json(journal, previous)
         return {
             "state": "already_advanced", "request_id": request_id,
             "sandbox_commit": head, "original_repo_unchanged": True,
@@ -174,13 +183,18 @@ def advance_isolated_sandbox(agent, *, request_id: str) -> dict:
     staged = set(_git(workspace, "diff", "--cached", "--name-only").stdout.decode().splitlines())
     if staged != changed:
         raise OperatorError("staged isolated files differ from the tested patch")
-    _git(
+    # Store the object ID durably before changing the private branch. A kill
+    # after the compare-and-swap can then be distinguished from a foreign commit.
+    tree = _git(workspace, "write-tree").stdout.decode().strip()
+    commit = _git(
         workspace, "-c", "user.name=Do Again Sandbox",
         "-c", "user.email=do-again@invalid.example",
-        "commit", "-qm", "Do Again isolated verified change " + request_id)
-    commit = _git(workspace, "rev-parse", "HEAD").stdout.decode().strip()
+        "commit-tree", tree, "-p", head, "-m", "Do Again isolated verified change " + request_id,
+    ).stdout.decode().strip()
+    progress.update(state="commit_prepared", sandbox_tree=tree, sandbox_commit=commit)
+    atomic_json(journal, progress)
+    _git(workspace, "update-ref", "HEAD", commit, head)
     progress["state"] = "completed"
-    progress["sandbox_commit"] = commit
     progress["completed_at_utc"] = utc_now().isoformat()
     atomic_json(journal, progress)
     return {

@@ -16,6 +16,11 @@ _PATCH_RE = re.compile(r"[a-f0-9]{24}[.]patch")
 _TERMINAL = {"succeeded", "failed", "blocked", "error"}
 
 
+def _receipt_digest(receipt: dict) -> str:
+    # Preserve the existing receipt-report serialization, including ASCII escaping.
+    return hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _load_verified_receipt(agent, request_id: str) -> dict | None:
     agent.sync()
     request_file = agent.requests_dir / (request_id + ".json")
@@ -109,6 +114,8 @@ def _report_with_agent(agent, *, repo: Path, chat_repo: Path,
     receipt = _load_verified_receipt(agent, request_id)
     if receipt is None:
         return {"state": "awaiting_receipt", "request_id": request_id, "sent": False}
+    if ("request_fingerprint" in planned and planned["request_fingerprint"] != receipt["request_fingerprint"]):
+        raise OperatorError("receipt differs from the published planning identity")
     record = runtime.project_record(chat_repo)
     bound = str(record.get("chat_url") or "")
     conversation = runtime._chat_id(bound)
@@ -146,9 +153,8 @@ def _report_with_agent(agent, *, repo: Path, chat_repo: Path,
         "request_id": request_id,
         "state": "reserved",
         "conversation_id": conversation,
-        "receipt_sha256": hashlib.sha256(
-            json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest(),
+        "receipt_sha256": _receipt_digest(receipt),
+        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "recorded_at_utc": utc_now().isoformat(),
     }
     _private_exclusive_json(report_path, journal)

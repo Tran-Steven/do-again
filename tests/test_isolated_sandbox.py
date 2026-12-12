@@ -159,6 +159,31 @@ class IsolatedSandboxTests(unittest.TestCase):
         self.assertEqual(twice["state"], "already_advanced")
         self.assertEqual(twice["sandbox_commit"], result["sandbox_commit"])
 
+    def test_crash_after_commit_rejects_foreign_head_and_wrong_tree(self):
+        from do_again.core.schema import atomic_json
+        receipt = self.produce_receipt()
+        self.acknowledge(receipt)
+
+        def lose_completed(path, data):
+            if data.get("state") == "completed":
+                raise InterruptedError("after ref update")
+            atomic_json(path, data)
+
+        with patch("do_again.service.isolated_sandbox.atomic_json", side_effect=lose_completed):
+            with self.assertRaises(InterruptedError):
+                advance_isolated_sandbox(self.agent, request_id=self.request_id)
+        journal = self.state / "isolated-advances" / (self.request_id + ".json")
+        prepared = json.loads(journal.read_text())
+        self.assertEqual(prepared["state"], "commit_prepared")
+        journal.write_text(json.dumps(dict(prepared, sandbox_tree="0"*40)))
+        with self.assertRaisesRegex(OperatorError, "differs"):
+            advance_isolated_sandbox(self.agent, request_id=self.request_id)
+        journal.write_text(json.dumps(prepared))
+        self.git(self.workspace, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "commit", "--allow-empty", "-m", "foreign head")
+        with self.assertRaisesRegex(OperatorError, "uncertain"):
+            advance_isolated_sandbox(self.agent, request_id=self.request_id)
+
     def test_refuses_unacknowledged_receipts(self):
         self.produce_receipt()
         with self.assertRaisesRegex(OperatorError, "has not acknowledged"):

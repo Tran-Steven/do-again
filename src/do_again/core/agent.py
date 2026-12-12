@@ -20,6 +20,7 @@ from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
 from .schema import (
     OperatorError,
+    REQUEST_ID_RE,
     atomic_json,
     read_json,
     parse_utc,
@@ -794,11 +795,17 @@ class Agent:
             close_fds=True,
         )
 
-    def process_path(self, path: Path) -> bool:
+    def process_path(self, path: Path, *, expected_fingerprint: str | None = None) -> bool:
         try:
             raw = read_json(path)
         except Exception as exc:
+            if expected_fingerprint is not None:
+                raise OperatorError("scoped request is unreadable") from exc
             return self.publish_invalid_request(path, exc)
+        if expected_fingerprint is not None and (
+            path.is_symlink() or not isinstance(raw, dict) or request_fingerprint(raw) != expected_fingerprint
+        ):
+            raise OperatorError("scoped request fingerprint mismatch")
         if not isinstance(raw, dict):
             return self.publish_invalid_request(path, "request must be an object")
 
@@ -1021,7 +1028,11 @@ class Agent:
         values.sort()
         return [path for _, _, path in values]
 
-    def run(self, once: bool = False) -> int:
+    def run(self, once: bool = False, *, only_request: tuple[str, str] | None = None) -> int:
+        if only_request is not None and (
+            not once or not REQUEST_ID_RE.fullmatch(only_request[0]) or not only_request[1]
+        ):
+            raise OperatorError("scoped execution requires one request identity")
         if isinstance(self.executor, BrokerExecutor):
             from ..supervisor.admission import require_active
             require_active(self.repo)
@@ -1033,6 +1044,11 @@ class Agent:
         while not self.stop_requested:
             try:
                 self.sync()
+                if only_request is not None:
+                    request_id, fingerprint = only_request
+                    self.process_path(self.requests_dir / (request_id + ".json"),
+                                      expected_fingerprint=fingerprint)
+                    return 0
                 did_work = False
                 for path in self.request_paths():
                     if self.stop_requested:

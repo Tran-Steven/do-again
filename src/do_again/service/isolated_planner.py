@@ -16,7 +16,7 @@ import re
 
 from ..browser import runtime
 from ..browser.errors import BrowserSubmissionUncertain
-from ..core.schema import OperatorError, atomic_json, utc_now
+from ..core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 from .isolated_cycle import _git, _path, TEST_COMMANDS
 from .isolated_worker import create_isolated_worker
 
@@ -25,6 +25,13 @@ def _digest(value: object) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     ).hexdigest()
+
+
+def _execution_context(control: Path, branch: str, image: str, chat_repo: Path) -> str:
+    return _digest({
+        "control": str(Path(control).resolve()), "branch": branch,
+        "image": image, "chat_repo": str(Path(chat_repo).resolve()),
+    })
 
 
 def _pre_dispatch_retry_attempts(record: object) -> int | None:
@@ -159,11 +166,12 @@ def plan_isolated_request(*, repo: Path, control_worktree: Path, state_dir: Path
     with runtime._file_lock(agent.state_dir / "isolated-planner.lock", timeout=5.0):
         return _plan_with_agent(
             agent, repo=repo, branch=branch, goal=goal,
+            execution_context=_execution_context(control_worktree, branch, image, chat_repo or repo),
             files=files, test_command=test_command,
             chat_repo=Path(chat_repo).resolve() if chat_repo is not None else repo)
 
 
-def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
+def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_context: str,
                      files: list[str], test_command: list[str],
                      chat_repo: Path) -> dict:
     head, context = _read_source(repo, files)
@@ -237,6 +245,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
     intent_info = {
         "schema_version": 1, "request_id": call_id,
         "state": "reserved", "conversation_id": conversation,
+        "execution_context_sha256": execution_context,
         "source_head": head, "goal_sha256": _digest(basis),
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "recorded_at_utc": utc_now().isoformat(),
@@ -247,7 +256,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
     else:
         identity_fields = (
             "schema_version", "request_id", "conversation_id", "source_head",
-            "goal_sha256", "prompt_sha256", "dispatch_hook_version",
+            "goal_sha256", "prompt_sha256", "dispatch_hook_version", "execution_context_sha256",
         )
         if any(retry_intent.get(key) != intent_info[key] for key in identity_fields):
             raise OperatorError("planning pre-dispatch retry identity changed")
@@ -287,9 +296,6 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
             "application_submissions": False, "production_deployed": False,
             "executed": False,
         }
-    intent_info["state"] = "reply_received"
-    atomic_json(intent, intent_info)
-
     now = utc_now()
     request = {
         "schema_version": 1, "request_id": call_id, "operation": "isolated_patch",
@@ -298,6 +304,10 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
         "args": {"manifest": manifest}, "expected": {},
         "limits": {"timeout_seconds": 300},
     }
+    # Persist identity before Git. Recovery may adopt only this exact remote object.
+    intent_info["state"] = "reply_received"
+    intent_info["request_fingerprint"] = request_fingerprint(request)
+    atomic_json(intent, intent_info)
     # A failure to push is uncertain. Never automatically reissue the model
     # call or create another request ID to hide an ambiguous Git publication.
     agent.publish_json(
