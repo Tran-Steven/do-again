@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import signal
@@ -124,7 +125,9 @@ def main() -> int:
         os.environ["DO_AGAIN_HOME"] = str(Path(tmp) / "home")
 
         from do_again.browser import cdp
+        from do_again.browser.errors import BrowserError
         from do_again.browser.runtime import (
+            _answer_state,
             _context_limit_warning,
             _page_contains,
             activate_project,
@@ -173,10 +176,20 @@ def main() -> int:
                     raise RuntimeError("selected route was not bound to the send")
                 if result.get("response") != "DO_AGAIN_BROWSER_OK":
                     raise RuntimeError(f"{variant} composer/response fixture failed: {result!r}")
+                if (result["dispatch"].get("accepted_user_turns") != 1 or
+                        result["dispatch"].get("reply_sha256") != hashlib.sha256(b"DO_AGAIN_BROWSER_OK").hexdigest()):
+                    raise RuntimeError(f"{variant} reply binding failed")
                 if not _page_contains(fixture, "DO_AGAIN_RECEIPT_READY request_id=smoke state="):
                     raise RuntimeError(f"{variant} receipt acknowledgement was not detected")
                 if _page_contains(fixture, "request_id=not-posted state="):
                     raise RuntimeError(f"{variant} reported an unposted receipt")
+                cdp.evaluate(fixture, "addMessage('user', 'another turn'); addMessage('assistant', 'unrelated')")
+                try:
+                    _answer_state(fixture, prompt, 1)
+                except BrowserError:
+                    pass
+                else:
+                    raise RuntimeError(f"{variant} accepted a reply to a later user")
                 if _context_limit_warning(fixture):
                     raise RuntimeError(f"{variant} quoted limit text caused a false rollover")
                 cdp.evaluate(fixture, "const alert = document.createElement('div'); alert.setAttribute('role','alert'); alert.textContent='maximum length for this conversation'; document.body.append(alert)")

@@ -84,6 +84,32 @@ class DispatchEvidenceTests(unittest.TestCase):
                 self.send(self.before, self.ready, *([dict(self.post, **delta)]*20))
             self.enter.assert_called_once()
 
+    def _wait_for_answer(self, **delta):
+        # The original URL and assistant count alone look valid after a concurrent send.
+        answer = dict(self.post, count=4, following=1, latest="bound reply", busy=False)
+        self.evaluate.side_effect = [self.before, self.ready, self.post, answer, {**answer, **delta}]
+        with patch.object(runtime, "_assistant_snapshot",
+                          side_effect=[{"count": 3}, answer, answer]):
+            return runtime.send_message(self.tab, "test", expected_chat_url=self.url,
+                                        required_route=self.pin, evidence=self.proof)
+
+    def test_turn_or_route_drift_while_waiting_makes_acceptance_uncertain(self):
+        for delta in (dict(users=6), dict(accepted=False), dict(controls=["6.2 Medium"]),
+                      dict(surfaces=["Work"]), dict(following=2), dict(count=5)):
+            self.enter.reset_mock()
+            with self.subTest(delta=delta), self.assertRaises(BrowserSubmissionUncertain):
+                self._wait_for_answer(**delta)
+            self.enter.assert_called_once()
+            self.assertNotIn("reply_sha256", self.proof)
+
+    def test_stable_answer_is_bound_to_the_same_posted_user_turn(self):
+        result = self._wait_for_answer()
+        self.assertEqual(result["response"], "bound reply")
+        self.assertEqual(self.proof["reply_sha256"], hashlib.sha256(b"bound reply").hexdigest())
+        self.assertEqual(result["dispatch"]["accepted_user_turns"], 5)
+        self.assertNotIn("bound reply", str(self.proof))
+        self.enter.assert_called_once()
+
     def test_malformed_pin_cannot_silently_fall_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

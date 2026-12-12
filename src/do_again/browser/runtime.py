@@ -826,6 +826,30 @@ return {url:location.href, surfaces, controls, users:users.length,
     return state
 
 
+def _answer_state(target, text: str, expected_users: int) -> dict:
+    # Observe the user, following answer and selected route in one DOM read.
+    # Never return another turn's answer to a caller waiting on this request.
+    expression = ("(() => {" + _MESSAGE_NODES_JS + COMPOSER_JS
+                  + "const expected = " + json.dumps(text) + ";"
+                  + "const expectedUsers = " + str(expected_users) + ";"
+                  + r"""
+const accepted = !!lastUser && users.length === expectedUsers && latest === expected;
+const assistants = messageNodes('assistant');
+const following = accepted ? assistants.filter(node =>
+    lastUser.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) : [];
+const answer = following.length === 1 ? following[0] : null;
+return {url:location.href, surfaces, controls, users:users.length, accepted,
+        busy:!!(stop && !stop.disabled), count:assistants.length, following:following.length,
+        latest:answer ? (answer.innerText || answer.textContent || '').trim() : ''};
+})()""")
+    state = cdp.evaluate(target, expression, timeout=15.0)
+    if (not isinstance(state, dict) or state.get("accepted") is not True
+            or any(type(state.get(k)) is not int for k in ("count", "users", "following"))
+            or state["users"] != expected_users or state["following"] > 1):
+        raise BrowserError("assistant reply is not bound to the accepted user turn")
+    return state
+
+
 def send_message(
     target: cdp.Target,
     text: str,
@@ -842,6 +866,8 @@ def send_message(
         raise BrowserError("ChatGPT is still generating; retry delivery later")
     if _context_limit_warning(target):
         raise BrowserError("ChatGPT conversation reached its context limit")
+    if wait_for_response and (type(baseline.get("count")) is not int or baseline["count"] < 0):
+        raise BrowserError("assistant history is unavailable before submission")
     expected = target.url if expected_chat_url is None else expected_chat_url
     if expected_chat_url is not None and expected != CHATGPT_URL and not _chat_id(expected):
         raise BrowserError("invalid bound ChatGPT destination")
@@ -892,30 +918,29 @@ def send_message(
             return {"response": "submitted", "chat_url": actual, "dispatch": proof}
 
         deadline = time.monotonic() + timeout
-        last = baseline
-        stable = 0
+        previous = None
         while time.monotonic() < deadline:
             time.sleep(1.0)
-            current = _assistant_snapshot(target)
+            current = _answer_state(target, text, before["users"] + 1)
             check_destination(actual, str(current.get("url") or ""))
             if _context_limit_warning(target):
                 raise BrowserError("ChatGPT conversation reached its context limit")
-            if (
-                int(current.get("count") or 0) > int(baseline.get("count") or 0)
-                and not current.get("busy")
-                and str(current.get("latest") or "").strip()
-            ):
-                if current.get("latest") == last.get("latest"):
-                    stable += 1
-                else:
-                    stable = 0
-                if stable >= 1 and "/c/local-" not in str(current.get("url") or ""):
-                    return {
-                        "dispatch": proof,
-                        "response": str(current.get("latest") or ""),
-                        "chat_url": str(current.get("url") or ""),
-                    }
-            last = current
+            if current["count"] > baseline["count"] + 1:
+                raise BrowserError("multiple new assistant messages after one dispatch")
+            answer = _normalize_assistant_text(current.get("latest"))
+            if (current["count"] != baseline["count"] + 1 or current["following"] != 1
+                    or current.get("busy") is not False or not answer):
+                previous = None
+                continue
+            if observe_route(current, required_route) != route:
+                raise BrowserError("composer route changed while waiting for the reply")
+            if answer == previous:
+                proof.update(accepted_user_turns=current["users"],
+                             reply_sha256=hashlib.sha256(answer.encode()).hexdigest())
+                if evidence is not None:
+                    evidence.update(proof)
+                return {"dispatch": proof, "response": answer, "chat_url": current["url"]}
+            previous = answer
         raise BrowserError("timed out waiting for ChatGPT to finish the browser iteration")
 
     except Exception as exc:
