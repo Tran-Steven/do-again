@@ -173,6 +173,8 @@ Project messages require the intended conversation, an empty focused editor and 
 
 A single isolated plan runs only its fingerprinted request. If the controller lost the local journal update after publication, it can recover from a request with the same canonical JSON fingerprint under the original ID on the designated remote branch. A dirty or divergent checkout or an absent or changed request prevents recovery. Confirmation reads the remote before any sync that could push local commits. Older records without the new binding evidence require reconciliation. Do not delete a planning journal to force a retry.
 
+A published plan with a pending receipt acknowledgment blocks a different plan. If the browser explicitly refused a receipt before its dispatch hook, a later invocation may try again with the identical request, execution context, receipt, prompt, conversation and route. The private journal allows three attempts total. It never retries on a timer. A crash with a reservation, a missing hook, any ambiguous send or an error after dispatch still requires reconciliation.
+
 Receipt reuse checks the planned conversation and exact receipt digest. Sandbox advancement journals the proposed Git object before updating the private ref. A restart can adopt that exact clean commit after verifying the parent, tree, patch and receipt. A dirty working tree, changed ref or ambiguous earlier interruption remains blocked. Completion of a test cycle, delivery of a message and a model declaration of completion remain separate from product acceptance.
 
 ## Diagnostics

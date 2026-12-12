@@ -27,6 +27,31 @@ def _digest(value: object) -> str:
     ).hexdigest()
 
 
+def _receipt_digest(receipt: dict) -> str:
+    # Preserve the existing receipt-report serialization, including ASCII escaping.
+    return hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _require_prior_ack(agent, previous: dict) -> None:
+    request_id = previous["request_id"]
+    path = agent.state_dir / "receipt-reports" / (request_id + ".json")
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise OperatorError("previous isolated receipt awaits acknowledgment")
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise OperatorError("unreadable prior receipt acknowledgment") from exc
+    receipt = agent.receipt_payload(request_id)
+    if (not isinstance(entry, dict) or not isinstance(receipt, dict)
+            or not previous.get("request_fingerprint")
+            or receipt.get("request_fingerprint") != previous["request_fingerprint"]
+            or entry.get("state") != "acknowledged"
+            or entry.get("conversation_id") != previous.get("conversation_id")
+            or entry.get("request_id") != request_id
+            or entry.get("receipt_sha256") != _receipt_digest(receipt)):
+        raise OperatorError("previous isolated receipt is unacknowledged or changed")
+
+
 def _execution_context(control: Path, branch: str, image: str, chat_repo: Path) -> str:
     return _digest({
         "control": str(Path(control).resolve()), "branch": branch,
@@ -191,6 +216,9 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
                 previous = json.loads(file.read_text())
             except (OSError, ValueError) as exc:
                 raise OperatorError("unreadable prior planning intent") from exc
+            if (file.is_symlink() or not isinstance(previous, dict)
+                    or previous.get("request_id") != file.stem):
+                raise OperatorError("invalid prior planning identity")
             state = previous.get("state")
             if state == "pre_dispatch_failed":
                 attempts = _pre_dispatch_retry_attempts(previous)
@@ -207,6 +235,8 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
                 agent.sync()
                 if not agent.receipt_exists(str(previous.get("request_id") or "")):
                     raise OperatorError("previous isolated plan is still awaiting its execution receipt")
+                if previous["request_id"] != call_id:
+                    _require_prior_ack(agent, previous)
     intent = intent_dir / (call_id + ".json")
     if intent.is_symlink() or (intent.exists() and retry_intent is None):
         raise OperatorError("same planning request already attempted; no duplicate send")

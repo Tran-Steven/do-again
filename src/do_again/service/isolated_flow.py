@@ -136,17 +136,19 @@ def run_isolated_once(*, repo: Path, control_worktree: Path,
         except (ValueError, OSError) as exc:
             raise OperatorError("existing receipt acknowledgment is unreadable") from exc
         if (not isinstance(record, dict)
-                or record.get("state") != "acknowledged"
                 or record.get("request_id") != request_id
                 or record.get("conversation_id") != planned["conversation_id"]
                 or record.get("receipt_sha256") != _receipt_digest(receipt)):
             raise OperatorError("previous receipt delivery outcome is uncertain")
-        return {
-            "state": "completed" if receipt["state"] == "succeeded" else "failed",
-            "request_id": request_id, "receipt_state": receipt["state"],
-            "planning_reused": True, "chatgpt_acknowledged": True,
-            "production_deployed": False, "automatic_merge": False,
-        }
+        if record.get("state") == "acknowledged":
+            return {
+                "state": "completed" if receipt["state"] == "succeeded" else "failed",
+                "request_id": request_id, "receipt_state": receipt["state"],
+                "planning_reused": True, "chatgpt_acknowledged": True,
+                "production_deployed": False, "automatic_merge": False,
+            }
+        if _pre_dispatch_retry_attempts(record) is None:
+            raise OperatorError("previous receipt delivery outcome is uncertain")
     feedback = report_isolated_receipt(
         repo=repo, control_worktree=control_worktree,
         state_dir=state_dir, branch=branch, image=image,

@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain
 from do_again.core.schema import OperatorError, request_fingerprint
+from do_again.service.isolated_planner import _execution_context
 from do_again.service.isolated_receipts import report_isolated_receipt
 
 
@@ -67,6 +68,9 @@ class ReceiptDeliveryTests(unittest.TestCase):
         intents.mkdir()
         (intents / (self.rid + ".json")).write_text(json.dumps({
             "state": "published",
+            "execution_context_sha256": _execution_context(
+                self.control, "isolated-control", "python@sha256:" + "d" * 64, self.repo),
+            "request_fingerprint": request_fingerprint(self.request),
             "request_id": self.rid,
             "conversation_id": runtime._chat_id(self.chat),
             "source_head": self.head,
@@ -159,6 +163,44 @@ class ReceiptDeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(OperatorError, "digest mismatch"):
             report_isolated_receipt(**self.task)
         send.assert_not_called()
+
+    def test_confirmed_pre_dispatch_limit_and_unchanged_receipt_required(self):
+        from do_again.browser.errors import BrowserError
+        send, _ = self.mocks(BrowserError("not ready"))
+        with self.assertRaises(BrowserError):
+            report_isolated_receipt(**self.task)
+        self.receipt["extra"] = "different"
+        with self.assertRaisesRegex(OperatorError, "changed"):
+            report_isolated_receipt(**self.task)
+        send.assert_called_once()
+        del self.receipt["extra"]
+        for _ in range(2):
+            with self.assertRaises(BrowserError):
+                report_isolated_receipt(**self.task)
+        with self.assertRaisesRegex(OperatorError, "exhausted"):
+            report_isolated_receipt(**self.task)
+        self.assertEqual(send.call_count, 3)
+
+    def test_legacy_plan_or_changed_execution_context_cannot_send(self):
+        send, tab = self.mocks(Mock())
+        with self.assertRaisesRegex(OperatorError, "execution binding"):
+            report_isolated_receipt(**dict(self.task, image="python@sha256:" + "e" * 64))
+        intent = self.state / "planning-intents" / (self.rid + ".json")
+        planned = json.loads(intent.read_text())
+        del planned["request_fingerprint"]
+        intent.write_text(json.dumps(planned))
+        with self.assertRaisesRegex(OperatorError, "execution binding"):
+            report_isolated_receipt(**self.task)
+        send.assert_not_called()
+        tab.assert_not_called()
+
+    def test_missing_hook_uncertainty_stays_blocked(self):
+        send, _ = self.mocks(BrowserSubmissionUncertain("lost browser"))
+        with self.assertRaises(BrowserSubmissionUncertain):
+            report_isolated_receipt(**self.task)
+        with self.assertRaisesRegex(OperatorError, "uncertain"):
+            report_isolated_receipt(**self.task)
+        send.assert_called_once()
 
     def test_uncertain_send_cannot_be_replayed(self):
         def uncertain(target, message, *, before_dispatch, **kwargs):

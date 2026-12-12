@@ -116,6 +116,33 @@ class IsolatedFullCycleTests(unittest.TestCase):
             }
         return answer
 
+    def test_busy_before_receipt_gesture_reuses_execution_and_cannot_skip_to_new_goal(self):
+        from do_again.browser.errors import BrowserError
+        task, _, head, before, chat = self.fixture("Busy")
+        respond = self.reply(task, head, before, chat)
+        accepted = []
+
+        def refuse_once(target, message, **kwargs):
+            if "receipt_state" in json.loads(message) and sent.call_count == 2:
+                raise BrowserError("composer busy before dispatch")
+            accepted.append(json.loads(message))
+            return respond(target, message, **kwargs)
+
+        sent, tested = self.browser(chat, refuse_once)
+        with self.assertRaises(BrowserError):
+            run_isolated_once(**task)
+        tested.assert_called_once()
+        with self.assertRaises(OperatorError):
+            run_isolated_once(**dict(task, goal="Another goal"))
+        self.assertEqual(sent.call_count, 2)
+        result = run_isolated_once(**task)
+        self.assertTrue(result["planning_reused"])
+        self.assertTrue(result["chatgpt_acknowledged"])
+        self.assertEqual(run_isolated_once(**task)["state"], "completed")
+        self.assertEqual([x.get("receipt_state") for x in accepted], [None, "succeeded"])
+        self.assertEqual(sent.call_count, 3)
+        tested.assert_called_once()
+
     def test_confirm_remote_publication_after_crash_without_replanning(self):
         from do_again.core.schema import atomic_json
         task, git, head, before, chat = self.fixture("Restart")
