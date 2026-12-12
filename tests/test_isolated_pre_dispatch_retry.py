@@ -102,6 +102,40 @@ class IsolatedPreDispatchRetryTests(unittest.TestCase):
             plan_isolated_request(**self.fixture.task)
         sender.assert_called_once()
 
+    def test_lost_hook_cannot_turn_an_unproven_result_into_completion(self):
+        def unbound(target, prompt, **kwargs):
+            return {"chat_url": self.fixture.bound, "response": json.dumps({
+                "call_id": json.loads(prompt)["call_id"], "status": "goal_complete"})}
+
+        sender, _ = self.fixture.mocks(unbound)
+        with self.assertRaisesRegex(OperatorError, "dispatch boundary"):
+            plan_isolated_request(**self.fixture.task)
+        self.assertEqual(self._intent()[1]["state"], "reserved")
+        with self.assertRaisesRegex(OperatorError, "uncertain"):
+            plan_isolated_request(**self.fixture.task)
+        sender.assert_called_once()
+
+    def test_unclassified_failure_does_not_authorize_another_send(self):
+        sender, _ = self.fixture.mocks(OSError("unknown boundary"))
+        with self.assertRaises(OSError):
+            plan_isolated_request(**self.fixture.task)
+        with self.assertRaisesRegex(OperatorError, "uncertain"):
+            plan_isolated_request(**self.fixture.task)
+        sender.assert_called_once()
+
+    def test_pre_dispatch_retry_rejects_contradictory_saved_evidence(self):
+        sender, _ = self.fixture.mocks(runtime.BrowserError("busy"))
+        with self.assertRaises(runtime.BrowserError):
+            plan_isolated_request(**self.fixture.task)
+        path, record = self._intent()
+        for delta in ({"dispatch": {"target_id": "possible-send"}},
+                      {"response_sha256": "a"*64}, {"pre_dispatch_error": "OSError"},
+                      {"dispatch_hook_version": True}):
+            path.write_text(json.dumps({**record, **delta}))
+            with self.subTest(delta=delta), self.assertRaisesRegex(OperatorError, "uncertain"):
+                plan_isolated_request(**self.fixture.task)
+        sender.assert_called_once()
+
     def test_pre_dispatch_retry_cannot_switch_conversations(self):
         sender, _ = self.fixture.mocks(runtime.send_message)
         with patch.object(runtime, "_assistant_snapshot", return_value={"busy": True}):

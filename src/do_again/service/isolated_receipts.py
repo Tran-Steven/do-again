@@ -85,7 +85,7 @@ def report_isolated_receipt(*, repo: Path, control_worktree: Path,
 
 def _report_with_agent(agent, *, chat_repo: Path, request_id: str, context: str) -> dict:
     intent = agent.state_dir / "planning-intents" / (request_id + ".json")
-    if not intent.is_file() or intent.is_symlink():
+    if intent.parent.is_symlink() or not intent.is_file() or intent.is_symlink():
         raise OperatorError("receipt has no durable ChatGPT planning identity")
     try:
         planned = json.loads(intent.read_text(encoding="utf-8"))

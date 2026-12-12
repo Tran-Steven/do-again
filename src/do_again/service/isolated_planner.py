@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 
 from ..browser import runtime
-from ..browser.errors import BrowserSubmissionUncertain
+from ..browser.errors import BrowserError, BrowserSubmissionUncertain
 from ..core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 from .isolated_cycle import _git, _path, TEST_COMMANDS
 from .isolated_worker import create_isolated_worker
@@ -32,6 +32,23 @@ def _receipt_digest(receipt: dict) -> str:
     return hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _ack_matches_plan(entry: dict, planned: dict, receipt: dict) -> bool:
+    # A valid digest alone does not bind the acknowledgment to this dispatch.
+    return (
+        isinstance(entry, dict) and isinstance(receipt, dict)
+        and entry.get("state") == "acknowledged"
+        and bool(entry.get("dispatched_at_utc")) and bool(entry.get("acknowledged_at_utc"))
+        and bool(planned.get("conversation_id")) and bool(planned.get("request_fingerprint"))
+        and bool(planned.get("execution_context_sha256"))
+        and all(key in entry and key in planned and entry[key] == planned[key] for key in (
+            "request_id", "request_fingerprint", "conversation_id",
+            "execution_context_sha256", "required_chat_route"))
+        and receipt.get("request_id") == planned["request_id"]
+        and receipt.get("request_fingerprint") == planned["request_fingerprint"]
+        and entry.get("receipt_sha256") == _receipt_digest(receipt)
+    )
+
+
 def _require_prior_ack(agent, previous: dict) -> None:
     request_id = previous["request_id"]
     path = agent.state_dir / "receipt-reports" / (request_id + ".json")
@@ -42,13 +59,7 @@ def _require_prior_ack(agent, previous: dict) -> None:
     except (OSError, ValueError) as exc:
         raise OperatorError("unreadable prior receipt acknowledgment") from exc
     receipt = agent.receipt_payload(request_id)
-    if (not isinstance(entry, dict) or not isinstance(receipt, dict)
-            or not previous.get("request_fingerprint")
-            or receipt.get("request_fingerprint") != previous["request_fingerprint"]
-            or entry.get("state") != "acknowledged"
-            or entry.get("conversation_id") != previous.get("conversation_id")
-            or entry.get("request_id") != request_id
-            or entry.get("receipt_sha256") != _receipt_digest(receipt)):
+    if not _ack_matches_plan(entry, previous, receipt):
         raise OperatorError("previous isolated receipt is unacknowledged or changed")
 
 
@@ -63,10 +74,13 @@ def _pre_dispatch_retry_attempts(record: object) -> int | None:
     if not isinstance(record, dict):
         return None
     attempts = record.get("pre_dispatch_attempts")
-    if (record.get("schema_version") != 1
+    if (type(record.get("schema_version")) is not int or record["schema_version"] != 1
             or record.get("state") != "pre_dispatch_failed"
-            or record.get("dispatch_hook_version") != 1
-            or "dispatched_at_utc" in record
+            or type(record.get("dispatch_hook_version")) is not int or record["dispatch_hook_version"] != 1
+            or record.get("pre_dispatch_error") not in ("BrowserError", "BrowserAuthRequired")
+            or record.get("dispatch", {}) != {}
+            or any(key in record for key in ("dispatched_at_utc", "response_sha256",
+                                             "acknowledged_at_utc", "completed_at_utc"))
             or type(attempts) is not int
             or not 1 <= attempts <= 3):
         return None
@@ -208,6 +222,8 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
     call_id = "isolated-" + _digest(basis)[:24]
     intent_dir = agent.state_dir / "planning-intents"
     retry_intent = None
+    if intent_dir.is_symlink():
+        raise OperatorError("unsafe planning directory")
     if intent_dir.exists():
         # A previous request with an unknown send/publish outcome cannot be
         # bypassed by changing the user's goal text.
@@ -308,12 +324,15 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
             target, prompt, timeout=120.0, wait_for_response=True,
             before_dispatch=before_dispatch, expected_chat_url=bound,
             required_route=intent_info["required_chat_route"], evidence=dispatch)
-    except Exception as exc:
-        if intent_info["state"] == "reserved" and not isinstance(exc, BrowserSubmissionUncertain):
+    except BrowserError as exc:
+        if (intent_info["state"] == "reserved" and not dispatch
+                and not isinstance(exc, BrowserSubmissionUncertain)):
             intent_info["state"] = "pre_dispatch_failed"
             intent_info["pre_dispatch_error"] = type(exc).__name__
             atomic_json(intent, intent_info)
         raise
+    if intent_info["state"] != "dispatch_started":
+        raise OperatorError("planner response lacks the dispatch boundary")
     if runtime._chat_id(str(result.get("chat_url") or "")) != conversation:
         raise OperatorError("ChatGPT answered in another conversation")
     manifest = _validate_plan(

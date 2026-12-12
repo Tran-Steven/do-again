@@ -187,10 +187,15 @@ class IsolatedFullCycleTests(unittest.TestCase):
         result = run_isolated_once(**task)
         journal = task["state_dir"] / "receipt-reports" / (result["request_id"] + ".json")
         actual = json.loads(journal.read_text())
-        for field, value in (("receipt_sha256", "0"*64), ("conversation_id", "different")):
+        for field, value in (("receipt_sha256", "0"*64), ("conversation_id", "different"),
+                             ("request_fingerprint", "1"*64), ("execution_context_sha256", "2"*64),
+                             ("required_chat_route", {"surface": "Work"}), ("dispatched_at_utc", None)):
             journal.write_text(json.dumps({**actual, field: value}))
             with self.assertRaisesRegex(OperatorError, "uncertain"):
                 run_isolated_once(**task)
+        # The same inconsistent journal must not permit a new goal to skip recovery.
+        with self.assertRaisesRegex(OperatorError, "unacknowledged"):
+            run_isolated_once(**dict(task, goal="another task"))
         tested.assert_called_once()
         self.assertEqual(sent.call_count, 2)
 

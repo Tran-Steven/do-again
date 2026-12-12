@@ -6,7 +6,10 @@ from pathlib import Path
 from ..browser import runtime
 from ..core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 from .isolated_cycle import TEST_COMMANDS, _git
-from .isolated_planner import _digest, _execution_context, _pre_dispatch_retry_attempts, _read_source, plan_isolated_request
+from .isolated_planner import (
+    _ack_matches_plan, _digest, _execution_context, _pre_dispatch_retry_attempts,
+    _read_source, plan_isolated_request,
+)
 from .isolated_receipts import _load_verified_receipt, _receipt_digest, report_isolated_receipt
 from .isolated_worker import create_isolated_worker
 
@@ -29,7 +32,7 @@ def _published_identity(*, repo: Path, state_dir: Path, goal: str, context: str,
     journal = state_dir / "planning-intents" / (request_id + ".json")
     if not journal.exists() and not journal.is_symlink():
         return None
-    if journal.is_symlink() or not journal.is_file():
+    if journal.parent.is_symlink() or journal.is_symlink() or not journal.is_file():
         raise OperatorError("existing planning identity is not an ordinary file")
     try:
         record = json.loads(journal.read_text(encoding="utf-8"))
@@ -128,6 +131,8 @@ def run_isolated_once(*, repo: Path, control_worktree: Path,
     if receipt["request_fingerprint"] != planned["request_fingerprint"]:
         raise OperatorError("receipt differs from the reserved response")
     acknowledged = agent.state_dir / "receipt-reports" / (request_id + ".json")
+    if acknowledged.parent.is_symlink():
+        raise OperatorError("unsafe receipt-report directory")
     if acknowledged.exists() or acknowledged.is_symlink():
         if acknowledged.is_symlink() or not acknowledged.is_file():
             raise OperatorError("existing receipt acknowledgment is unsafe")
@@ -141,6 +146,8 @@ def run_isolated_once(*, repo: Path, control_worktree: Path,
                 or record.get("receipt_sha256") != _receipt_digest(receipt)):
             raise OperatorError("previous receipt delivery outcome is uncertain")
         if record.get("state") == "acknowledged":
+            if not _ack_matches_plan(record, planned, receipt):
+                raise OperatorError("previous receipt acknowledgment binding is uncertain")
             return {
                 "state": "completed" if receipt["state"] == "succeeded" else "failed",
                 "request_id": request_id, "receipt_state": receipt["state"],
