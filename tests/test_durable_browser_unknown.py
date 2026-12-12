@@ -31,7 +31,11 @@ class DurableBrowserUncertaintyTests(unittest.TestCase):
         st.enter_context(patch.object(browser, "_find_chatgpt_target", return_value=object()))
         contain = st.enter_context(patch.object(browser, "_page_contains", return_value=False))
         st.enter_context(patch.object(browser, "_assistant_snapshot", return_value={"busy": True, "latest": ""}))
-        notify = st.enter_context(patch.object(daemon, "notify_receipts", side_effect=BrowserSubmissionUncertain("unknown after click")))
+        def dispatch(repo, receipts, *, before_dispatch):
+            before_dispatch("https://chatgpt.com/c/bound")
+            raise BrowserSubmissionUncertain("unknown after click")
+
+        notify = st.enter_context(patch.object(daemon, "notify_receipts", side_effect=dispatch))
         return contain, notify
 
     def _enqueue(self, id):
@@ -114,8 +118,11 @@ class DurableBrowserUncertaintyTests(unittest.TestCase):
     def test_clicked_without_chat_ack_is_not_considered_delivered(self):
         a=self._enqueue("req-submitted")
         contain,notify=self._mocks()
-        notify.side_effect=None
-        notify.return_value={"response":"submitted"}
+        def submit(repo, receipts, *, before_dispatch):
+            before_dispatch("https://chatgpt.com/c/bound")
+            return {"response": "submitted"}
+
+        notify.side_effect=submit
         with self.assertRaisesRegex(BrowserSubmissionUncertain,"not yet verified"):
             daemon._drain_browser_outbox_locked(self.repo,self.state)
         self.assertTrue(a.exists())

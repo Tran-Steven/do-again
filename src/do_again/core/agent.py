@@ -544,7 +544,98 @@ class Agent:
         return value if isinstance(value, dict) else None
 
     def write_ledger(self, request_id: str, value: dict[str, Any]) -> None:
+        if (
+            self.receipt_callback is not None
+            and value.get("state") == "terminal"
+            and isinstance(value.get("receipt"), dict)
+            and "receipt_notification" not in value
+        ):
+            value = dict(value)
+            value["receipt_notification"] = {
+                "state": "pending",
+                "request_fingerprint": value.get("request_fingerprint"),
+            }
         atomic_json(self.ledger_path(request_id), value)
+
+    def matching_receipt_ledger(
+        self,
+        request: dict[str, Any],
+        receipt: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        request_id = str(request.get("request_id") or "")
+        try:
+            ledger = self.local_ledger(request_id)
+        except (OSError, json.JSONDecodeError):
+            return None
+        if (
+            ledger is None
+            or ledger.get("state") != "terminal"
+            or receipt.get("request_id") != request_id
+            or ledger.get("receipt") != receipt
+            or not self._request_matches_fingerprint(
+                request, str(ledger.get("request_fingerprint") or "")
+            )
+            or not self._request_matches_fingerprint(
+                request, str(receipt.get("request_fingerprint") or "")
+            )
+        ):
+            return None
+        return ledger
+
+    def recover_receipt_notification(
+        self,
+        request: dict[str, Any],
+        receipt: dict[str, Any],
+    ) -> None:
+        if self.receipt_callback is None:
+            return
+        ledger = self.matching_receipt_ledger(request, receipt)
+        if ledger is None:
+            return
+        if "receipt_notification" in ledger:
+            self.notify_receipt(receipt)
+            return
+        try:
+            progress = read_json(self.state_dir / "operator_progress.json")
+        except (OSError, json.JSONDecodeError):
+            return
+        continuation = request.get("continuation")
+        if (
+            not isinstance(progress, dict)
+            or not isinstance(continuation, dict)
+            or progress.get("request_id") != request.get("request_id")
+            or not self._request_matches_fingerprint(
+                request, str(progress.get("request_fingerprint") or "")
+            )
+            or progress.get("goal_id") != continuation.get("goal_id")
+            or progress.get("goal_state") not in (
+                "in_progress", "waiting_for_execution", "waiting_for_ci"
+            )
+            or not isinstance(progress.get("acknowledged_receipts", []), list)
+            or request.get("request_id") in progress.get("acknowledged_receipts", [])
+        ):
+            return
+        report_path = self.state_dir / "receipt_notification_recovery.json"
+        report = {
+            "schema_version": 1,
+            "state": "blocked_legacy_delivery_unknown",
+            "request_id": request.get("request_id"),
+            "request_fingerprint": ledger.get("request_fingerprint"),
+            "goal_id": progress.get("goal_id"),
+            "reason": (
+                "Published legacy receipt has no durable notification state; "
+                "inspect the bound conversation before continuing the goal"
+            ),
+        }
+        try:
+            previous = read_json(report_path)
+        except (OSError, json.JSONDecodeError):
+            previous = {}
+        if isinstance(previous, dict) and all(
+            previous.get(key) == value for key, value in report.items()
+        ):
+            return
+        atomic_json(report_path, {**report, "recorded_at_utc": utc_now().isoformat()})
 
     def record_operator_progress(
         self,
@@ -648,8 +739,34 @@ class Agent:
     def notify_receipt(self, receipt: dict[str, Any]) -> None:
         if self.receipt_callback is None:
             return
+        request_id = str(receipt.get("request_id") or "")
+        ledger = self.local_ledger(request_id)
+        if (
+            ledger is None
+            or ledger.get("state") != "terminal"
+            or ledger.get("receipt") != receipt
+        ):
+            return
+        notification = ledger.get("receipt_notification")
+        if (
+            not isinstance(notification, dict)
+            or notification.get("state") != "pending"
+            or notification.get("request_fingerprint") != ledger.get("request_fingerprint")
+        ):
+            return
         try:
             self.receipt_callback(receipt)
+            self.write_ledger(
+                request_id,
+                {
+                    **ledger,
+                    "receipt_notification": {
+                        **notification,
+                        "state": "accepted",
+                        "accepted_at_utc": utc_now().isoformat(),
+                    },
+                },
+            )
         except Exception as exc:
             atomic_json(
                 self.state_dir / "receipt_callback_error.json",
@@ -699,6 +816,7 @@ class Agent:
                 existing_receipt.get("request_fingerprint") or ""
             )
             if self._request_matches_fingerprint(raw, existing_fingerprint):
+                self.recover_receipt_notification(raw, existing_receipt)
                 return False
             return self.publish_conflict(
                 request=raw,
@@ -716,6 +834,7 @@ class Agent:
                     existing_receipt.get("request_fingerprint") or ""
                 )
                 if self._request_matches_fingerprint(raw, existing_fingerprint):
+                    self.recover_receipt_notification(raw, existing_receipt)
                     return False
                 return self.publish_conflict(
                     request=raw,
@@ -738,7 +857,16 @@ class Agent:
                 ledger_state = ledger.get("state")
                 stored_receipt = ledger.get("receipt")
                 if ledger_state == "terminal" and isinstance(stored_receipt, dict):
+                    if self.matching_receipt_ledger(raw, stored_receipt) is None:
+                        return self.publish_conflict(
+                            request=raw,
+                            reason="request_id conflicts with stored terminal receipt content",
+                            existing_fingerprint=str(stored_receipt.get("request_fingerprint") or "") or None,
+                        )
+                    if self.receipt_callback is not None and "receipt_notification" not in ledger:
+                        self.write_ledger(request_id, ledger)
                     self.publish_receipt(stored_receipt)
+                    self.notify_receipt(stored_receipt)
                     return True
                 if ledger_state == "started":
                     started_at = str(

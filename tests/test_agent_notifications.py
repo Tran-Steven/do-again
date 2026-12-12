@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from do_again.core.agent import Agent
+from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
+from do_again.service import daemon
+
+
+def git(path: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(path), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+class AgentNotificationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.control = self.root / "control"
+        self.control.mkdir()
+        self.state = self.root / "state"
+        self.policy = self.root / "policy.json"
+        atomic_json(self.policy, {"schema_version": 1, "max_request_ttl_seconds": 3600})
+        git(self.control, "init", "-b", "operator-control")
+        git(self.control, "config", "user.name", "Fixture")
+        git(self.control, "config", "user.email", "fixture@example.invalid")
+        self.remote = self.root / "remote.git"
+        subprocess.run(
+            ["git", "init", "--bare", str(self.remote)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        git(self.control, "remote", "add", "origin", str(self.remote))
+        now = utc_now()
+        self.request = {
+            "schema_version": 1,
+            "request_id": "notification-request-0001",
+            "operation": "status",
+            "issued_at_utc": now.isoformat(),
+            "expires_at_utc": (now + timedelta(minutes=20)).isoformat(),
+            "args": {},
+            "expected": {},
+            "limits": {},
+            "continuation": {
+                "goal_id": "notification-goal-0001",
+                "goal_state": "in_progress",
+                "acknowledged_receipts": [],
+            },
+        }
+        self.path = self.publish_request(self.request)
+        self.executor = Mock()
+        self.executor.execute.return_value = {"result": {"returncode": 0}}
+        self.queue_writes = 0
+        self.callback = Mock(side_effect=self.enqueue)
+        self.agent = self.new_agent()
+
+    def new_agent(self) -> Agent:
+        return Agent(
+            repo=self.repo,
+            control_worktree=self.control,
+            branch="operator-control",
+            policy_path=self.policy,
+            state_dir=self.state,
+            receipt_callback=self.callback,
+            executor=self.executor,
+        )
+
+    def publish_request(self, request: dict) -> Path:
+        path = self.control / "automation/do_again/requests" / f"{request['request_id']}.json"
+        atomic_json(path, request)
+        git(self.control, "add", str(path.relative_to(self.control)))
+        git(self.control, "commit", "-m", f"request {request['request_id']}")
+        git(self.control, "push", "origin", "operator-control")
+        return path
+
+    def remote_receipt(self, request_id: str) -> dict:
+        value = subprocess.run(
+            [
+                "git",
+                f"--git-dir={self.remote}",
+                "show",
+                f"operator-control:automation/do_again/receipts/{request_id}.json",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        return json.loads(value)
+
+    def enqueue(self, receipt: dict) -> None:
+        self.assertEqual(self.remote_receipt(receipt["request_id"]), receipt)
+        ledger = self.read_ledger(receipt["request_id"])
+        self.assertEqual(ledger["receipt_notification"]["state"], "pending")
+        path = self.state / "notification_queue" / f"{receipt['request_id']}.json"
+        if path.exists():
+            self.assertEqual(json.loads(path.read_text()), receipt)
+            return
+        atomic_json(path, receipt)
+        self.queue_writes += 1
+
+    def read_ledger(self, request_id: str | None = None) -> dict:
+        request_id = request_id or self.request["request_id"]
+        return json.loads((self.state / "ledger" / f"{request_id}.json").read_text())
+
+    def terminal_receipt(self, *, request: dict | None = None, legacy: bool = False) -> dict:
+        request = request or self.request
+        receipt = self.agent.make_receipt(
+            request=request,
+            state="succeeded",
+            started_at=request["issued_at_utc"],
+            result={"result": {"returncode": 0}},
+        )
+        ledger = {
+            "state": "terminal",
+            "request_fingerprint": request_fingerprint(request),
+            "receipt": receipt,
+        }
+        if legacy:
+            atomic_json(self.agent.ledger_path(request["request_id"]), ledger)
+        else:
+            self.agent.write_ledger(request["request_id"], ledger)
+        return receipt
+
+    def record_progress(self, request: dict | None = None) -> None:
+        request = request or self.request
+        self.agent.record_operator_progress(
+            request,
+            request_id=request["request_id"],
+            fingerprint=request_fingerprint(request),
+        )
+
+    def test_execution_notifies_only_after_publication_and_marks_acceptance(self):
+        self.assertEqual(self.agent.run(once=True), 0)
+        self.executor.execute.assert_called_once_with(self.request)
+        self.callback.assert_called_once()
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+        self.assertEqual(self.queue_writes, 1)
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.callback.assert_called_once()
+        self.executor.execute.assert_called_once()
+
+    def test_terminal_recovery_publishes_and_notifies_without_execution(self):
+        receipt = self.terminal_receipt()
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.assertEqual(self.remote_receipt(self.request["request_id"]), receipt)
+        self.callback.assert_called_once_with(receipt)
+        self.executor.execute.assert_not_called()
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+
+    def test_failed_push_keeps_notification_pending_until_restart_sync(self):
+        receipt = self.terminal_receipt()
+        original_git = self.agent.git
+
+        def fail_push(*args, **kwargs):
+            if args[0] == "push":
+                return subprocess.CompletedProcess(args, 1, "", "simulated rejection")
+            return original_git(*args, **kwargs)
+
+        with patch.object(self.agent, "git", side_effect=fail_push), patch(
+            "do_again.core.agent.time.sleep"
+        ):
+            with self.assertRaisesRegex(OperatorError, "simulated rejection"):
+                self.agent.process_path(self.path)
+        self.callback.assert_not_called()
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
+        self.assertTrue((self.control / self.agent.receipt_relative(self.request["request_id"])).exists())
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.remote_receipt(self.request["request_id"])
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.callback.assert_called_once_with(receipt)
+        self.executor.execute.assert_not_called()
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+
+    def test_failed_callback_retries_published_receipt_without_execution(self):
+        self.callback.side_effect = OSError("queue unavailable")
+        self.assertEqual(self.agent.run(once=True), 0)
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
+        self.assertIn(
+            "queue unavailable",
+            json.loads((self.state / "receipt_callback_error.json").read_text())["error"],
+        )
+        self.callback.side_effect = self.enqueue
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.assertEqual(self.callback.call_count, 2)
+        self.assertEqual(self.queue_writes, 1)
+        self.executor.execute.assert_called_once()
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+
+    def test_crash_after_enqueue_before_acceptance_keeps_one_queue_entry(self):
+        original_write = self.agent.write_ledger
+
+        def crash_on_acceptance(request_id, value):
+            if value.get("receipt_notification", {}).get("state") == "accepted":
+                raise SystemExit("crash before acceptance")
+            original_write(request_id, value)
+
+        with patch.object(self.agent, "write_ledger", side_effect=crash_on_acceptance):
+            with self.assertRaisesRegex(SystemExit, "crash before acceptance"):
+                self.agent.run(once=True)
+        self.assertEqual(self.queue_writes, 1)
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.assertEqual(self.queue_writes, 1)
+        self.assertEqual(self.callback.call_count, 2)
+        self.executor.execute.assert_called_once()
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+
+    def test_crash_after_browser_delivery_before_agent_acceptance_never_requeues(self):
+        queued_paths = []
+        original_write = self.agent.write_ledger
+
+        def deliver(receipt):
+            self.assertEqual(self.remote_receipt(receipt["request_id"]), receipt)
+            self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
+            path = daemon._queue_receipt(self.state, receipt)
+            queued_paths.append(path)
+            if path is not None:
+                self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 1)
+
+        def crash_on_acceptance(request_id, value):
+            if value.get("receipt_notification", {}).get("state") == "accepted":
+                raise SystemExit("crash after browser delivery")
+            original_write(request_id, value)
+
+        self.callback.side_effect = deliver
+        with (
+            patch.object(daemon, "activate_project"),
+            patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}),
+            patch.object(daemon, "notify_receipts", return_value={"response": "already_delivered"}) as notify,
+        ):
+            with patch.object(self.agent, "write_ledger", side_effect=crash_on_acceptance):
+                with self.assertRaisesRegex(SystemExit, "crash after browser delivery"):
+                    self.agent.run(once=True)
+            self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
+            self.assertEqual(daemon._pending_outbox(self.state), [])
+            receipt = self.remote_receipt(self.request["request_id"])
+            self.assertEqual(
+                daemon._delivered_receipts(self.state)[self.request["request_id"]],
+                daemon._receipt_fingerprint(receipt),
+            )
+            self.assertEqual(self.new_agent().run(once=True), 0)
+            notify.assert_called_once()
+        self.assertEqual(len(queued_paths), 2)
+        self.assertIsInstance(queued_paths[0], Path)
+        self.assertIsNone(queued_paths[1])
+        self.assertFalse(queued_paths[0].exists())
+        self.assertEqual(daemon._pending_outbox(self.state), [])
+        self.assertEqual(self.callback.call_count, 2)
+        self.executor.execute.assert_called_once_with(self.request)
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+
+    def test_receipt_found_after_request_lock_recovers_pending_notification(self):
+        receipt = self.terminal_receipt()
+        self.agent.publish_receipt(receipt)
+        self.agent.sync()
+        with patch.object(self.agent, "receipt_payload", side_effect=[None, receipt]):
+            self.assertFalse(self.agent.process_path(self.path))
+        self.callback.assert_called_once_with(receipt)
+        self.executor.execute.assert_not_called()
+        self.assertFalse(self.agent.request_lock_path(self.request["request_id"]).exists())
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+
+    def test_changed_request_does_not_notify_existing_receipt(self):
+        receipt = self.terminal_receipt()
+        self.agent.publish_receipt(receipt)
+        changed = copy.deepcopy(self.request)
+        changed["args"] = {"changed": True}
+        self.publish_request(changed)
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.callback.assert_not_called()
+        self.executor.execute.assert_not_called()
+        self.assertEqual(self.remote_receipt(self.request["request_id"]), receipt)
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
+        self.assertEqual(len(list(self.agent.conflicts_dir.rglob("*.json"))), 1)
+
+    def test_mismatched_ledger_and_notification_identities_do_not_notify(self):
+        receipt = self.terminal_receipt()
+        self.agent.publish_receipt(receipt)
+        original = self.read_ledger()
+        variants = []
+        for field, value in (("request_fingerprint", "f" * 64), ("state", "started")):
+            ledger = copy.deepcopy(original)
+            ledger[field] = value
+            variants.append(ledger)
+        for field, value in (("request_id", "different-request-0001"), ("state", "failed")):
+            ledger = copy.deepcopy(original)
+            ledger["receipt"][field] = value
+            variants.append(ledger)
+        ledger = copy.deepcopy(original)
+        ledger["receipt_notification"]["request_fingerprint"] = "e" * 64
+        variants.append(ledger)
+        for index, ledger in enumerate(variants):
+            with self.subTest(variant=index):
+                atomic_json(self.agent.ledger_path(self.request["request_id"]), ledger)
+                self.assertEqual(self.new_agent().run(once=True), 0)
+        self.callback.assert_not_called()
+        self.executor.execute.assert_not_called()
+        self.assertFalse((self.state / "receipt_notification_recovery.json").exists())
+
+    def test_legacy_current_receipt_records_one_bounded_report_without_replay(self):
+        receipt = self.terminal_receipt(legacy=True)
+        self.agent.publish_receipt(receipt)
+        self.record_progress()
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        report_path = self.state / "receipt_notification_recovery.json"
+        report = json.loads(report_path.read_text())
+        self.assertEqual(report["state"], "blocked_legacy_delivery_unknown")
+        self.assertEqual(report["request_id"], self.request["request_id"])
+        before = report_path.stat().st_mtime_ns
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.assertEqual(report_path.stat().st_mtime_ns, before)
+        self.callback.assert_not_called()
+        self.executor.execute.assert_not_called()
+        self.assertNotIn("receipt_notification", self.read_ledger())
+
+    def test_legacy_history_and_later_acknowledgment_do_not_trigger_recovery(self):
+        receipt = self.terminal_receipt(legacy=True)
+        self.agent.publish_receipt(receipt)
+        later = copy.deepcopy(self.request)
+        later["request_id"] = "notification-request-0002"
+        later["continuation"]["acknowledged_receipts"] = [self.request["request_id"]]
+        self.publish_request(later)
+        later_receipt = self.terminal_receipt(request=later)
+        self.agent.publish_receipt(later_receipt)
+        self.agent.notify_receipt(later_receipt)
+        self.record_progress(later)
+        self.callback.reset_mock()
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.callback.assert_not_called()
+        self.executor.execute.assert_not_called()
+        self.assertFalse((self.state / "receipt_notification_recovery.json").exists())
+        self.assertNotIn("receipt_notification", self.read_ledger())
+
+    def test_legacy_receipt_for_paused_goal_does_not_trigger_recovery(self):
+        self.request["continuation"]["goal_state"] = "paused"
+        self.publish_request(self.request)
+        receipt = self.terminal_receipt(legacy=True)
+        self.agent.publish_receipt(receipt)
+        self.record_progress()
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.callback.assert_not_called()
+        self.executor.execute.assert_not_called()
+        self.assertFalse((self.state / "receipt_notification_recovery.json").exists())
+
+    def test_unpublished_legacy_terminal_receipt_is_enqueued_after_publication(self):
+        receipt = self.terminal_receipt(legacy=True)
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.callback.assert_called_once_with(receipt)
+        self.executor.execute.assert_not_called()
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+        self.assertFalse((self.state / "receipt_notification_recovery.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

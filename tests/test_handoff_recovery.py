@@ -1,0 +1,406 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+from do_again.browser import cdp
+from do_again.browser import runtime as browser
+from do_again.browser.errors import BrowserAuthRequired, BrowserSubmissionUncertain
+from do_again.service import daemon
+
+
+class SimulatedCrash(BaseException):
+    pass
+
+
+class HandoffRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.state = self.root / "state"
+        env = patch.dict(os.environ, {"DO_AGAIN_HOME": str(self.root / "home")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.old = cdp.Target("old", "https://chatgpt.com/c/old", "", "ws://127.0.0.1/old")
+        self.new = cdp.Target("new", "https://chatgpt.com/c/new", "", "ws://127.0.0.1/new")
+        self.receipt = {"request_id": "receipt-handoff", "state": "succeeded"}
+
+    def bind(self, target):
+        return browser.register_project(
+            self.repo,
+            remote_url="https://github.com/example/repo.git",
+            control_branch="operator-control",
+            chat_url=target.url,
+        )
+
+    def delivery_mocks(self, mode):
+        self.bind(self.old)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(daemon, "activate_project"))
+        stack.enter_context(patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}))
+        stack.enter_context(patch.object(browser, "ensure_browser_running", return_value={"port": 9224}))
+        stack.enter_context(patch.object(
+            browser, "_find_chatgpt_target",
+            side_effect=lambda port, url: self.new if url == self.new.url else self.old,
+        ))
+        auth = stack.enter_context(patch.object(
+            browser, "wait_for_authenticated",
+            side_effect=lambda port, **kwargs: (kwargs["target"], {}),
+        ))
+        stack.enter_context(patch.object(browser, "_assistant_snapshot", return_value={"busy": False}))
+        needed = stack.enter_context(patch.object(browser, "_rollover_needed", return_value=mode == "proactive"))
+        warnings = ["maximum length", "maximum length", ""] if mode == "reactive" else None
+        stack.enter_context(patch.object(browser, "_context_limit_warning", side_effect=warnings, return_value=""))
+        rollover = stack.enter_context(patch.object(
+            browser, "_rollover_project_chat",
+            side_effect=lambda repo, record, **kwargs: (self.new, self.bind(self.new)),
+        ))
+        contains = stack.enter_context(patch.object(browser, "_page_contains", return_value=False))
+        stack.enter_context(patch.object(cdp, "evaluate", return_value="ready"))
+        insert = stack.enter_context(patch.object(cdp, "insert_text"))
+        stack.enter_context(patch.object(browser.time, "sleep"))
+
+        def enter(target):
+            intent = daemon._read_uncertain_delivery(self.state)
+            self.assertEqual(intent["chat_url"], target.url)
+            self.assertEqual(intent["request_ids"], [self.receipt["request_id"]])
+            self.assertEqual(
+                intent["receipt_fingerprints"][self.receipt["request_id"]],
+                daemon._receipt_fingerprint(self.receipt),
+            )
+            raise TimeoutError("lost reply after Enter")
+
+        press = stack.enter_context(patch.object(cdp, "press_enter", side_effect=enter))
+        return contains, rollover, press, insert, auth, needed
+
+    def test_actual_rollover_prompt_uses_bounded_transfer_and_keeps_full_checkpoint(self):
+        record = self.bind(self.old)
+        checkpoint = {
+            "schema_version": 1,
+            "handoff_token": "fixed-token",
+            "project": "repo",
+            "objective": "evaluate the existing goal",
+            "completed_request_ids": [f"done-{i}" for i in range(100)],
+            "pending_request_ids": [f"pending-{i}" for i in range(75)],
+            "receipts": {f"done-{i}": {"state": "succeeded", "sha256": str(i)} for i in range(100)},
+            "unresolved_issues": [{"request_id": f"bad-{i}", "state": "failed"} for i in range(30)],
+        }
+        with (
+            patch.object(browser, "_build_rollover_checkpoint", return_value=checkpoint),
+            patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
+            patch.object(cdp, "create_target", return_value=self.new),
+            patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
+            patch.object(browser, "send_message", return_value={
+                "response": "DO_AGAIN_HANDOFF_READY fixed-token", "chat_url": self.new.url,
+            }) as send,
+            patch.object(cdp, "close_target"),
+        ):
+            browser._rollover_project_chat(self.repo, record, port=9224, old_target=self.old)
+        prompt = send.call_args.args[1]
+        transferred, _ = json.JSONDecoder().raw_decode(prompt.split("Checkpoint JSON:\n", 1)[1])
+        self.assertEqual(transferred["completed_request_ids"], checkpoint["completed_request_ids"][-40:])
+        self.assertEqual(transferred["pending_request_ids"], checkpoint["pending_request_ids"][-40:])
+        self.assertEqual(transferred["completed_request_count"], 100)
+        self.assertEqual(transferred["pending_request_count"], 75)
+        self.assertEqual(len(transferred["receipts"]), 40)
+        self.assertEqual(len(transferred["unresolved_issues"]), 20)
+        durable = json.loads(Path(transferred["durable_checkpoint_path"]).read_text())
+        self.assertEqual(len(durable["completed_request_ids"]), 100)
+        self.assertEqual(len(durable["pending_request_ids"]), 75)
+        self.assertEqual(len(durable["receipts"]), 100)
+        self.assertEqual(len(durable["unresolved_issues"]), 30)
+
+    def assert_rollover_delivery(self, mode):
+        queued = daemon._queue_receipt(self.state, self.receipt)
+        contains, rollover, press, _, _, _ = self.delivery_mocks(mode)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertEqual(daemon._read_uncertain_delivery(self.state)["chat_url"], self.new.url)
+        self.assertTrue(queued.exists())
+        for _ in range(3):
+            with self.assertRaises(BrowserSubmissionUncertain):
+                daemon._drain_browser_outbox_locked(self.repo, self.state)
+        rollover.assert_called_once()
+        press.assert_called_once_with(self.new)
+        contains.return_value = True
+        self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 1)
+        self.assertFalse(queued.exists())
+        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
+        self.assertIsNone(daemon._queue_receipt(self.state, self.receipt))
+        self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 0)
+        press.assert_called_once()
+
+    def test_proactive_rollover_journals_successor_before_enter_and_never_replays(self):
+        self.assert_rollover_delivery("proactive")
+
+    def test_context_limit_retry_journals_successor_before_enter_and_never_replays(self):
+        self.assert_rollover_delivery("reactive")
+
+    def test_preparation_failure_after_rollover_has_no_false_dispatch_intent(self):
+        queued = daemon._queue_receipt(self.state, self.receipt)
+        _, rollover, press, insert, _, needed = self.delivery_mocks("proactive")
+        insert.side_effect = RuntimeError("composer transport failed before Enter")
+        with self.assertRaisesRegex(RuntimeError, "before Enter"):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertTrue(queued.exists())
+        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
+        press.assert_not_called()
+        needed.return_value = False
+        insert.side_effect = None
+        with self.assertRaises(BrowserSubmissionUncertain):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        rollover.assert_called_once()
+        press.assert_called_once_with(self.new)
+
+    def test_authentication_failure_after_rollover_stops_before_dispatch(self):
+        queued = daemon._queue_receipt(self.state, self.receipt)
+        _, _, press, _, auth, _ = self.delivery_mocks("proactive")
+        auth.side_effect = BrowserAuthRequired("sign in required")
+        with self.assertRaises(BrowserAuthRequired):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertTrue(queued.exists())
+        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
+        press.assert_not_called()
+
+    def test_journal_write_failure_prevents_enter(self):
+        queued = daemon._queue_receipt(self.state, self.receipt)
+        _, _, press, insert, _, _ = self.delivery_mocks("proactive")
+        write = daemon.atomic_json
+
+        def fail_intent(path, value):
+            if path == daemon._uncertain_delivery_path(self.state):
+                raise OSError("intent disk write failed")
+            return write(path, value)
+
+        with patch.object(daemon, "atomic_json", side_effect=fail_intent):
+            with self.assertRaisesRegex(OSError, "intent disk"):
+                daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertTrue(queued.exists())
+        insert.assert_called_once()
+        press.assert_not_called()
+
+    def assert_rollover_bootstrap_is_not_replayed(self, failure, expected_state):
+        self.bind(self.old)
+        queued = daemon._queue_receipt(self.state, self.receipt)
+        checkpoint = {
+            "handoff_token": "fixed-token", "completed_request_ids": [],
+            "pending_request_ids": [], "receipts": {},
+        }
+
+        def uncertain_bootstrap(target, message, **kwargs):
+            before_dispatch = kwargs.get("before_dispatch")
+            if before_dispatch is not None:
+                before_dispatch()
+            raise failure
+
+        with (
+            patch.object(daemon, "activate_project"),
+            patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}),
+            patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
+            patch.object(browser, "_find_chatgpt_target", return_value=self.old),
+            patch.object(browser, "_rollover_needed", return_value=True),
+            patch.object(browser, "_assistant_snapshot", return_value={"busy": False}),
+            patch.object(browser, "_build_rollover_checkpoint", return_value=checkpoint),
+            patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
+            patch.object(cdp, "create_target", return_value=self.new) as create,
+            patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
+            patch.object(browser, "send_message", side_effect=uncertain_bootstrap) as send,
+            patch.object(cdp, "close_target") as close,
+        ):
+            with self.assertRaises(type(failure)):
+                daemon._drain_browser_outbox_locked(self.repo, self.state)
+            for _ in range(2):
+                with self.assertRaises(BrowserSubmissionUncertain):
+                    daemon._drain_browser_outbox_locked(self.repo, self.state)
+        create.assert_called_once()
+        send.assert_called_once()
+        close.assert_not_called()
+        self.assertTrue(queued.exists())
+        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
+        self.assertEqual(browser.project_record(self.repo)["chat_url"], self.old.url)
+        transaction = browser._read_json(browser._rollover_transaction_path(self.repo))
+        self.assertEqual(transaction["state"], expected_state)
+        self.assertEqual(transaction["successor_target_id"], self.new.id)
+
+    def test_uncertain_rollover_bootstrap_is_never_replayed_by_receipt_recovery(self):
+        self.assert_rollover_bootstrap_is_not_replayed(
+            BrowserSubmissionUncertain("rollover reply lost after Enter"), "submission_uncertain"
+        )
+
+    def test_rollover_dispatch_intent_survives_process_exit_without_replay(self):
+        self.assert_rollover_bootstrap_is_not_replayed(SimulatedCrash(), "dispatching")
+
+    def assert_rollover_result_is_not_replayed(self, stage, failure):
+        self.bind(self.old)
+        daemon._queue_receipt(self.state, self.receipt)
+        checkpoint = {
+            "handoff_token": "fixed-token", "completed_request_ids": [],
+            "pending_request_ids": [], "receipts": {},
+        }
+        write = browser._atomic_json
+        failed = False
+
+        def fail_after_state(path, value):
+            nonlocal failed
+            write(path, value)
+            if path == browser._rollover_transaction_path(self.repo) and value.get("state") == stage and not failed:
+                failed = True
+                raise failure
+
+        def acknowledge(target, message, **kwargs):
+            kwargs["before_dispatch"]()
+            return {"response": "DO_AGAIN_HANDOFF_READY fixed-token", "chat_url": self.new.url}
+
+        with (
+            patch.object(daemon, "activate_project"),
+            patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}),
+            patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
+            patch.object(browser, "_find_chatgpt_target", return_value=self.old),
+            patch.object(browser, "_rollover_needed", return_value=True),
+            patch.object(browser, "_assistant_snapshot", return_value={"busy": False}),
+            patch.object(browser, "_build_rollover_checkpoint", return_value=checkpoint),
+            patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
+            patch.object(cdp, "create_target", return_value=self.new) as create,
+            patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
+            patch.object(browser, "send_message", side_effect=acknowledge) as send,
+            patch.object(browser, "_atomic_json", side_effect=fail_after_state),
+            patch.object(cdp, "close_target") as close,
+        ):
+            initial_error = BrowserSubmissionUncertain if isinstance(failure, Exception) else type(failure)
+            with self.assertRaises(initial_error):
+                daemon._drain_browser_outbox_locked(self.repo, self.state)
+            with self.assertRaises(BrowserSubmissionUncertain):
+                daemon._drain_browser_outbox_locked(self.repo, self.state)
+        create.assert_called_once()
+        send.assert_called_once()
+        close.assert_not_called()
+        self.assertEqual(browser.project_record(self.repo)["chat_url"], self.old.url)
+        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
+        expected_state = "submission_uncertain" if isinstance(failure, Exception) else stage
+        transaction = browser._read_json(browser._rollover_transaction_path(self.repo))
+        self.assertEqual(transaction["state"], expected_state)
+
+    def test_rollover_crash_after_successor_response_never_replays_handoff(self):
+        self.assert_rollover_result_is_not_replayed("successor_created", SimulatedCrash())
+
+    def test_rollover_crash_after_handoff_ack_never_replays_handoff(self):
+        self.assert_rollover_result_is_not_replayed("acknowledged", SimulatedCrash())
+
+    def test_rollover_persistence_error_after_handoff_ack_preserves_uncertainty(self):
+        self.assert_rollover_result_is_not_replayed("acknowledged", OSError("handoff state write failed"))
+
+
+class DeliveryFinalizationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.state = self.root / "state"
+        self.receipts = [{"request_id": f"receipt-{name}", "state": "succeeded"} for name in ("a", "b")]
+        self.paths = [daemon._queue_receipt(self.state, receipt) for receipt in self.receipts]
+
+    def crash_during_cleanup(self):
+        unlink = Path.unlink
+        failed_path = self.paths[1]
+
+        def fail_second(path, *args, **kwargs):
+            if path == failed_path:
+                raise SimulatedCrash()
+            return unlink(path, *args, **kwargs)
+
+        return patch.object(Path, "unlink", fail_second)
+
+    def test_confirmed_batch_survives_partial_cleanup_without_resend(self):
+        with (
+            patch.object(daemon, "activate_project"),
+            patch.object(daemon, "ensure_browser_running"),
+            patch.object(daemon, "notify_receipts", return_value={"response": "already_delivered"}) as notify,
+            self.crash_during_cleanup(),
+        ):
+            with self.assertRaises(SimulatedCrash):
+                daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertFalse(self.paths[0].exists())
+        self.assertTrue(self.paths[1].exists())
+        notify.assert_called_once()
+        with (
+            patch.object(daemon, "ensure_browser_running") as ensure,
+            patch.object(daemon, "notify_receipts") as resend,
+        ):
+            self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 1)
+        ensure.assert_not_called()
+        resend.assert_not_called()
+        self.assertEqual(daemon._pending_outbox(self.state), [])
+        for receipt in self.receipts:
+            self.assertIsNone(daemon._queue_receipt(self.state, receipt))
+
+    def test_uncertain_batch_cleanup_resumes_from_delivery_record_without_browser(self):
+        self.persist_uncertainty()
+        with self.crash_during_cleanup():
+            with self.assertRaises(SimulatedCrash):
+                daemon._acknowledge_uncertain_batch(self.state, self.paths)
+        other = daemon._queue_receipt(self.state, {"request_id": "receipt-other", "state": "succeeded"})
+        with (
+            patch.object(daemon, "ensure_browser_running") as ensure,
+            patch.object(daemon, "notify_receipts") as notify,
+            patch.object(browser, "project_record") as record,
+        ):
+            self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 2)
+        ensure.assert_not_called()
+        notify.assert_not_called()
+        record.assert_not_called()
+        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
+        self.assertEqual(daemon._pending_outbox(self.state), [other])
+        for receipt in self.receipts:
+            self.assertIsNone(daemon._queue_receipt(self.state, receipt))
+
+    def test_delivery_record_failure_retains_entire_batch_and_uncertainty(self):
+        self.persist_uncertainty()
+        write = daemon.atomic_json
+
+        def fail_delivery(path, value):
+            if path == self.state / "browser_deliveries.json":
+                raise OSError("delivery record write failed")
+            return write(path, value)
+
+        with patch.object(daemon, "atomic_json", side_effect=fail_delivery):
+            with self.assertRaisesRegex(OSError, "delivery record"):
+                daemon._acknowledge_uncertain_batch(self.state, self.paths)
+        self.assertTrue(all(path.exists() for path in self.paths))
+        self.assertTrue(daemon._uncertain_delivery_path(self.state).exists())
+        self.assertEqual(daemon._delivered_receipts(self.state), {})
+        daemon._acknowledge_uncertain_batch(self.state, self.paths)
+        self.assertEqual(daemon._pending_outbox(self.state), [])
+
+    def test_delivered_identity_rejects_changed_receipt_content(self):
+        daemon._acknowledge_uncertain_batch(self.state, self.paths)
+        changed = dict(self.receipts[0], state="failed")
+        with self.assertRaisesRegex(browser.BrowserError, "delivered content"):
+            daemon._queue_receipt(self.state, changed)
+        self.assertEqual(daemon._pending_outbox(self.state), [])
+
+    def persist_uncertainty(self):
+        daemon.atomic_json(daemon._uncertain_delivery_path(self.state), {
+            "schema_version": 1,
+            "request_ids": [receipt["request_id"] for receipt in self.receipts],
+            "receipt_fingerprints": {
+                receipt["request_id"]: daemon._receipt_fingerprint(receipt) for receipt in self.receipts
+            },
+            "batch_marker": "DO_AGAIN_RECEIPTS_READY request_ids=receipt-a,receipt-b",
+            "chat_url": "https://chatgpt.com/c/bound",
+            "state": "dispatching",
+        })
+
+
+if __name__ == "__main__":
+    unittest.main()

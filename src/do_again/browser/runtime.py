@@ -1682,6 +1682,13 @@ def _rollover_project_chat(
     port: int,
     old_target: cdp.Target | None = None,
 ) -> tuple[cdp.Target, dict[str, Any]]:
+    previous_transaction = _read_json(_rollover_transaction_path(repo))
+    if previous_transaction.get("state") in {
+        "dispatching", "successor_created", "acknowledged", "submission_uncertain"
+    }:
+        raise BrowserSubmissionUncertain(
+            "Prior rollover handoff submission is uncertain; inspect its successor before another rollover"
+        )
     remote_url = str(record.get("remote_url") or "")
     control_branch = str(record.get("control_branch") or "operator-control")
     previous_url = str(record.get("chat_url") or "")
@@ -1710,14 +1717,21 @@ def _rollover_project_chat(
         "\n\nThis is a transactional Do Again rollover. Git, requests, receipts, and the "
         "structured checkpoint below are the source of truth. Do not invent missing state."
         "\nHandoff token: " + token
-        + "\nCheckpoint JSON:\n" + json.dumps(checkpoint, ensure_ascii=False, sort_keys=True)
+        + "\nCheckpoint JSON:\n" + json.dumps(transfer_checkpoint, ensure_ascii=False, sort_keys=True)
         + "\n\nAfter verifying the checkpoint, reply exactly: DO_AGAIN_HANDOFF_READY " + token
     )
 
     target = cdp.create_target(port, CHATGPT_URL, background=True)
     try:
         target, _ = wait_for_authenticated(port, chat_url=target.url, timeout=30.0, target=target)
-        result = send_message(target, prompt, timeout=180.0)
+        transaction["successor_target_id"] = target.id
+
+        def record_handoff_dispatch() -> None:
+            transaction["state"] = "dispatching"
+            transaction["updated_utc"] = _utc_now()
+            _atomic_json(_rollover_transaction_path(repo), transaction)
+
+        result = send_message(target, prompt, timeout=180.0, before_dispatch=record_handoff_dispatch)
         new_url = str(result.get("chat_url") or "")
         transaction["successor_chat_url"] = new_url or None
         transaction["state"] = "successor_created"
@@ -1726,6 +1740,7 @@ def _rollover_project_chat(
 
         expected = "DO_AGAIN_HANDOFF_READY " + token
         if str(result.get("response") or "").strip() != expected:
+            transaction["state"] = "rejected"
             raise BrowserError("successor chat did not acknowledge the exact rollover handoff token")
         if "/c/" not in new_url:
             raise BrowserError("successor chat did not bind a conversation URL")
@@ -1797,11 +1812,19 @@ def _rollover_project_chat(
             cdp.close_target(port, old_target.id)
         return target, updated
     except Exception as exc:
-        transaction["state"] = "failed"
+        uncertain = isinstance(exc, BrowserSubmissionUncertain) or transaction["state"] in {
+            "dispatching", "successor_created", "acknowledged"
+        }
+        transaction["state"] = "submission_uncertain" if uncertain else "failed"
         transaction["error"] = f"{type(exc).__name__}: {exc}"
         transaction["updated_utc"] = _utc_now()
         _atomic_json(_rollover_transaction_path(repo), transaction)
-        cdp.close_target(port, target.id)
+        if not uncertain:
+            cdp.close_target(port, target.id)
+        elif not isinstance(exc, BrowserSubmissionUncertain):
+            raise BrowserSubmissionUncertain(
+                "Rollover handoff was submitted before successor binding completed; inspect its successor before retrying"
+            ) from exc
         raise
 
 
@@ -1966,7 +1989,12 @@ def stop_if_unused() -> bool:
 
 
 @_project_operation
-def notify_receipts(repo: Path, receipts: list[dict[str, Any]]) -> dict[str, Any]:
+def notify_receipts(
+    repo: Path,
+    receipts: list[dict[str, Any]],
+    *,
+    before_dispatch: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     if not receipts:
         return {"response": "nothing_to_deliver", "chat_url": ""}
 
@@ -1974,6 +2002,10 @@ def notify_receipts(repo: Path, receipts: list[dict[str, Any]]) -> dict[str, Any
     chat_url = str(record.get("chat_url") or "")
     if not chat_url:
         raise BrowserError("project has no bound automation chat; run do-again setup")
+
+    def record_dispatch() -> None:
+        if before_dispatch is not None:
+            before_dispatch(str(record["chat_url"]))
 
     rows: list[str] = []
     ids: list[str] = []
@@ -2034,6 +2066,7 @@ def notify_receipts(repo: Path, receipts: list[dict[str, Any]]) -> dict[str, Any
             message,
             timeout=180.0,
             wait_for_response=False,
+            before_dispatch=record_dispatch,
         )
     except BrowserSubmissionUncertain:
         # Never create a new chat or resend after an unverified CDP submit.
@@ -2042,7 +2075,7 @@ def notify_receipts(repo: Path, receipts: list[dict[str, Any]]) -> dict[str, Any
         warning = _context_limit_warning(target)
         if not warning or _assistant_snapshot(target).get("busy"):
             raise
-        target, _ = _rollover_project_chat(
+        target, record = _rollover_project_chat(
             repo,
             project_record(repo),
             port=port,
@@ -2055,6 +2088,7 @@ def notify_receipts(repo: Path, receipts: list[dict[str, Any]]) -> dict[str, Any
             message,
             timeout=180.0,
             wait_for_response=False,
+            before_dispatch=record_dispatch,
         )
 
 

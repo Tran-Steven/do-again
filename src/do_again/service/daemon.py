@@ -70,15 +70,47 @@ def _record_browser_state(
     )
 
 
-def _queue_receipt(state_dir: Path, receipt: dict[str, Any]) -> Path:
+def _receipt_fingerprint(receipt: dict[str, Any]) -> str:
+    payload = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _delivered_receipts(state_dir: Path) -> dict[str, str]:
+    path = state_dir / "browser_deliveries.json"
+    if not path.exists():
+        return {}
+    value = _read_outbox(path)
+    receipts = value.get("receipts")
+    if value.get("schema_version") != 1 or not isinstance(receipts, dict) or any(
+        not isinstance(key, str)
+        or not isinstance(fingerprint, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+        for key, fingerprint in receipts.items()
+    ):
+        raise BrowserError("invalid durable browser delivery record")
+    return receipts
+
+
+def _queue_receipt(state_dir: Path, receipt: dict[str, Any]) -> Path | None:
     request_id = str(receipt.get("request_id") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", request_id) or request_id in {".", ".."}:
         raise BrowserError("cannot queue browser receipt with invalid request_id")
-    outbox = _browser_outbox_dir(state_dir)
-    outbox.mkdir(parents=True, exist_ok=True)
-    path = outbox / f"{request_id}.json"
-    atomic_json(path, receipt)
-    return path
+    fingerprint = _receipt_fingerprint(receipt)
+    with _file_lock(state_dir / "browser_outbox.lock", timeout=30.0):
+        delivered = _delivered_receipts(state_dir).get(request_id)
+        if delivered is not None:
+            if delivered != fingerprint:
+                raise BrowserError("browser receipt conflicts with its delivered content")
+            return None
+        outbox = _browser_outbox_dir(state_dir)
+        outbox.mkdir(parents=True, exist_ok=True)
+        path = outbox / f"{request_id}.json"
+        if path.exists():
+            if _receipt_fingerprint(_read_outbox(path)) != fingerprint:
+                raise BrowserError("browser receipt conflicts with its queued content")
+            return path
+        atomic_json(path, receipt)
+        return path
 
 
 def _pending_outbox(state_dir: Path) -> list[Path]:
@@ -118,26 +150,75 @@ def _read_uncertain_delivery(state_dir: Path) -> dict[str, Any]:
 
 
 def _acknowledge_uncertain_batch(state_dir: Path, paths: list[Path]) -> None:
-    for path in paths:
-        path.unlink(missing_ok=True)
-    _uncertain_delivery_path(state_dir).unlink(missing_ok=True)
+    with _file_lock(state_dir / "browser_outbox.lock", timeout=30.0):
+        state = _read_uncertain_delivery(state_dir)
+        expected = state.get("receipt_fingerprints") or {}
+        delivered = _delivered_receipts(state_dir)
+        fingerprints = {}
+        for path in paths:
+            if path.exists():
+                fingerprint = _receipt_fingerprint(_read_outbox(path))
+            elif expected.get(path.stem) and delivered.get(path.stem) == expected[path.stem]:
+                fingerprint = expected[path.stem]
+            else:
+                raise BrowserSubmissionUncertain("browser receipt disappeared before delivery was recorded")
+            if expected.get(path.stem) not in {None, fingerprint}:
+                raise BrowserSubmissionUncertain("browser receipt changed after dispatch")
+            if delivered.get(path.stem) not in {None, fingerprint}:
+                raise BrowserError("browser receipt conflicts with its delivered content")
+            fingerprints[path.stem] = fingerprint
+        if state and state.get("receipt_fingerprints") != fingerprints:
+            state["receipt_fingerprints"] = fingerprints
+            atomic_json(_uncertain_delivery_path(state_dir), state)
+        delivered.update(fingerprints)
+        atomic_json(state_dir / "browser_deliveries.json", {
+            "schema_version": 1,
+            "receipts": delivered,
+        })
+        for path in paths:
+            path.unlink(missing_ok=True)
+        _uncertain_delivery_path(state_dir).unlink(missing_ok=True)
     _record_browser_state(state_dir, "queued" if _pending_outbox(state_dir) else "ready")
+
+
+def _prune_delivered_outbox(state_dir: Path) -> int:
+    removed = 0
+    with _file_lock(state_dir / "browser_outbox.lock", timeout=30.0):
+        delivered = _delivered_receipts(state_dir)
+        for path in _pending_outbox(state_dir):
+            fingerprint = delivered.get(path.stem)
+            if fingerprint is None:
+                continue
+            if _receipt_fingerprint(_read_outbox(path)) != fingerprint:
+                raise BrowserError("browser receipt conflicts with its delivered content")
+            path.unlink()
+            removed += 1
+    return removed
 
 
 def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, Any]) -> int:
     """A possibly-sent message must never be automatically submitted twice."""
     ids = [str(x) for x in state["request_ids"]]
     paths = [_browser_outbox_dir(state_dir) / f"{rid}.json" for rid in ids]
+    expected = state.get("receipt_fingerprints") or {}
+    delivered = _delivered_receipts(state_dir)
+    if ids and all(expected.get(rid) and delivered.get(rid) == expected[rid] for rid in ids):
+        _acknowledge_uncertain_batch(state_dir, paths)
+        return len(paths)
     if any(not p.exists() for p in paths):
         raise BrowserSubmissionUncertain(
             "Uncertain browser delivery was modified outside reconciliation; inspect the bound chat and outbox"
         )
+    for path in paths:
+        if expected.get(path.stem) not in {None, _receipt_fingerprint(_read_outbox(path))}:
+            raise BrowserSubmissionUncertain("browser receipt changed after dispatch")
     record = browser_runtime.project_record(repo)
     chat_url = str(record.get("chat_url") or "")
     if chat_url != str(state.get("chat_url") or ""):
         raise BrowserSubmissionUncertain(
             "Uncertain browser receipt is bound to a different conversation; manual reconciliation required"
         )
+    activate_project(repo)
     session = ensure_browser_running(verify_auth=True)
     target = browser_runtime._find_chatgpt_target(int(session["port"]), chat_url)
     if target is not None and browser_runtime._page_contains(target, str(state["batch_marker"])):
@@ -209,60 +290,56 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
 
 
 def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
-    activate_project(repo)
-    ensure_browser_running(verify_auth=True)
-
     uncertain = _read_uncertain_delivery(state_dir)
     if uncertain:
         return _reconcile_uncertain_delivery(repo, state_dir, uncertain)
+    pruned = _prune_delivered_outbox(state_dir)
     paths = _pending_outbox(state_dir)
     if not paths:
         _record_browser_state(state_dir, "ready")
-        return 0
+        return pruned
+
+    activate_project(repo)
+    ensure_browser_running(verify_auth=True)
 
     batch_paths = paths[:20]
     receipts = [_read_outbox(path) for path in batch_paths]
     ids = [str(r.get("request_id") or "") for r in receipts]
-    record = browser_runtime.project_record(repo)
-    # Crash-safe intent: if the process dies during a browser click, a later
-    # instance must reconcile rather than blindly send the same payload.
-    atomic_json(_uncertain_delivery_path(state_dir), {
-        "schema_version": 1,
-        "request_ids": ids,
-        "batch_marker": "DO_AGAIN_RECEIPTS_READY request_ids=" + ",".join(ids),
-        "chat_url": str(record.get("chat_url") or ""),
-        "first_seen_epoch": time.time(),
-        "state": "preparing",
-    })
+
+    def record_dispatch(chat_url: str) -> None:
+        atomic_json(_uncertain_delivery_path(state_dir), {
+            "schema_version": 1,
+            "request_ids": ids,
+            "receipt_fingerprints": {
+                request_id: _receipt_fingerprint(receipt)
+                for request_id, receipt in zip(ids, receipts)
+            },
+            "batch_marker": "DO_AGAIN_RECEIPTS_READY request_ids=" + ",".join(ids),
+            "chat_url": chat_url,
+            "first_seen_epoch": time.time(),
+            "state": "dispatching",
+        })
+
     try:
-        outcome = notify_receipts(repo, receipts)
+        outcome = notify_receipts(repo, receipts, before_dispatch=record_dispatch)
         if not isinstance(outcome, dict) or outcome.get("response") != "already_delivered":
             # A browser submitted result is just a click, not in-chat proof.
             raise BrowserSubmissionUncertain(
                 "Browser submitted receipt batch but its user-message marker is not yet verified"
             )
     except BrowserError as exc:
-        if isinstance(exc, BrowserAuthRequired) or "ChatGPT is still generating; retry delivery later" in str(exc):
-            # These known pre-submit checks guarantee the page was not clicked.
-            _uncertain_delivery_path(state_dir).unlink(missing_ok=True)
+        if not _uncertain_delivery_path(state_dir).exists() and (
+            isinstance(exc, BrowserAuthRequired)
+            or "ChatGPT is still generating; retry delivery later" in str(exc)
+        ):
             _record_browser_state(state_dir, "recovering", error=str(exc))
             if isinstance(exc, BrowserAuthRequired):
                 raise
             return 0
         raise
 
-    _uncertain_delivery_path(state_dir).unlink(missing_ok=True)
-    delivered = 0
-    for path in batch_paths:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-        delivered += 1
-
-    remaining = len(_pending_outbox(state_dir))
-    _record_browser_state(state_dir, "queued" if remaining else "ready")
-    return delivered
+    _acknowledge_uncertain_batch(state_dir, batch_paths)
+    return pruned + len(batch_paths)
 
 
 def _browser_monitor(
@@ -319,7 +396,8 @@ def main(argv: list[str] | None = None) -> int:
     def receipt_callback(receipt: dict[str, Any]) -> None:
         if not browser_enabled:
             return
-        _queue_receipt(state_dir, receipt)
+        if _queue_receipt(state_dir, receipt) is None:
+            return
         _record_browser_state(state_dir, "queued")
         browser_work.set()
 
