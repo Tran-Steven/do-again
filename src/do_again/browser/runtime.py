@@ -890,7 +890,7 @@ def send_message(
             raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
         proof = dict(chat_url=ready["url"], target_id=getattr(target, "id", None),
                      prompt_sha256=hashlib.sha256(text.encode()).hexdigest(),
-                     observed_route=route, prior_user_turns=ready["users"])
+                     required_route=required_route, observed_route=route, prior_user_turns=ready["users"])
         if evidence is not None:
             evidence.update(proof)
         if before_dispatch is not None:
@@ -2072,7 +2072,13 @@ def notify_receipts(
     if not _chat_id(chat_url):
         raise BrowserError("project has no bound automation chat; run do-again setup")
 
+    control_branch = str(record.get("control_branch", "operator-control"))
+
     def record_dispatch() -> None:
+        if str(record.get("control_branch", "operator-control")) != control_branch:
+            raise BrowserError("control branch changed before receipt notification")
+        if evidence is not None:
+            evidence["control_branch"] = control_branch
         if before_dispatch is not None:
             before_dispatch(str(record["chat_url"]))
 
@@ -2092,7 +2098,7 @@ def notify_receipts(
     message = (
         batch_marker
         + ". Inspect these receipts on "
-        + str(record.get("control_branch", "operator-control"))
+        + control_branch
         + " in order. Honor the latest goal and authority. Only for an active goal, continue once across the batch and use another scoped "
         + "Do Again request only if more local work is needed:"
         + newline
