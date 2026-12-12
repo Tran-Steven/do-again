@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -82,6 +83,50 @@ class HandoffRecoveryTests(unittest.TestCase):
         press = stack.enter_context(patch.object(cdp, "press_enter", side_effect=enter))
         return contains, rollover, press, insert, auth, needed
 
+    def test_checkpoint_uses_same_goal_as_watchdog_and_retains_latest_receipt(self):
+        from do_again.service import liveness
+        from do_again.core.schema import request_fingerprint
+
+        control = browser._control_worktree_for_repo(self.repo)
+        requests = control / "automation/do_again/requests"
+        receipts = requests.parent / "receipts"
+        requests.mkdir(parents=True)
+        receipts.mkdir()
+        for i in range(42):
+            name = "a-latest" if i == 41 else f"z-older-{i:02d}"
+            issued = "2025-11-01T09:41:00-07:00" if i == 41 else f"2025-11-01T16:{i:02d}:00Z"
+            request = dict(request_id=name, issued_at_utc=issued, continuation={
+                "summary": name, "goal_state": "completed" if i == 41 else "in_progress",
+                "acknowledged_receipts": [f"acknowledged-{i}" for i in range(70)],
+                "extra": "private and not needed",
+            })
+            (requests / f"{name}.json").write_text(json.dumps(request))
+            (receipts / f"{name}.json").write_text(json.dumps({
+                "request_id": name, "finished_at_utc": issued, "state": "succeeded",
+                "request_fingerprint": request_fingerprint(request),
+            }))
+        for key, issued in (("future-time", "2099-01-01T00:00:00Z"), ("invalid-time", "invalid")):
+            (requests / f"{key}.json").write_text(json.dumps({
+                "issued_at_utc": issued, "continuation": {"summary": "resume old work"},
+            }))
+        checkpoint = browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="test")
+        view = browser._checkpoint_transfer_view(checkpoint)
+        self.assertEqual(view["goal_request_id"], liveness._latest_goal(control)["request_id"])
+        self.assertEqual(view["objective"], "a-latest")
+        self.assertEqual(view["goal_request_sha256"], request_fingerprint(request))
+        self.assertEqual(view["completed_request_ids"][-1], "a-latest")
+        self.assertIn("a-latest", view["receipts"])
+        self.assertEqual(view["excluded_request_count"], 2)
+        self.assertIn("Do not resume", view["next_action"])
+        self.assertEqual(len(view["latest_operator_progress"]["acknowledged_receipts"]), 40)
+        self.assertNotIn("extra", view["latest_operator_progress"])
+        self.assertEqual(len(checkpoint["latest_operator_progress"]["acknowledged_receipts"]), 70)
+        (receipts / "a-latest.json").write_text(json.dumps({
+            "request_id": "a-latest", "request_fingerprint": "changed", "state": "succeeded",
+        }))
+        with self.assertRaisesRegex(browser.BrowserError, "does not match"):
+            browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="test2")
+
     def test_actual_rollover_prompt_uses_bounded_transfer_and_keeps_full_checkpoint(self):
         record = self.bind(self.old)
         checkpoint = {
@@ -106,6 +151,9 @@ class HandoffRecoveryTests(unittest.TestCase):
         ):
             browser._rollover_project_chat(self.repo, record, port=9224, old_target=self.old)
         prompt = send.call_args.args[1]
+        tx = json.loads(browser._rollover_transaction_path(self.repo).read_text())
+        self.assertEqual(tx["prompt_sha256"], hashlib.sha256(prompt.encode()).hexdigest())
+        self.assertEqual(tx["checkpoint_sha256"], browser._sha256_file(Path(tx["checkpoint_path"])))
         transferred, _ = json.JSONDecoder().raw_decode(prompt.split("Checkpoint JSON:\n", 1)[1])
         self.assertEqual(transferred["completed_request_ids"], checkpoint["completed_request_ids"][-40:])
         self.assertEqual(transferred["pending_request_ids"], checkpoint["pending_request_ids"][-40:])

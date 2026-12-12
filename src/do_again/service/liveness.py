@@ -11,7 +11,8 @@ from typing import Any
 
 from ..browser import cdp
 from ..browser import runtime as browser
-from ..core.schema import OperatorError, atomic_json, parse_utc
+from ..core.progress import ordered_requests, record_time as _record_time
+from ..core.schema import atomic_json
 
 
 def _settings(repo: Path) -> dict[str, Any]:
@@ -50,13 +51,6 @@ def _read_state(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("invalid liveness state")
     return value
-
-
-def _record_time(path: Path, field: str) -> float:
-    try:
-        return parse_utc(_read_state(path).get(field)).timestamp()
-    except (OSError, ValueError, OperatorError, OverflowError):
-        return path.stat().st_mtime
 
 
 def _activity(control: Path) -> tuple[str, float, bool]:
@@ -185,34 +179,13 @@ def _report_stall(repo: Path, config: dict[str, Any], state: dict[str, Any], rea
 
 
 def _latest_goal(control: Path) -> dict[str, Any]:
-    requests = control / "automation/do_again/requests"
-    if not requests.is_dir():
-        return {}
-    candidates = sorted(
-        requests.glob("*.json"),
-        key=lambda path: (_record_time(path, "issued_at_utc"), path.name),
-        reverse=True,
-    )
-    for path in candidates:
-        try:
-            request = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(request, dict):
-            continue
-        if "issued_at_utc" in request:
-            try:
-                issued = parse_utc(request["issued_at_utc"]).timestamp()
-            except (OperatorError, OverflowError, ValueError):
-                continue
-            if issued > time.time() + 300:
-                continue
+    for _, request_id, request in reversed(ordered_requests(control, time.time())):
         continuation = request.get("continuation")
         if not isinstance(continuation, dict):
             continue
         goal_state = str(continuation.get("goal_state") or "in_progress")
         result = {
-            "request_id": str(request.get("request_id") or path.stem),
+            "request_id": request_id,
             "goal_state": goal_state,
             "goal_id": continuation.get("goal_id"),
         }
