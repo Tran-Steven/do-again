@@ -11,7 +11,7 @@ from typing import Any
 
 from ..browser import cdp
 from ..browser import runtime as browser
-from ..core.schema import atomic_json
+from ..core.schema import OperatorError, atomic_json, parse_utc
 
 
 def _settings(repo: Path) -> dict[str, Any]:
@@ -52,13 +52,23 @@ def _read_state(path: Path) -> dict[str, Any]:
     return value
 
 
+def _record_time(path: Path, field: str) -> float:
+    try:
+        return parse_utc(_read_state(path).get(field)).timestamp()
+    except (OSError, ValueError, OperatorError, OverflowError):
+        return path.stat().st_mtime
+
+
 def _activity(control: Path) -> tuple[str, float, bool]:
     requests = control / "automation/do_again/requests"
     receipts = control / "automation/do_again/receipts"
     done = {p.stem for p in receipts.glob("*.json")} if receipts.is_dir() else set()
     pending = any(p.stem not in done for p in requests.glob("*.json")) if requests.is_dir() else False
-    latest = max(receipts.glob("*.json"), key=lambda p: p.stat().st_mtime_ns, default=None) if receipts.is_dir() else None
-    return (latest.stem, latest.stat().st_mtime, pending) if latest is not None else ("", 0.0, pending)
+    latest = max(
+        ((_record_time(path, "finished_at_utc"), path.name, path) for path in receipts.glob("*.json")),
+        default=None,
+    ) if receipts.is_dir() else None
+    return (latest[2].stem, latest[0], pending) if latest is not None else ("", 0.0, pending)
 
 
 def _decision(
@@ -180,7 +190,7 @@ def _latest_goal(control: Path) -> dict[str, Any]:
         return {}
     candidates = sorted(
         requests.glob("*.json"),
-        key=lambda path: (path.stat().st_mtime_ns, path.name),
+        key=lambda path: (_record_time(path, "issued_at_utc"), path.name),
         reverse=True,
     )
     for path in candidates:
@@ -190,6 +200,13 @@ def _latest_goal(control: Path) -> dict[str, Any]:
             continue
         if not isinstance(request, dict):
             continue
+        if "issued_at_utc" in request:
+            try:
+                issued = parse_utc(request["issued_at_utc"]).timestamp()
+            except (OperatorError, OverflowError, ValueError):
+                continue
+            if issued > time.time() + 300:
+                continue
         continuation = request.get("continuation")
         if not isinstance(continuation, dict):
             continue
@@ -300,7 +317,7 @@ def _handle_goal_lifecycle(
             state["state"] = "waiting_for_execution"
             return state, "wait"
         if receipt_path.is_file():
-            completed_at = receipt_path.stat().st_mtime
+            completed_at = _record_time(receipt_path, "finished_at_utc")
             if (latest_receipt_id != goal_request_id and latest_receipt_time > completed_at) or (
                 time.time() - completed_at >= config["recovery_seconds"]
             ):
@@ -385,7 +402,7 @@ def _pending_stale(control: Path, now: float, timeout: float = 7200.0) -> bool:
         return False
     return any(
         not (receipts / request.name).exists()
-        and now - request.stat().st_mtime > timeout
+        and now - _record_time(request, "issued_at_utc") > timeout
         for request in requests.glob("*.json")
     )
 

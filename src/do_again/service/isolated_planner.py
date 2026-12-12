@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 
 from ..browser import runtime
+from ..browser.errors import BrowserSubmissionUncertain
 from ..core.schema import OperatorError, atomic_json, utc_now
 from .isolated_cycle import _git, _path, TEST_COMMANDS
 from .isolated_worker import create_isolated_worker
@@ -24,6 +25,20 @@ def _digest(value: object) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     ).hexdigest()
+
+
+def _pre_dispatch_retry_attempts(record: object) -> int | None:
+    if not isinstance(record, dict):
+        return None
+    attempts = record.get("pre_dispatch_attempts")
+    if (record.get("schema_version") != 1
+            or record.get("state") != "pre_dispatch_failed"
+            or record.get("dispatch_hook_version") != 1
+            or "dispatched_at_utc" in record
+            or type(attempts) is not int
+            or not 1 <= attempts <= 3):
+        return None
+    return attempts
 
 
 def _private_exclusive_json(path: Path, payload: dict) -> None:
@@ -159,6 +174,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
     }
     call_id = "isolated-" + _digest(basis)[:24]
     intent_dir = agent.state_dir / "planning-intents"
+    retry_intent = None
     if intent_dir.exists():
         # A previous request with an unknown send/publish outcome cannot be
         # bypassed by changing the user's goal text.
@@ -168,6 +184,15 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
             except (OSError, ValueError) as exc:
                 raise OperatorError("unreadable prior planning intent") from exc
             state = previous.get("state")
+            if state == "pre_dispatch_failed":
+                attempts = _pre_dispatch_retry_attempts(previous)
+                if (file.name != call_id + ".json" or file.is_symlink()
+                        or attempts is None):
+                    raise OperatorError("previous browser planning outcome uncertain; no new sends")
+                if attempts >= 3:
+                    raise OperatorError("planning pre-dispatch retry budget exhausted")
+                retry_intent = previous
+                continue
             if state not in {"published", "goal_complete"}:
                 raise OperatorError("previous browser planning outcome uncertain; no new sends")
             if state == "published":
@@ -175,7 +200,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
                 if not agent.receipt_exists(str(previous.get("request_id") or "")):
                     raise OperatorError("previous isolated plan is still awaiting its execution receipt")
     intent = intent_dir / (call_id + ".json")
-    if intent.exists() or intent.is_symlink():
+    if intent.is_symlink() or (intent.exists() and retry_intent is None):
         raise OperatorError("same planning request already attempted; no duplicate send")
 
     record = runtime.project_record(chat_repo)
@@ -215,8 +240,19 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
         "source_head": head, "goal_sha256": _digest(basis),
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "recorded_at_utc": utc_now().isoformat(),
+        "dispatch_hook_version": 1, "pre_dispatch_attempts": 1,
     }
-    _private_exclusive_json(intent, intent_info)
+    if retry_intent is None:
+        _private_exclusive_json(intent, intent_info)
+    else:
+        identity_fields = (
+            "schema_version", "request_id", "conversation_id", "source_head",
+            "goal_sha256", "prompt_sha256", "dispatch_hook_version",
+        )
+        if any(retry_intent.get(key) != intent_info[key] for key in identity_fields):
+            raise OperatorError("planning pre-dispatch retry identity changed")
+        intent_info["pre_dispatch_attempts"] = retry_intent["pre_dispatch_attempts"] + 1
+        atomic_json(intent, intent_info)
 
     def before_dispatch() -> None:
         intent_info["state"] = "dispatch_started"
@@ -224,9 +260,16 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str,
         atomic_json(intent, intent_info)
 
     # Never catch and retry; a browser failure after Enter is uncertain.
-    result = runtime.send_message(
-        target, prompt, timeout=120.0, wait_for_response=True,
-        before_dispatch=before_dispatch)
+    try:
+        result = runtime.send_message(
+            target, prompt, timeout=120.0, wait_for_response=True,
+            before_dispatch=before_dispatch)
+    except Exception as exc:
+        if intent_info["state"] == "reserved" and not isinstance(exc, BrowserSubmissionUncertain):
+            intent_info["state"] = "pre_dispatch_failed"
+            intent_info["pre_dispatch_error"] = type(exc).__name__
+            atomic_json(intent, intent_info)
+        raise
     if runtime._chat_id(str(result.get("chat_url") or "")) != conversation:
         raise OperatorError("ChatGPT answered in another conversation")
     manifest = _validate_plan(

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ..core.schema import OperatorError
 from .isolated_cycle import TEST_COMMANDS
-from .isolated_planner import _digest, _read_source, plan_isolated_request
+from .isolated_planner import _digest, _pre_dispatch_retry_attempts, _read_source, plan_isolated_request
 from .isolated_receipts import _load_verified_receipt, report_isolated_receipt
 from .isolated_worker import create_isolated_worker
 
@@ -35,9 +35,12 @@ def _published_identity(*, repo: Path, state_dir: Path, goal: str,
     except (ValueError, OSError) as exc:
         raise OperatorError("existing planning identity is unreadable") from exc
     if (not isinstance(record, dict) or record.get("request_id") != request_id
-            or record.get("state") not in {"published", "goal_complete"}
             or record.get("source_head") != head
             or record.get("goal_sha256") != digest):
+        raise OperatorError("existing planning attempt is incomplete or uncertain")
+    if _pre_dispatch_retry_attempts(record) is not None:
+        return None
+    if record.get("state") not in {"published", "goal_complete"}:
         raise OperatorError("existing planning attempt is incomplete or uncertain")
     return request_id, record["state"]
 
