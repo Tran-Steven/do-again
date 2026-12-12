@@ -10,7 +10,7 @@ import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from do_again.core.executor import LocalExecutor
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now, validate_request
@@ -403,6 +403,46 @@ class ExecutorTests(unittest.TestCase):
         with self.assertRaisesRegex(OperatorError, "maximum size"):
             self.executor.execute(request)
 
+    def test_read_file_bounds_io_for_both_ends_of_the_file(self):
+        path = self.repo / "canary"
+        path.write_bytes(b"head......tail")
+        self.executor.policy["max_output_bytes"] = 4
+        for mode in ("head", "tail"):
+            with path.open("rb") as stream:
+                reader = MagicMock(wraps=stream)
+                reader.__enter__.return_value = reader
+                with patch.object(Path, "open", return_value=reader):
+                    result = self.executor._read_file(
+                        {"path": str(path), "max_bytes": 2000, "mode": mode}
+                    )
+                reader.read.assert_called_once_with(4)
+            self.assertEqual(result["content"], mode)
+            self.assertEqual(result["size_bytes"], 14)
+
+    def test_zero_byte_request_cannot_fall_back_to_policy_limit(self):
+        path = self.repo / "canary"
+        path.write_bytes(b"abc")
+        for read in (self.executor._artifact_get, self.executor._read_file):
+            with self.assertRaises(OperatorError):
+                read({"path": str(path), "max_bytes": 0})
+
+    def test_artifact_growth_during_read_fails_without_unbounded_io(self):
+        path = self.repo / "canary"
+        path.write_bytes(b"abc")
+        with path.open("rb") as stream:
+            reader = MagicMock(wraps=stream)
+            reader.__enter__.return_value = reader
+
+            def grow(count=-1):
+                with open(path, "ab") as out:
+                    out.write(b"defgh")
+                return stream.read(count)
+
+            reader.read.side_effect = grow
+            with patch.object(Path, "open", return_value=reader), self.assertRaises(OperatorError):
+                self.executor._artifact_payload(path, max_bytes=3)
+            reader.read.assert_called_once_with(4)
+
     def test_artifact_put_and_get_round_trip(self):
         data = b"\x00binary\xffpayload"
         put = self.executor.execute(
@@ -436,7 +476,8 @@ class ExecutorTests(unittest.TestCase):
 
     def test_artifact_put_rejects_oversize(self):
         self.executor.policy["max_inline_artifact_bytes"] = 3
-        with self.assertRaisesRegex(OperatorError, "inline maximum"):
+        with patch.object(base64, "b64decode", side_effect=AssertionError("decoded too early")), \
+                self.assertRaisesRegex(OperatorError, "inline maximum"):
             self.executor.execute(
                 self.request(
                     "artifact_put",
