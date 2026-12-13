@@ -78,8 +78,7 @@ def snapshot_bundle(repo: Path, sha: str, destination: Path) -> None:
         git(staging,'bundle','create',str(destination),'refs/heads/snapshot')
 
 
-def seal_git(payload: Path) -> str:
-    """Copy the Apple-signed Git binary; no developer-tool launcher at execution."""
+def apple_git() -> Path:
     binary=Path(subprocess.check_output(['/usr/bin/xcrun','--find','git'],text=True).strip()).resolve(strict=True)
     approved=(binary==Path('/Library/Developer/CommandLineTools/usr/bin/git') or
               (len(binary.parts)==8 and binary.parts[1]=='Applications'
@@ -92,6 +91,12 @@ def seal_git(payload: Path) -> str:
             raise ValueError('Git toolchain contains a path alias')
     if not binary.is_file() or binary.stat().st_nlink!=1:
         raise ValueError('Git executable is not an unaliased regular file')
+    return binary
+
+
+def seal_git(payload: Path) -> str:
+    """Copy the Apple-signed Git binary; no developer-tool launcher at execution."""
+    binary=apple_git()
     target=payload/'runtimes/git/bin/git'
     target.parent.mkdir(parents=True)
     shutil.copyfile(binary,target)

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import subprocess
 import sys
 
@@ -92,6 +93,53 @@ def file_hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def seal_https(payload):
+    from do_again.supervisor.fixture import check
+
+    git = build.apple_git()
+    directory = payload / "runtimes/git/bin"
+    check(file_hash(git) == file_hash(directory / "git"))
+    core = git.parent.parent / "libexec/git-core"
+    source = (core / "git-remote-https").resolve(strict=True)
+    check(source.parent == core and source.name in ("git-remote-http", "git-remote-https") and source.is_file())
+    target = directory / "git-remote-https"
+    with source.open("rb") as src, target.open("xb") as dest:
+        shutil.copyfileobj(src, dest)
+    try:
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R",
+                        '=anchor apple and identifier "com.apple.git-remote-http"', str(target)],
+                       timeout=15, check=True, capture_output=True)
+        target.chmod(0o755)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+
+
+def check_client_package(payload):
+    from do_again.supervisor.fixture import check
+
+    python = payload / "runtimes/python/bin/python3"
+    git = payload / "runtimes/git/bin/git"
+    env = dict(PATH=str(git.parent) + ":/usr/bin:/bin", HOME=str(payload), GIT_EXEC_PATH=str(git.parent),
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_ALLOW_PROTOCOL="https",
+               GIT_TERMINAL_PROMPT="0")
+    path = subprocess.check_output([str(git), "--exec-path"], env=env, cwd=payload,
+                                   stderr=subprocess.PIPE, timeout=10, text=True)
+    check(path.strip() == str(git.parent))
+    probe = """import sys
+from pathlib import Path
+package = Path(sys.argv[1])
+sys.path.insert(0, str(package))
+from do_again.service import daemon, canary
+from do_again.supervisor.fixture import check, verify_git_path
+check(all(Path(module.__file__).is_relative_to(package) for name, module in sys.modules.items()
+          if name == 'do_again' or name.startswith('do_again.')))
+verify_git_path(Path(sys.argv[2]))
+"""
+    subprocess.run([str(python), "-I", "-S", "-B", "-c", probe, str(payload / "package"), str(git)],
+                   env=env, cwd=payload, check=True, capture_output=True, timeout=15)
+
+
 def stage(source, output, config):
     from do_again.core import read_canary as c
     from do_again.core.schema import canonical_json, request_fingerprint
@@ -113,6 +161,8 @@ def stage(source, output, config):
     (payload / "config.json").write_bytes(canonical_json(config) + b"\n")
     build.seal_runtime(payload)
     build.seal_git(payload)
+    seal_https(payload)
+    check_client_package(payload)
     files = {}
     for path in sorted(payload.rglob("*")):
         check(not path.is_symlink() and (path.is_dir() or path.is_file() and path.stat().st_nlink == 1))
@@ -121,7 +171,7 @@ def stage(source, output, config):
             check(not set("\r\n\\").intersection(name))
             files[name] = file_hash(path)
     check("runtimes/python/bin/python3" in files and "runtimes/git/bin/git" in files
-          and "package/do_again/supervisor/fixture.py" in files)
+          and "runtimes/git/bin/git-remote-https" in files and "package/do_again/supervisor/fixture.py" in files)
     manifest = dict(schema_version=1, source_sha=revision, files=files)
     (payload / "manifest.json").write_bytes(canonical_json(manifest) + b"\n")
     digest = file_hash(payload / "manifest.json")
@@ -132,6 +182,7 @@ def stage(source, output, config):
     return dict(source_sha=revision, package_sha256=request_fingerprint(
                     {k: v for k, v in files.items() if k.startswith("package/")}),
                 python_sha256=files["runtimes/python/bin/python3"], git_sha256=files["runtimes/git/bin/git"],
+                git_https_sha256=files["runtimes/git/bin/git-remote-https"],
                 policy_sha256=files["policy.json"], manifest_sha256=digest,
                 config_sha256=request_fingerprint(config), checksums_sha256=file_hash(payload / "MANIFEST.sha256"),
                 expired_example=request_fingerprint(expired), maintenance=True, production_ready=False)

@@ -134,6 +134,13 @@ def grant(config, request, *, manifest_sha256, native_proof_sha256, destination_
                 control_tip=control_tip, epoch=2, gestures=1)
 
 
+def verify_git_path(git: Path):
+    helper = git.with_name("git-remote-https")
+    check(shutil.which("git") == str(git) and os.environ.get("GIT_EXEC_PATH") == str(git.parent)
+          and os.environ.get("GIT_ALLOW_PROTOCOL") == "https" and os.environ.get("GIT_TERMINAL_PROMPT") == "0"
+          and not helper.is_symlink() and helper.is_file() and os.access(helper, os.X_OK))
+
+
 def verify_client_install(repo: Path, status: dict):
     from .macos_execution import private_root_file
 
@@ -151,9 +158,11 @@ def verify_client_install(repo: Path, status: dict):
           and config["source_sha"] == status["source_sha"] == manifest["source_sha"]
           and request_fingerprint(config) == binding["config_sha256"]
           and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode
-          and Path(sys.executable) == Path(config["python"]) and shutil.which("git") == config["git"]
+          and Path(sys.executable) == Path(config["python"])
           and Path(__file__) == root / "package/do_again/supervisor/fixture.py")
+    verify_git_path(Path(config["git"]))
     for name in ("config.json", "policy.json", "runtimes/python/bin/python3", "runtimes/git/bin/git",
+                 "runtimes/git/bin/git-remote-https",
                  "package/do_again/supervisor/fixture.py", "package/do_again/service/canary.py",
                  "package/do_again/service/canary_agent.py"):
         path = root / name

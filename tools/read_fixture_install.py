@@ -49,7 +49,7 @@ def installed_package(root, checksum):
     from do_again.supervisor.fixture import validate_config
     config = json.loads((root / "config.json").read_bytes())
     project = validate_config(config)
-    guard(config["source_sha"] == manifest["source_sha"])
+    guard(config["source_sha"] == manifest["source_sha"] and "runtimes/git/bin/git-remote-https" in manifest["files"])
     return install, config, project
 
 
@@ -86,6 +86,7 @@ def install_closed(install, config, project):
     os.rename(STAGE, CURRENT)
     for executable in install["runtime_executables"](config, CURRENT):
         executable.chmod(0o755)
+    (CURRENT / "runtimes/git/bin/git-remote-https").chmod(0o755)
     shutil.copytree(CURRENT / "assigned", project.worktree)
     guard(worktree_authority(project.worktree) == MAIN)
     _read(project.worktree)

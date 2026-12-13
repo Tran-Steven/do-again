@@ -4,6 +4,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
+import shutil
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import sys
@@ -43,17 +45,23 @@ class IsolatedFixture(unittest.TestCase):
         self.project = fixture.validate_config(self.config)
 
     def test_distribution_stage_uses_tracked_source_and_an_expired_example(self):
-        def fake_runtime(rel):
-            def fake(payload):
-                p = payload / rel
-                p.parent.mkdir(parents=True)
-                p.write_bytes(b"synthetic native file")
-            return fake
+        def facade(rel, executable):
+            def write(payload):
+                path = payload / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f'#!/bin/sh\nexec {shlex.quote(executable)} "$@"\n')
+                path.chmod(0o700)
+            return write
 
-        output = self.root / "stage"
-        with patch.object(self.prep.build, "seal_runtime", fake_runtime("runtimes/python/bin/python3")), \
-                patch.object(self.prep.build, "seal_git", fake_runtime("runtimes/git/bin/git")):
-            report = self.prep.stage(SOURCE, output, self.config)
+        self.enterContext(patch.object(self.prep.build, "seal_runtime",
+                                       facade("runtimes/python/bin/python3", sys.executable)))
+        if sys.platform != "darwin":
+            self.enterContext(patch.object(self.prep.build, "seal_git",
+                                           facade("runtimes/git/bin/git", shutil.which("git"))))
+            self.enterContext(patch.object(self.prep, "seal_https",
+                                           facade("runtimes/git/bin/git-remote-https", "/usr/bin/false")))
+        output = self.root / "stage with spaces"
+        report = self.prep.stage(SOURCE, output, self.config)
         self.assertFalse(report["production_ready"])
         self.assertEqual(report["expired_example"], "c6537fb81adc9951ef960495ab6b1a7526a140972f9fd7dec113c89c706c0780")
         self.assertEqual(report["policy_sha256"], "de32f34a59fc42b7b6849368eb10241dd6db7183f5cefff9ebc6e3cb7db689b1")
@@ -71,8 +79,40 @@ class IsolatedFixture(unittest.TestCase):
         self.assertEqual({key: self.prep.file_hash(payload / key) for key in pins}, pins)
         self.assertEqual(pins["package/do_again/supervisor/fixture.py"],
                          self.prep.file_hash(SOURCE / "src/do_again/supervisor/fixture.py"))
+        self.assertEqual(report["git_https_sha256"], pins["runtimes/git/bin/git-remote-https"])
+        git = payload / "runtimes/git/bin/git"
+        with patch.dict(os.environ, dict(PATH=str(git.parent), GIT_EXEC_PATH=str(git.parent),
+                                         GIT_ALLOW_PROTOCOL="https", GIT_TERMINAL_PROMPT="0")):
+            fixture.verify_git_path(git)
+            for values in (dict(GIT_EXEC_PATH=str(self.root)), dict(GIT_ALLOW_PROTOCOL="file"),
+                           dict(GIT_TERMINAL_PROMPT="1"), dict(PATH=str(self.root))):
+                with patch.dict(os.environ, values), self.assertRaises(OperatorError):
+                    fixture.verify_git_path(git)
+            git.with_name("git-remote-https").chmod(0o600)
+            with self.assertRaises(OperatorError):
+                fixture.verify_git_path(git)
         with self.assertRaises(OperatorError):
             self.prep.stage(SOURCE, output, self.config)
+
+    def test_https_helper_requires_same_toolchain_and_verified_copy(self):
+        git = self.root / "toolchain/bin/git"
+        source = self.root / "toolchain/libexec/git-core/git-remote-http"
+        installed = self.root / "payload/runtimes/git/bin/git"
+        for file in (git, source, installed):
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b"test")
+        source.with_name("git-remote-https").symlink_to(source.name)
+        helper = installed.with_name("git-remote-https")
+        with patch.object(self.prep.build, "apple_git", return_value=git), \
+                patch.object(self.prep.subprocess, "run", side_effect=ValueError("signature rejected")) as verify:
+            with self.assertRaisesRegex(ValueError, "signature"):
+                self.prep.seal_https(self.root / "payload")
+            self.assertFalse(helper.exists())
+            verify.assert_called_once()
+            installed.write_bytes(b"different")
+            with self.assertRaises(OperatorError):
+                self.prep.seal_https(self.root / "payload")
+            self.assertFalse(helper.exists())
 
     def test_profile_rejects_expanded_authority_and_other_projects(self):
         for patch_value in ({"production_ready": True}, {"gestures": True}, {"branch": "main"},
