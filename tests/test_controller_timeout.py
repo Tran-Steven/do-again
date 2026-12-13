@@ -10,6 +10,7 @@ from do_again.browser import cdp
 from do_again.browser import runtime as browser
 from do_again.browser.errors import BrowserSubmissionUncertain
 from do_again.service import daemon
+from receipt_fixture import terminal
 
 
 class ControllerTimeoutTests(unittest.TestCase):
@@ -90,8 +91,9 @@ class ControllerTimeoutTests(unittest.TestCase):
             state = Path(tmp) / "state"
             repo = Path(tmp) / "repo"
             repo.mkdir()
-            queued = daemon._queue_receipt(state, {"request_id": "uncertain-1", "state": "succeeded"})
+            queued = daemon._queue_receipt(state, terminal("uncertain-1", state))
             with (
+                patch.object(daemon.admission, "require_active"),
                 patch.object(daemon, "activate_project"),
                 patch.object(daemon, "ensure_browser_running"),
                 patch.object(daemon, "notify_receipts", side_effect=BrowserSubmissionUncertain("uncertain")),

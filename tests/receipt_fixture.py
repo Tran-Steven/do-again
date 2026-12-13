@@ -1,0 +1,102 @@
+"""Disconnected DOM and receipt fixtures for the real runtime and outbox."""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from unittest.mock import patch
+
+from do_again.browser import cdp
+from do_again.browser import runtime as browser
+from do_again.service import daemon
+
+
+PIN = {"surface": "Chat", "model": "GPT-6.2", "effort": "High"}
+
+
+def terminal(rid, state=None):
+    digest = hashlib.sha256(rid.encode()).hexdigest()
+    row = {"request_id": rid, "request_fingerprint": digest, "state": "succeeded"}
+    if state is not None:
+        daemon.atomic_json(state / "ledger" / f"{rid}.json", {
+            "state": "terminal", "request_fingerprint": digest, "receipt": row,
+        })
+    return row
+
+
+def answer(prompt, receipts, url, *, prior=4):
+    header = re.search(r"DO_AGAIN_RECEIPT_ACK token=[a-f0-9]{32}", prompt)[0]
+    lines = [" ".join(r[key] for key in ("request_id", "state", "request_fingerprint")) for r in receipts]
+    if "result.result.sha256" in prompt:
+        result = receipts[0]["result"]["result"]
+        lines[0] += f" {result['size_bytes']} {result['sha256']}"
+    return dict(url=url, users=prior + 1, accepted=True, following=1, count=prior + 1,
+                matching_users=1, user_id=f"question-{prior+1}", assistant_id=f"answer-{prior+1}",
+                previous_user_id=f"question-{prior}" if prior else None, busy=False,
+                surfaces=["Chat"], controls=["GPT-6.2 High"], latest="\n".join([header, *lines]))
+
+
+class ReceiptSurface:
+    def __init__(self, test, repo, *, lost=False):
+        self.url = "https://chatgpt.com/c/bound"
+        self.record = {"chat_url": self.url, "control_branch": "operator-control"}
+        self.target = cdp.Target("target", self.url, "", "ws://127.0.0.1/unused")
+        self.receipts = []
+        self.messages = []
+        self.lost = lost
+        self.draft = ""
+        self.reply = None
+        test.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(repo / "fake-home")}))
+
+        def mock(module, method, **kwargs):
+            return test.enterContext(patch.object(module, method, **kwargs))
+
+        self.admission = mock(daemon.admission, "require_active", return_value={
+            "goal_revision": "test", "epoch": 1, "unresolved_executions": [],
+        })
+        self.start = mock(daemon, "ensure_browser_running", return_value={"port": 9224})
+        mock(daemon, "activate_project")
+        mock(browser, "ensure_browser_running", return_value={"port": 9224})
+        mock(browser, "project_record", return_value=self.record)
+        self.find = mock(browser, "_find_chatgpt_target", return_value=self.target)
+        mock(browser, "wait_for_authenticated", return_value=(self.target, {}))
+        self.contains = mock(browser, "_page_contains", return_value=False)
+        self.rollover = mock(browser, "_rollover_needed", return_value=False)
+        mock(browser, "_context_limit_warning", return_value="")
+        mock(browser.time, "sleep")
+        self.snapshot = mock(browser, "_assistant_snapshot", side_effect=lambda target: {
+            "url": self.url, "count": 4 + len(self.messages), "busy": False,
+        })
+        self.answers = mock(browser, "_answer_state", side_effect=self.observe)
+        self.composer = mock(browser, "_composer_state", side_effect=self.compose)
+        mock(cdp, "insert_text", side_effect=self.insert)
+        self.enter = mock(cdp, "press_enter", side_effect=self.send)
+        self.notify = mock(daemon, "notify_receipts", side_effect=self.dispatch)
+
+    def dispatch(self, repo, receipts, **kwargs):
+        self.receipts = receipts
+        return browser.notify_receipts(repo, receipts, **kwargs)
+
+    def compose(self, target, text, *, focus=False):
+        return {
+            "url": self.url, "users": 4 + len(self.messages), "last_user_id": f"question-{4+len(self.messages)}",
+            "empty": not self.draft, "focused": True, "busy": False, "matches": self.draft == text,
+            "surfaces": ["Chat"], "controls": ["GPT-6.2 High"], "matching_users": self.messages.count(text),
+            "accepted": self.messages and self.messages[-1] == text,
+        }
+
+    def insert(self, target, text):
+        self.draft = text
+
+    def send(self, target):
+        self.messages.append(self.draft)
+        self.draft = ""
+        if self.lost:
+            raise TimeoutError("lost click response")
+
+    def observe(self, target, prompt, users):
+        if not self.messages or self.messages[-1] != prompt or users != 4 + len(self.messages):
+            raise browser.BrowserError("no exact user turn")
+        if self.reply is False:
+            raise browser.BrowserError("reply missing")
+        return answer(prompt, self.receipts, self.url, prior=users - 1) | (self.reply or {})

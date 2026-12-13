@@ -8,276 +8,219 @@ from pathlib import Path
 from unittest.mock import patch
 
 from do_again.browser.errors import BrowserSubmissionUncertain
-from do_again.browser import runtime as browser
 from do_again.service import daemon
+from receipt_fixture import PIN, ReceiptSurface, answer, terminal
 
 
 class DurableBrowserUncertaintyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.repo = Path(self.temp.name) / "Sonary"
+        self.repo = Path(self.temp.name) / "project"
         self.repo.mkdir()
         self.state = Path(self.temp.name) / "state"
         self.state.mkdir()
+        self.route = self.repo / "do-again-chat-route.json"
+        self.route.write_text(json.dumps(PIN))
+        self.surface = ReceiptSurface(self, self.repo, lost=True)
+        self.clock = self.enterContext(patch.object(daemon.time, "time", return_value=1000))
 
-    def _mocks(self):
-        from contextlib import ExitStack
+    def enqueue(self, rid):
+        return daemon._queue_receipt(self.state, terminal(rid, self.state))
 
-        st = ExitStack()
-        st.enter_context(patch.object(daemon.time, "sleep"))
-        self.addCleanup(st.close)
-        st.enter_context(patch.object(daemon, "activate_project"))
-        st.enter_context(patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}))
-        st.enter_context(patch.object(browser, "project_record", return_value={"chat_url": "https://chatgpt.com/c/bound"}))
-        st.enter_context(patch.object(browser, "_find_chatgpt_target", return_value=object()))
-        contain = st.enter_context(patch.object(browser, "_page_contains", return_value=False))
-        st.enter_context(patch.object(browser, "_assistant_snapshot", return_value={"busy": True, "latest": ""}))
-        def dispatch(repo, receipts, *, before_dispatch, evidence):
-            evidence.update(control_branch="operator-control", required_route=browser.project_route(repo))
-            before_dispatch("https://chatgpt.com/c/bound")
-            raise BrowserSubmissionUncertain("unknown after click")
-
-        notify = st.enter_context(patch.object(daemon, "notify_receipts", side_effect=dispatch))
-        return contain, notify
-
-    def _enqueue(self, id):
-        return daemon._queue_receipt(self.state, {"request_id": id, "state": "succeeded"})
-
-    def _uncertain(self):
-        return json.loads(daemon._uncertain_delivery_path(self.state).read_text())
-
-    def test_timeout_persists_exact_batch_and_never_replays(self):
-        a = self._enqueue("req-a")
-        b = self._enqueue("req-b")
-        contain, notify = self._mocks()
-        with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._drain_browser_outbox_locked(self.repo, self.state)
-        self.assertEqual(notify.call_count, 1)
-        self.assertTrue(a.exists())
-        self.assertTrue(b.exists())
-        saved = self._uncertain()
-        self.assertEqual(saved["request_ids"], ["req-a", "req-b"])
-        self.assertEqual(saved["chat_url"], "https://chatgpt.com/c/bound")
-        self.assertEqual(saved["batch_marker"], "DO_AGAIN_RECEIPTS_READY request_ids=req-a,req-b")
-        for _ in range(12):
-            with self.assertRaises(BrowserSubmissionUncertain):
-                daemon._drain_browser_outbox_locked(self.repo, self.state)
-        self.assertEqual(notify.call_count, 1)
-        self.assertTrue(a.exists())
-        self.assertTrue(b.exists())
-        self.assertEqual(contain.call_count, 12)
-
-    def test_reconciled_marker_clears_only_old_batch_and_resumes_later(self):
-        a = self._enqueue("req-a")
-        contain, notify = self._mocks()
-        with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._drain_browser_outbox_locked(self.repo, self.state)
-        b = self._enqueue("req-b")
-        contain.return_value = True
-        self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 1)
-        self.assertFalse(a.exists())
-        self.assertTrue(b.exists())
-        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
-        self.assertEqual(notify.call_count, 1)
-        saved=json.loads((self.state/"browser_status.json").read_text())
-        self.assertEqual(saved["state"], "queued")
-        notify.side_effect = None
-        notify.return_value = {"response":"already_delivered"}
-        self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 1)
-        self.assertFalse(b.exists())
-
-    def test_restart_and_chat_mismatch_halt_before_any_resend(self):
-        path = self._enqueue("req-1")
-        contain, notify = self._mocks()
-        with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._drain_browser_outbox_locked(self.repo, self.state)
-        with patch.object(browser, "project_record", return_value={"chat_url": "https://chatgpt.com/c/not-bound"}):
-            with self.assertRaisesRegex(BrowserSubmissionUncertain, "different conversation"):
-                daemon._drain_browser_outbox_locked(self.repo, self.state)
+    def test_changed_local_ledger_prevents_gesture_or_acceptance(self):
+        path = self.enqueue("bound-ledger")
+        ledger = self.state / "ledger" / path.name
+        saved = json.loads(ledger.read_bytes())
+        daemon.atomic_json(ledger, saved | {"request_fingerprint": "e"*64})
+        self.uncertain()
+        self.surface.enter.assert_not_called()
+        daemon.atomic_json(ledger, saved)
+        self.uncertain()
+        daemon.atomic_json(ledger, saved | {"state": "started"})
+        self.uncertain()
         self.assertTrue(path.exists())
-        self.assertEqual(notify.call_count, 1)
-        contain.assert_not_called()
+        self.surface.answers.assert_not_called()
 
-    def test_unacknowledged_after_deadline_creates_durable_local_incident_once(self):
-        self._enqueue("req-blocked")
-        contain, notify = self._mocks()
-        with patch.object(daemon.time, "time", return_value=1000):
-            with self.assertRaises(BrowserSubmissionUncertain):
-                daemon._drain_browser_outbox_locked(self.repo, self.state)
-        with patch.object(daemon.time, "time", return_value=1400):
-            with self.assertRaises(BrowserSubmissionUncertain):
-                daemon._drain_browser_outbox_locked(self.repo, self.state)
-        incident = self.state / "incidents/browser-submission-unacknowledged.json"
-        self.assertTrue(incident.is_file())
-        self.assertEqual(json.loads(incident.read_text())["request_ids"], ["req-blocked"])
-        before = incident.stat().st_mtime_ns
-        with patch.object(daemon.time, "time", return_value=2000):
-            with self.assertRaises(BrowserSubmissionUncertain):
-                daemon._drain_browser_outbox_locked(self.repo, self.state)
-        self.assertEqual(incident.stat().st_mtime_ns, before)
-        notify.assert_called_once()
+    def pending(self):
+        return daemon._read_uncertain_delivery(self.state)
 
-    def test_clicked_without_chat_ack_is_not_considered_delivered(self):
-        a=self._enqueue("req-submitted")
-        contain,notify=self._mocks()
-        def submit(repo, receipts, *, before_dispatch, evidence):
-            before_dispatch("https://chatgpt.com/c/bound")
-            return {"response": "submitted"}
+    def drain(self):
+        return daemon._drain_browser_outbox_locked(self.repo, self.state)
 
-        notify.side_effect=submit
-        with self.assertRaisesRegex(BrowserSubmissionUncertain,"not yet verified"):
-            daemon._drain_browser_outbox_locked(self.repo,self.state)
-        self.assertTrue(a.exists())
-        self.assertTrue(daemon._uncertain_delivery_path(self.state).exists())
-        self.assertEqual(notify.call_count,1)
-        contain.return_value=True
-        self.assertEqual(daemon._drain_browser_outbox_locked(self.repo,self.state),1)
-        self.assertFalse(a.exists())
-        notify.assert_called_once()
-
-    def test_safe_restart_after_crash_before_first_send_never_replays(self):
-        a=self._enqueue("req-crashed")
-        contain,notify=self._mocks()
-        # Simulate process crash after the intent was durably recorded but
-        # before the first browser send, by writing the exact prepared state.
-        daemon.atomic_json(daemon._uncertain_delivery_path(self.state),{
-            "schema_version":1,
-            "request_ids":["req-crashed"],
-            "batch_marker":"DO_AGAIN_RECEIPTS_READY request_ids=req-crashed",
-            "chat_url":"https://chatgpt.com/c/bound",
-            "first_seen_epoch":1000,
-            "state":"preparing"
-        })
+    def uncertain(self):
         with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._drain_browser_outbox_locked(self.repo,self.state)
-        self.assertTrue(a.exists())
-        notify.assert_not_called()
+            self.drain()
 
-    def test_old_preparing_batch_sends_one_read_only_ack_and_never_replays_original(self):
-        pin = {"surface": "Chat", "model": "GPT-6.2", "effort": "High"}
-        (self.repo / "do-again-chat-route.json").write_text(json.dumps(pin))
+    def confirmation(self):
+        return json.loads((self.state / "browser_deliveries.json").read_text())["last_confirmation"]
 
-        original = self._enqueue("jobpipe-complete")
-        contain, notify = self._mocks()
-        with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._drain_browser_outbox_locked(self.repo,self.state)
-        notify.assert_called_once()
-        url = "https://chatgpt.com/c/bound"
-        snap = {"url": url, "busy": False, "latest": ""}
-        def send(target, prompt, **kwargs):
-            if "evidence" in kwargs:
-                kwargs["evidence"].update(
-                    prior_user_turns=4, observed_route=pin, chat_url=url,
-                    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
-                )
-                kwargs["before_dispatch"]()
-            return {"response": "submitted"}
+    def test_lost_reply_restarts_and_only_a_stable_answer_settles_the_reserved_batch(self):
+        a = self.enqueue("req-a")
+        b = self.enqueue("req-b")
+        self.uncertain()
+        saved = self.pending()
+        self.assertEqual(saved["request_ids"], ["req-a", "req-b"])
+        self.assertEqual(saved["batch_marker"], "DO_AGAIN_RECEIPTS_READY request_ids=req-a,req-b")
+        self.assertEqual(saved["chat_url"], self.surface.url)
+        self.assertFalse(any(r["request_fingerprint"] in self.surface.messages[0] for r in self.surface.receipts))
+        c = self.enqueue("req-c")
+        self.surface.reply = False
+        self.surface.contains.return_value = True
+        for _ in range(3):
+            self.uncertain()
+        self.assertTrue(a.exists() and b.exists() and c.exists())
+        self.surface.reply = None
+        self.assertEqual(self.drain(), 2)
+        self.assertFalse(a.exists() or b.exists())
+        self.assertTrue(c.exists())
+        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
+        self.surface.notify.assert_called_once()
+        self.surface.enter.assert_called_once()
+        self.assertEqual(json.loads((self.state / "browser_status.json").read_text())["state"], "queued")
+        confirmed = self.confirmation()
+        self.assertTrue(confirmed["receipt_fields_matched"])
+        self.assertFalse(confirmed["receipt_fetch_observed"] or confirmed["goal_transition_observed"])
 
-        with patch.object(browser,"_assistant_snapshot",return_value=snap), patch.object(
-            browser, "send_message", side_effect=send
-        ) as ack_send, patch.object(
-            browser, "_answer_state", side_effect=browser.BrowserError("unrelated turn")
-        ) as answer:
-            with patch.object(daemon.time,"time",return_value=1400):
-                state=self._uncertain()
-                state["first_seen_epoch"]=1000
-                daemon.atomic_json(daemon._uncertain_delivery_path(self.state),state)
-                with self.assertRaises(BrowserSubmissionUncertain):
-                    daemon._drain_browser_outbox_locked(self.repo,self.state)
-                ack_send.assert_called_once()
-                prompt=ack_send.call_args.args[1]
-                self.assertIn("READ-ONLY DELIVERY RECONCILIATION",prompt)
-                self.assertIn("Do not repeat any",prompt)
-                token=self._uncertain()["ack_probe_token"]
-                self.assertIn(token,prompt)
-                with self.assertRaises(BrowserSubmissionUncertain):
-                    daemon._drain_browser_outbox_locked(self.repo,self.state)
-                ack_send.assert_called_once()
-                self.assertTrue(original.exists())
-                snap.update(latest=token, url="https://chatgpt.com/c/wrong")
-                with self.assertRaises(BrowserSubmissionUncertain):
-                    daemon._drain_browser_outbox_locked(self.repo,self.state)
-                self.assertTrue(original.exists())
-                snap["url"] = url
-                # An exact echo in another turn of this same conversation is insufficient.
-                with self.assertRaises(BrowserSubmissionUncertain):
-                    daemon._drain_browser_outbox_locked(self.repo, self.state)
-                self.assertTrue(original.exists())
-                ready = dict(url=url, users=5, count=4, following=1, latest=token,
-                             busy=False, surfaces=["Chat"], controls=["GPT-6.2 High"])
-                for changed in ({"busy": True}, {"url": url + "-moved"},
-                                {"controls": ["GPT-6.2 Low"]}, {"latest": token + "x"}):
-                    answer.side_effect = [ready, dict(ready, **changed)]
-                    with self.assertRaises(BrowserSubmissionUncertain):
-                        daemon._drain_browser_outbox_locked(self.repo, self.state)
-                    self.assertTrue(original.exists())
-                answer.side_effect = [ready, ready]
-                self.assertEqual(daemon._drain_browser_outbox_locked(self.repo,self.state),1)
-                self.assertFalse(original.exists())
-                ack_send.assert_called_once()
-                self.assertEqual(answer.call_args.args[1:], (prompt, 5))
-                record = json.loads((self.state / "browser_deliveries.json").read_text())
-                confirmation = record["last_confirmation"]
-                self.assertEqual(confirmation["kind"], "bound_read_only_probe")
-                self.assertEqual(confirmation["reply_sha256"], hashlib.sha256(token.encode()).hexdigest())
-                self.assertEqual(confirmation["dispatch"]["prior_user_turns"], 4)
-                self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
-                notify.assert_called_once()
+    def test_marker_already_visible_without_reservation_is_a_hold_even_if_it_disappears(self):
+        queued = self.enqueue("existing")
+        self.surface.contains.return_value = True
+        self.uncertain()
+        self.surface.contains.return_value = False
+        self.uncertain()
+        self.assertTrue(queued.exists())
+        self.surface.enter.assert_not_called()
+        self.surface.notify.assert_called_once()
 
-    def test_acknowledgment_timeout_survives_restart_without_resend(self):
-        self._enqueue("jobpipe-done")
-        _, notify=self._mocks()
-        with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._drain_browser_outbox_locked(self.repo,self.state)
-        state=self._uncertain()
-        state["first_seen_epoch"]=1000
-        daemon.atomic_json(daemon._uncertain_delivery_path(self.state),state)
-        with patch.object(browser,"_assistant_snapshot",return_value={"url":"https://chatgpt.com/c/bound","busy":False,"latest":""}),patch.object(
-            browser,"send_message",side_effect=TimeoutError("CDP uncertain")
-        ) as send, patch.object(daemon.time,"time",return_value=1400):
-            with self.assertRaises(BrowserSubmissionUncertain):
-                daemon._drain_browser_outbox_locked(self.repo,self.state)
-            with self.assertRaises(BrowserSubmissionUncertain):
-                daemon._drain_browser_outbox_locked(self.repo,self.state)
-        send.assert_called_once()
-        notify.assert_called_once()
-        self.assertTrue(self._uncertain()["ack_probe_token"])
-        self.assertTrue((self.state/"incidents/browser-submission-unacknowledged.json").exists())
+    def test_submitted_click_and_altered_or_virtualized_turn_never_clear(self):
+        self.surface.lost = False
+        queued = self.enqueue("bound-turn")
+        self.uncertain()
+        original = self.surface.messages[-1]
+        self.surface.contains.return_value = True
+        for changed in (original + " appended", "manual " + original, "", original.split(".")[0]):
+            self.surface.messages[-1] = changed
+            self.uncertain()
+        self.surface.messages[-1] = original
+        exact = answer(original, self.surface.receipts, self.surface.url)
+        deltas = [
+            {"accepted": False}, {"users": 4}, {"count": 6}, {"busy": True}, {"matching_users": 2},
+            {"following": 0}, {"following": 2}, {"previous_user_id": "other"}, {"assistant_id": "new-answer"},
+            {"user_id": "different-message"}, {"user_id": None}, {"url": self.surface.url + "-wrong"},
+            {"controls": ["GPT-6.2 Low"]}, {"controls": ["GPT-6.3 High"]}, {"surfaces": ["Codex"]},
+            {"latest": exact["latest"] + "x"}, {"latest": exact["latest"].splitlines()[0]},
+        ]
+        for delta in deltas:
+            with self.subTest(delta=delta):
+                self.surface.answers.side_effect = [exact, exact | delta]
+                self.uncertain()
+                self.assertTrue(queued.exists())
+        self.surface.answers.side_effect = [exact, exact]
+        self.assertEqual(self.drain(), 1)
+        self.surface.enter.assert_called_once()
+        self.assertEqual(self.confirmation()["kind"], "bound_receipt_reply")
 
     def test_changed_binding_cannot_redirect_a_probe_or_relabel_a_receipt(self):
-        path = self._enqueue("bound-only")
-        _, notify = self._mocks()
-        with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._drain_browser_outbox_locked(self.repo, self.state)
-        state = dict(self._uncertain(), first_seen_epoch=1000)
-        record = {"chat_url": state["chat_url"], "control_branch": "another-branch"}
-        with patch.object(browser, "send_message") as send, patch.object(
-            browser, "_assistant_snapshot", return_value={"url": state["chat_url"], "busy": False}
-        ), patch.object(browser, "project_record", return_value=record):
-            for changed in ({}, {"batch_marker": ""}, {"request_ids": ["../other"]}):
-                daemon.atomic_json(daemon._uncertain_delivery_path(self.state), dict(state, **changed))
-                with self.assertRaises(BrowserSubmissionUncertain):
-                    daemon._drain_browser_outbox_locked(self.repo, self.state)
-            record["control_branch"] = "operator-control"
-            daemon.atomic_json(daemon._uncertain_delivery_path(self.state), state)
-            (self.repo / "do-again-chat-route.json").write_text(json.dumps(
-                {"surface": "Chat", "model": "GPT-6.2", "effort": "High"}
-            ))
-            with self.assertRaises(BrowserSubmissionUncertain):
-                daemon._drain_browser_outbox_locked(self.repo, self.state)
-            send.assert_not_called()
-        notify.assert_called_once()
+        path = self.enqueue("bound-only")
+        self.uncertain()
+        self.clock.return_value = 1400
+        self.surface.contains.return_value = True
+        saved = self.pending()
+        journal = daemon._uncertain_delivery_path(self.state)
+        for delta in ({"chat_url": self.surface.url + "-other"}, {"control_branch": "other"}):
+            with patch.dict(self.surface.record, delta):
+                self.uncertain()
+        for delta in ({"batch_marker": ""}, {"request_ids": ["../outside"]}, {"dispatch": {}},
+                      {"dispatch": saved["dispatch"] | {"prompt_sha256": "0"*64}},
+                      {"dispatch": saved["dispatch"] | {"prior_user_turns": 2}},
+                      {"request_fingerprints": {"bound-only": "0"*64}}, {"reservation_id": "e"*32},
+                      {"first_seen_epoch": 1}):
+            daemon.atomic_json(journal, saved | delta)
+            self.uncertain()
+        daemon.atomic_json(journal, saved)
+        self.route.write_text(json.dumps(PIN | {"effort": "Low"}))
+        self.uncertain()
+        self.route.write_text(json.dumps(PIN))
+        daemon.atomic_json(path, terminal("bound-only") | {"state": "failed"})
+        self.uncertain()
         self.assertTrue(path.exists())
+        self.surface.enter.assert_called_once()
+        self.surface.answers.assert_not_called()
 
-    def test_no_browser_message_cannot_clear_outbox(self):
-        self._enqueue("req-1")
-        self._mocks()
-        with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._drain_browser_outbox_locked(self.repo, self.state)
-        with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._drain_browser_outbox_locked(self.repo, self.state)
-        self.assertEqual(len(daemon._pending_outbox(self.state)), 1)
+    def test_old_prepared_journal_remains_readable_and_neither_probes_nor_replays(self):
+        queued = self.enqueue("req-crashed")
+        state = {
+            "schema_version": 1, "request_ids": ["req-crashed"],
+            "batch_marker": "DO_AGAIN_RECEIPTS_READY request_ids=req-crashed",
+            "chat_url": self.surface.url, "first_seen_epoch": 1, "state": "preparing",
+            "receipt_fingerprints": {"req-crashed": daemon._receipt_fingerprint(terminal("req-crashed"))},
+        }
+        daemon.atomic_json(daemon._uncertain_delivery_path(self.state), state)
+        self.surface.contains.return_value = True
+        self.uncertain()
+        self.assertEqual(self.pending(), state)
+        self.assertTrue(queued.exists())
+        self.surface.enter.assert_not_called()
+        self.surface.notify.assert_not_called()
+
+    def test_probe_has_its_own_unique_reserved_turn_and_never_replays_the_notification(self):
+        queued = self.enqueue("probe-ready")
+        self.uncertain()
+        self.clock.return_value = 1400
+        self.surface.reply = False
+        self.uncertain()
+        self.assertEqual(len(self.surface.messages), 2)
+        original, probe = self.surface.messages
+        self.assertIn("READ-ONLY DELIVERY RECONCILIATION", probe)
+        self.assertIn("Do not repeat any", probe)
+        state = self.pending()
+        self.assertNotEqual(state["reservation_id"], state["ack_probe_token"])
+        self.assertIn(state["ack_probe_token"], probe)
+        self.uncertain()
+        exact = answer(probe, self.surface.receipts, self.surface.url, prior=5)
+        for delta in ({"busy": True}, {"url": self.surface.url + "-wrong"}, {"controls": ["GPT-6.2 Low"]},
+                      {"latest": exact["latest"] + "x"}, {"latest": original}, {"user_id": "other"}):
+            self.surface.answers.side_effect = [exact, exact | delta]
+            self.uncertain()
+            self.assertTrue(queued.exists())
+        self.surface.answers.side_effect = [exact, exact]
+        self.assertEqual(self.drain(), 1)
+        self.assertFalse(queued.exists())
+        self.surface.notify.assert_called_once()
+        self.assertEqual(self.surface.enter.call_count, 2)
+        self.assertEqual(self.surface.answers.call_args.args[1:], (probe, 6))
+        confirmation = self.confirmation()
+        self.assertEqual(confirmation["kind"], "bound_read_only_probe")
+        self.assertEqual(confirmation["reply_sha256"], hashlib.sha256(exact["latest"].encode()).hexdigest())
+
+    def test_ambiguous_probe_gets_one_incident_across_restart(self):
+        self.enqueue("probe-timeout")
+        self.uncertain()
+        self.clock.return_value = 1400
+        self.surface.reply = False
+        self.uncertain()
+        self.uncertain()
+        incident = self.state / "incidents/browser-submission-unacknowledged.json"
+        before = incident.stat().st_mtime_ns
+        self.clock.return_value = 2100
+        self.uncertain()
+        self.assertEqual(incident.stat().st_mtime_ns, before)
+        self.assertEqual(json.loads(incident.read_text())["request_ids"], ["probe-timeout"])
+        self.assertEqual(self.surface.enter.call_count, 2)
+        self.assertTrue(self.pending()["ack_probe_token"])
+
+    def test_busy_target_or_missing_tab_does_not_authorize_probe(self):
+        path = self.enqueue("req-blocked")
+        self.uncertain()
+        self.clock.return_value = 1400
+        self.surface.reply = False
+        self.surface.snapshot.side_effect = None
+        self.surface.snapshot.return_value = dict(url=self.surface.url, busy=True)
+        self.uncertain()
+        self.surface.find.return_value = None
+        self.uncertain()
+        self.surface.enter.assert_called_once()
+        self.assertTrue(path.exists())
 
 
 if __name__ == "__main__":

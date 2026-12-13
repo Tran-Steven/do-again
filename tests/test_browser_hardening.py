@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 from do_again.browser import cdp
 from do_again.browser import runtime as browser
 from do_again.service import daemon
+from receipt_fixture import ReceiptSurface, terminal
 
 
 class BrowserHardeningTests(unittest.TestCase):
@@ -240,8 +241,8 @@ class BrowserHardeningTests(unittest.TestCase):
 
     def test_missing_chat_does_not_drop_durable_receipt(self):
         state = self.root / "state"
-        path = daemon._queue_receipt(state, {"request_id": "req-missing"})
-        with patch.object(daemon, "ensure_browser_running"):
+        path = daemon._queue_receipt(state, terminal("req-missing", state))
+        with patch.object(daemon, "ensure_browser_running"), patch.object(daemon.admission, "require_active"):
             with self.assertRaises(browser.BrowserError):
                 daemon._drain_browser_outbox(self.repo, state)
         self.assertTrue(path.exists())
@@ -261,7 +262,8 @@ class BrowserHardeningTests(unittest.TestCase):
 
     def test_two_delivery_workers_send_each_receipt_once(self):
         state = self.root / "state"
-        daemon._queue_receipt(state, {"request_id": "req-concurrent"})
+        daemon._queue_receipt(state, terminal("req-concurrent", state))
+        surface = ReceiptSurface(self, self.repo)
         barrier = threading.Barrier(2)
         errors = []
 
@@ -269,10 +271,12 @@ class BrowserHardeningTests(unittest.TestCase):
             try:
                 barrier.wait(timeout=5)
                 daemon._drain_browser_outbox(self.repo, state)
+            except browser.BrowserSubmissionUncertain:
+                pass
             except Exception as exc:
                 errors.append(exc)
 
-        with patch.object(daemon, "activate_project"), patch.object(daemon, "ensure_browser_running"), patch.object(daemon, "notify_receipts", return_value={"response":"already_delivered"}) as send:
+        with self.subTest("concurrent drain"):
             threads = [threading.Thread(target=worker) for _ in range(2)]
             for thread in threads:
                 thread.start()
@@ -280,7 +284,8 @@ class BrowserHardeningTests(unittest.TestCase):
                 thread.join(timeout=5)
             self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(errors, [])
-        send.assert_called_once()
+        surface.notify.assert_called_once()
+        surface.enter.assert_called_once()
         self.assertEqual(daemon._pending_outbox(state), [])
 
     def test_daemon_executes_local_agent_when_browser_requires_auth(self):

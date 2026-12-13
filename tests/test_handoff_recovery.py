@@ -13,6 +13,7 @@ from do_again.browser import cdp
 from do_again.browser import runtime as browser
 from do_again.browser.errors import BrowserAuthRequired, BrowserSubmissionUncertain
 from do_again.service import daemon
+from receipt_fixture import ReceiptSurface, answer, terminal
 
 
 class SimulatedCrash(BaseException):
@@ -21,6 +22,7 @@ class SimulatedCrash(BaseException):
 
 class HandoffRecoveryTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(daemon.admission, "require_active"))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -32,7 +34,7 @@ class HandoffRecoveryTests(unittest.TestCase):
         self.addCleanup(env.stop)
         self.old = cdp.Target("old", "https://chatgpt.com/c/old", "", "ws://127.0.0.1/old")
         self.new = cdp.Target("new", "https://chatgpt.com/c/new", "", "ws://127.0.0.1/new")
-        self.receipt = {"request_id": "receipt-handoff", "state": "succeeded"}
+        self.receipt = terminal("receipt-handoff", self.state)
 
     def bind(self, target):
         return browser.register_project(
@@ -57,7 +59,8 @@ class HandoffRecoveryTests(unittest.TestCase):
             browser, "wait_for_authenticated",
             side_effect=lambda port, **kwargs: (kwargs["target"], {}),
         ))
-        stack.enter_context(patch.object(browser, "_assistant_snapshot", return_value={"busy": False}))
+        stack.enter_context(patch.object(browser, "_assistant_snapshot", return_value={"busy": False, "count": 0}))
+        self.answers = stack.enter_context(patch.object(browser, "_answer_state", side_effect=browser.BrowserError()))
         needed = stack.enter_context(patch.object(browser, "_rollover_needed", return_value=mode == "proactive"))
         warnings = ["maximum length", "maximum length", ""] if mode == "reactive" else None
         stack.enter_context(patch.object(browser, "_context_limit_warning", side_effect=warnings, return_value=""))
@@ -68,6 +71,7 @@ class HandoffRecoveryTests(unittest.TestCase):
         contains = stack.enter_context(patch.object(browser, "_page_contains", return_value=False))
         stack.enter_context(patch.object(cdp, "evaluate", side_effect=lambda tab, js, **kw: dict(
             url=tab.url, users=0, focused=True, empty=kw["user_gesture"], matches=not kw["user_gesture"],
+            surfaces=["Chat"], controls=["GPT-6.2 High"], matching_users=0,
         )))
         insert = stack.enter_context(patch.object(cdp, "insert_text"))
         stack.enter_context(patch.object(browser.time, "sleep"))
@@ -175,7 +179,7 @@ class HandoffRecoveryTests(unittest.TestCase):
 
     def assert_rollover_delivery(self, mode):
         queued = daemon._queue_receipt(self.state, self.receipt)
-        contains, rollover, press, _, _, _ = self.delivery_mocks(mode)
+        contains, rollover, press, insert, _, _ = self.delivery_mocks(mode)
         with self.assertRaises(BrowserSubmissionUncertain):
             daemon._drain_browser_outbox_locked(self.repo, self.state)
         self.assertEqual(daemon._read_uncertain_delivery(self.state)["chat_url"], self.new.url)
@@ -186,6 +190,10 @@ class HandoffRecoveryTests(unittest.TestCase):
         rollover.assert_called_once()
         press.assert_called_once_with(self.new)
         contains.return_value = True
+        with self.assertRaises(BrowserSubmissionUncertain):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.answers.side_effect = None
+        self.answers.return_value = answer(insert.call_args.args[1], [self.receipt], self.new.url, prior=0)
         self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 1)
         self.assertFalse(queued.exists())
         self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
@@ -228,14 +236,14 @@ class HandoffRecoveryTests(unittest.TestCase):
     def test_journal_write_failure_prevents_enter(self):
         queued = daemon._queue_receipt(self.state, self.receipt)
         _, _, press, insert, _, _ = self.delivery_mocks("proactive")
-        write = daemon.atomic_json
+        write = daemon.reserve_bytes
 
         def fail_intent(path, value):
             if path == daemon._uncertain_delivery_path(self.state):
                 raise OSError("intent disk write failed")
             return write(path, value)
 
-        with patch.object(daemon, "atomic_json", side_effect=fail_intent):
+        with patch.object(daemon, "reserve_bytes", side_effect=fail_intent):
             with self.assertRaisesRegex(OSError, "intent disk"):
                 daemon._drain_browser_outbox_locked(self.repo, self.state)
         self.assertTrue(queued.exists())
@@ -262,6 +270,7 @@ class HandoffRecoveryTests(unittest.TestCase):
             patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
+            patch.object(browser, "_page_contains", return_value=False),
             patch.object(browser, "_assistant_snapshot", return_value={"busy": False}),
             patch.object(browser, "_build_rollover_checkpoint", return_value=checkpoint),
             patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
@@ -320,6 +329,7 @@ class HandoffRecoveryTests(unittest.TestCase):
             patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
+            patch.object(browser, "_page_contains", return_value=False),
             patch.object(browser, "_assistant_snapshot", return_value={"busy": False}),
             patch.object(browser, "_build_rollover_checkpoint", return_value=checkpoint),
             patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
@@ -361,8 +371,13 @@ class DeliveryFinalizationTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.state = self.root / "state"
-        self.receipts = [{"request_id": f"receipt-{name}", "state": "succeeded"} for name in ("a", "b")]
+        self.receipts = [terminal(f"receipt-{name}", self.state) for name in ("a", "b")]
         self.paths = [daemon._queue_receipt(self.state, receipt) for receipt in self.receipts]
+        self.surface = ReceiptSurface(self, self.repo)
+
+    def submit(self):
+        with self.assertRaises(BrowserSubmissionUncertain):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
 
     def crash_during_cleanup(self):
         unlink = Path.unlink
@@ -376,22 +391,18 @@ class DeliveryFinalizationTests(unittest.TestCase):
         return patch.object(Path, "unlink", fail_second)
 
     def test_confirmed_batch_survives_partial_cleanup_without_resend(self):
-        with (
-            patch.object(daemon, "activate_project"),
-            patch.object(daemon, "ensure_browser_running"),
-            patch.object(daemon, "notify_receipts", return_value={"response": "already_delivered"}) as notify,
-            self.crash_during_cleanup(),
-        ):
+        self.submit()
+        with self.crash_during_cleanup():
             with self.assertRaises(SimulatedCrash):
                 daemon._drain_browser_outbox_locked(self.repo, self.state)
         self.assertFalse(self.paths[0].exists())
         self.assertTrue(self.paths[1].exists())
-        notify.assert_called_once()
+        self.surface.notify.assert_called_once()
         with (
             patch.object(daemon, "ensure_browser_running") as ensure,
             patch.object(daemon, "notify_receipts") as resend,
         ):
-            self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 1)
+            self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 2)
         ensure.assert_not_called()
         resend.assert_not_called()
         self.assertEqual(daemon._pending_outbox(self.state), [])
@@ -400,6 +411,9 @@ class DeliveryFinalizationTests(unittest.TestCase):
 
     def test_uncertain_batch_cleanup_resumes_from_delivery_record_without_browser(self):
         self.persist_uncertainty()
+        daemon.atomic_json(self.state / "browser_deliveries.json", {
+            "schema_version": 1, "receipts": daemon._read_uncertain_delivery(self.state)["receipt_fingerprints"]
+        })
         with self.crash_during_cleanup():
             with self.assertRaises(SimulatedCrash):
                 daemon._acknowledge_uncertain_batch(self.state, self.paths)
@@ -419,7 +433,7 @@ class DeliveryFinalizationTests(unittest.TestCase):
             self.assertIsNone(daemon._queue_receipt(self.state, receipt))
 
     def test_delivery_record_failure_retains_entire_batch_and_uncertainty(self):
-        self.persist_uncertainty()
+        self.submit()
         write = daemon.atomic_json
 
         def fail_delivery(path, value):
@@ -429,15 +443,19 @@ class DeliveryFinalizationTests(unittest.TestCase):
 
         with patch.object(daemon, "atomic_json", side_effect=fail_delivery):
             with self.assertRaisesRegex(OSError, "delivery record"):
-                daemon._acknowledge_uncertain_batch(self.state, self.paths)
+                daemon._drain_browser_outbox_locked(self.repo, self.state)
         self.assertTrue(all(path.exists() for path in self.paths))
         self.assertTrue(daemon._uncertain_delivery_path(self.state).exists())
         self.assertEqual(daemon._delivered_receipts(self.state), {})
-        daemon._acknowledge_uncertain_batch(self.state, self.paths)
+        daemon._drain_browser_outbox_locked(self.repo, self.state)
         self.assertEqual(daemon._pending_outbox(self.state), [])
+        self.surface.enter.assert_called_once()
 
     def test_delivered_identity_rejects_changed_receipt_content(self):
-        daemon._acknowledge_uncertain_batch(self.state, self.paths)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            daemon._acknowledge_uncertain_batch(self.state, self.paths)
+        self.submit()
+        daemon._drain_browser_outbox_locked(self.repo, self.state)
         changed = dict(self.receipts[0], state="failed")
         with self.assertRaisesRegex(browser.BrowserError, "delivered content"):
             daemon._queue_receipt(self.state, changed)

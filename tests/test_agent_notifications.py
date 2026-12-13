@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from do_again.core.agent import Agent
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 from do_again.service import daemon
+from receipt_fixture import ReceiptSurface
 
 
 def git(path: Path, *args: str) -> str:
@@ -230,6 +231,8 @@ class AgentNotificationTests(unittest.TestCase):
             path = daemon._queue_receipt(self.state, receipt)
             queued_paths.append(path)
             if path is not None:
+                with self.assertRaises(daemon.BrowserSubmissionUncertain):
+                    daemon._drain_browser_outbox_locked(self.repo, self.state)
                 self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 1)
 
         def crash_on_acceptance(request_id, value):
@@ -238,11 +241,8 @@ class AgentNotificationTests(unittest.TestCase):
             original_write(request_id, value)
 
         self.callback.side_effect = deliver
-        with (
-            patch.object(daemon, "activate_project"),
-            patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}),
-            patch.object(daemon, "notify_receipts", return_value={"response": "already_delivered"}) as notify,
-        ):
+        surface = ReceiptSurface(self, self.repo)
+        with self.subTest("failure after receipt confirmation"):
             with patch.object(self.agent, "write_ledger", side_effect=crash_on_acceptance):
                 with self.assertRaisesRegex(SystemExit, "crash after browser delivery"):
                     self.agent.run(once=True)
@@ -254,7 +254,7 @@ class AgentNotificationTests(unittest.TestCase):
                 daemon._receipt_fingerprint(receipt),
             )
             self.assertEqual(self.new_agent().run(once=True), 0)
-            notify.assert_called_once()
+            surface.notify.assert_called_once()
         self.assertEqual(len(queued_paths), 2)
         self.assertIsInstance(queued_paths[0], Path)
         self.assertIsNone(queued_paths[1])
