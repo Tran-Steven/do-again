@@ -26,6 +26,7 @@ from ..platforms.process import pid_alive
 from . import cdp
 from .dispatch import COMPOSER_JS, chat_id as _chat_id, check_destination, observe_route, project_route
 from .errors import BrowserAuthRequired, BrowserError, BrowserSubmissionUncertain
+from .notifications import challenge, compatibility, marker_for
 
 
 CHATGPT_URL = "https://chatgpt.com/"
@@ -773,6 +774,10 @@ const messageNodes = role => {
   }
   return Array.from(new Set(nodes));
 };
+const turnId = node => node && (node.getAttribute('data-message-id') ||
+    node.querySelector('[data-message-id]')?.getAttribute('data-message-id')) || null;
+const exactTurns = (nodes, text) => nodes.filter(node =>
+    (node.innerText || node.textContent || '').replace(/^You said:\s*\n/, '') === text).length;
 """
 
 
@@ -808,6 +813,7 @@ def _composer_state(target, text: str, *, focus: bool = False) -> dict:
                   + ("if (el && value === '') el.focus({preventScroll:true});" if focus else "")
                   + r"""
 return {url:location.href, surfaces, controls, users:users.length,
+        last_user_id:turnId(lastUser), matching_users:exactTurns(users, expected),
         busy:!!(stop && !stop.disabled), focused:!!el && document.activeElement === el,
         empty:value === '', matches:value === expected,
         accepted:latest === expected};
@@ -831,6 +837,8 @@ const following = accepted ? assistants.filter(node =>
     lastUser.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) : [];
 const answer = following.length === 1 ? following[0] : null;
 return {url:location.href, surfaces, controls, users:users.length, accepted,
+        user_id:turnId(lastUser), previous_user_id:turnId(users[users.length-2]),
+        assistant_id:turnId(answer), matching_users:exactTurns(users, expected),
         busy:!!(stop && !stop.disabled), count:assistants.length, following:following.length,
         latest:answer ? (answer.innerText || answer.textContent || '').trim() : ''};
 })()""")
@@ -882,6 +890,8 @@ def send_message(
             raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
         proof = dict(chat_url=ready["url"], target_id=getattr(target, "id", None),
                      prompt_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                     prior_assistant_turns=baseline.get("count"),
+                     prior_user_id=ready.get("last_user_id"), prior_matches=ready.get("matching_users"),
                      required_route=required_route, observed_route=route, prior_user_turns=ready["users"])
         if evidence is not None:
             evidence.update(proof)
@@ -2055,184 +2065,77 @@ def notify_receipts(
     *,
     before_dispatch: Callable[[str], None] | None = None,
     evidence: dict | None = None,
+    reservation_id: str | None = None,
 ) -> dict[str, Any]:
+    return _notify(repo, receipts, single=False, before_dispatch=before_dispatch,
+                   evidence=evidence, reservation_id=reservation_id)
+
+
+@_project_operation
+def notify_receipt(repo: Path, receipt: dict[str, Any]) -> dict[str, Any]:
+    return _notify(repo, [receipt], single=True)
+
+
+def _notify(repo: Path, receipts: list[dict], *, single: bool,
+            before_dispatch: Callable[[str], None] | None = None,
+            evidence: dict | None = None, reservation_id: str | None = None) -> dict:
     if not receipts:
         return {"response": "nothing_to_deliver", "chat_url": ""}
-
     record = project_record(repo)
     chat_url = str(record.get("chat_url") or "")
     if not _chat_id(chat_url):
         raise BrowserError("project has no bound automation chat; run do-again setup")
-
     control_branch = str(record.get("control_branch", "operator-control"))
+    if reservation_id is None:
+        marker, message = compatibility(receipts, control_branch, single=single)
+    else:
+        if before_dispatch is None or evidence is None:
+            raise BrowserSubmissionUncertain("missing durable receipt reservation")
+        marker = marker_for([row["request_id"] for row in receipts])
+        message, _ = challenge(receipts, control_branch, reservation_id, "notification")
+    status = ensure_browser_running(verify_auth=True)
+    port = int(status["port"])
+    target = _find_chatgpt_target(port, chat_url)
+    if target is None:
+        target = cdp.create_target(port, chat_url, background=True)
+    reserved = False
 
     def record_dispatch() -> None:
+        nonlocal reserved
         if str(record.get("control_branch", "operator-control")) != control_branch:
             raise BrowserError("control branch changed before receipt notification")
         if evidence is not None:
             evidence["control_branch"] = control_branch
         if before_dispatch is not None:
+            reserved = True
             before_dispatch(str(record["chat_url"]))
 
-    rows: list[str] = []
-    ids: list[str] = []
-    for receipt in receipts:
-        request_id = str(receipt.get("request_id") or "")
-        state = str(receipt.get("state") or "")
-        ids.append(request_id)
-        rows.append(
-            f"- {request_id} state={state} "
-            f"path=automation/do_again/receipts/{request_id}.json"
-        )
-
-    batch_marker = "DO_AGAIN_RECEIPTS_READY request_ids=" + ",".join(ids)
-    newline = chr(10)
-    message = (
-        batch_marker
-        + ". Inspect these receipts on "
-        + control_branch
-        + " in order. Honor the latest goal and authority. Only for an active goal, continue once across the batch and use another scoped "
-        + "Do Again request only if more local work is needed:"
-        + newline
-        + newline.join(rows)
-    )
-
-    status = ensure_browser_running(verify_auth=True)
-    port = int(status["port"])
-    target = _find_chatgpt_target(port, chat_url)
-    if target is None:
-        target = cdp.create_target(port, chat_url, background=True)
-
-    if _rollover_needed(target):
+    def submit() -> dict:
+        check_destination(record["chat_url"], target.url)
+        if _page_contains(target, marker):
+            return {"response": "marker_visible", "chat_url": target.url}
         if _assistant_snapshot(target).get("busy"):
-            raise BrowserError(
-                "rollover needed while ChatGPT is still busy; retrying later"
-            )
-        target, record = _rollover_project_chat(
-            repo,
-            record,
-            port=port,
-            old_target=target,
-        )
-
-    target, _ = wait_for_authenticated(
-        port,
-        chat_url=record["chat_url"],
-        timeout=30.0,
-        target=target,
-    )
-    if _assistant_snapshot(target).get("busy"):
-        raise BrowserError("ChatGPT is still generating; retry delivery later")
-
-    check_destination(record["chat_url"], target.url)
-    if _page_contains(target, batch_marker):
-        return {"response": "already_delivered", "chat_url": target.url}
-
-    try:
+            raise BrowserError("ChatGPT is still generating; retry delivery later")
         return send_message(
-            target,
-            message,
-            timeout=180.0,
-            wait_for_response=False,
-            expected_chat_url=record["chat_url"], required_route=project_route(repo),
-            before_dispatch=record_dispatch, evidence=evidence,
-        )
-    except BrowserSubmissionUncertain:
-        # Never create a new chat or resend after an unverified CDP submit.
-        raise
-    except BrowserError:
-        warning = _context_limit_warning(target)
-        if not warning or _assistant_snapshot(target).get("busy"):
-            raise
-        target, record = _rollover_project_chat(
-            repo,
-            project_record(repo),
-            port=port,
-            old_target=target,
-        )
-        if _page_contains(target, batch_marker):
-            return {"response": "already_delivered", "chat_url": target.url}
-        return send_message(
-            target,
-            message,
-            timeout=180.0,
-            wait_for_response=False,
+            target, message, timeout=180.0, wait_for_response=False,
             expected_chat_url=record["chat_url"], required_route=project_route(repo),
             before_dispatch=record_dispatch, evidence=evidence,
         )
 
-
-@_project_operation
-def notify_receipt(repo: Path, receipt: dict[str, Any]) -> dict[str, Any]:
-    record = project_record(repo)
-    chat_url = str(record.get("chat_url") or "")
-    if not _chat_id(chat_url):
-        raise BrowserError("project has no bound automation chat; run do-again setup")
-
-    request_id = str(receipt.get("request_id") or "")
-    state = str(receipt.get("state") or "")
-    marker = f"DO_AGAIN_RECEIPT_READY request_id={request_id}"
-    message = (
-        f"{marker} state={state}. "
-        f"Inspect automation/do_again/receipts/{request_id}.json on "
-        f"{record.get('control_branch', 'operator-control')}. Check current authority. Only for an active goal, continue once, "
-        "and use another scoped Do Again request if more local work is needed."
-    )
-
-    status = ensure_browser_running(verify_auth=True)
-    port = int(status["port"])
-    target = _find_chatgpt_target(port, chat_url)
-    if target is None:
-        target = cdp.create_target(port, chat_url, background=True)
-    warning = _context_limit_warning(target)
-    if warning:
+    rollover = _context_limit_warning(target) if single else _rollover_needed(target)
+    if rollover:
         if _assistant_snapshot(target).get("busy"):
-            raise BrowserError(
-                "context limit detected while ChatGPT is still busy; retrying later"
-            )
-        target, record = _rollover_project_chat(
-            repo,
-            record,
-            port=port,
-            old_target=target,
-        )
-
+            raise BrowserError("rollover needed while ChatGPT is still busy; retrying later")
+        if _page_contains(target, marker):
+            return {"response": "marker_visible", "chat_url": target.url}
+        target, record = _rollover_project_chat(repo, record, port=port, old_target=target)
     target, _ = wait_for_authenticated(port, chat_url=record["chat_url"], timeout=30.0, target=target)
-    if _assistant_snapshot(target).get("busy"):
-        raise BrowserError("ChatGPT is still generating; retry delivery later")
-    check_destination(record["chat_url"], target.url)
-    if _page_contains(target, marker + " state="):
-        return {"response": "already_delivered", "chat_url": target.url}
-
     try:
-        return send_message(
-            target,
-            message,
-            timeout=180.0,
-            wait_for_response=False,
-            expected_chat_url=record["chat_url"], required_route=project_route(repo),
-        )
+        return submit()
     except BrowserSubmissionUncertain:
-        # Preserve the durable outbox for DOM/receipt reconciliation.
         raise
     except BrowserError:
-        # A conversation can cross the limit exactly when the continuation is
-        # submitted. Detect that case, roll over once, and retry safely.
-        warning = _context_limit_warning(target)
-        if not warning or _assistant_snapshot(target).get("busy"):
+        if reserved or not _context_limit_warning(target) or _assistant_snapshot(target).get("busy"):
             raise
-        target, record = _rollover_project_chat(
-            repo,
-            project_record(repo),
-            port=port,
-            old_target=target,
-        )
-        if _page_contains(target, marker + " state="):
-            return {"response": "already_delivered", "chat_url": target.url}
-        return send_message(
-            target,
-            message,
-            timeout=180.0,
-            wait_for_response=False,
-            expected_chat_url=record["chat_url"], required_route=project_route(repo),
-        )
+        target, record = _rollover_project_chat(repo, project_record(repo), port=port, old_target=target)
+        return submit()

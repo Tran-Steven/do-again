@@ -608,7 +608,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     patch("do_again.browser.runtime.send_message") as send_mock,
                 ):
                     value = notify_receipt(repo, {"request_id": "req-dup", "state": "succeeded"})
-            self.assertEqual(value["response"], "already_delivered")
+            self.assertEqual(value["response"], "marker_visible")
             send_mock.assert_not_called()
 
     def test_context_limit_rolls_project_to_new_chat_before_receipt(self) -> None:
