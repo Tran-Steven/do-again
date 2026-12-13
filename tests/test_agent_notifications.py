@@ -221,6 +221,24 @@ class AgentNotificationTests(unittest.TestCase):
         self.executor.execute.assert_called_once()
         self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
 
+    def test_legacy_delivery_fingerprint_cannot_complete_an_unconfirmed_callback_or_renew_wake(self):
+        from do_again.service.wakes import queue_revision
+        receipt = self.terminal_receipt()
+        rid = receipt["request_id"]
+        legacy = self.state / "browser_deliveries.json"
+        atomic_json(legacy, dict(schema_version=1, receipts={rid: request_fingerprint(receipt)}))
+        self.callback.side_effect = lambda row: daemon._queue_receipt(self.state, row, repo=self.repo)
+        self.assertIsNotNone(queue_revision(self.control, self.state))
+        for attempt in range(2):
+            self.new_agent().recover_receipt_notification(self.request, receipt)
+            self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
+            self.assertIsNone(queue_revision(self.control, self.state))
+            self.assertEqual(daemon._pending_outbox(self.state), [])
+            self.assertTrue((self.state / "browser_delivery_holds" / (rid + ".json")).is_file())
+            if attempt == 0:
+                legacy.unlink()
+        self.executor.execute.assert_not_called()
+
     def test_crash_after_browser_delivery_before_agent_acceptance_never_requeues(self):
         queued_paths = []
         original_write = self.agent.write_ledger
@@ -228,7 +246,7 @@ class AgentNotificationTests(unittest.TestCase):
         def deliver(receipt):
             self.assertEqual(self.remote_receipt(receipt["request_id"]), receipt)
             self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
-            path = daemon._queue_receipt(self.state, receipt)
+            path = daemon._queue_receipt(self.state, receipt, repo=self.repo)
             queued_paths.append(path)
             if path is not None:
                 with self.assertRaises(daemon.BrowserSubmissionUncertain):

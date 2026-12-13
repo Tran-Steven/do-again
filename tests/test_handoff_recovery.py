@@ -197,7 +197,7 @@ class HandoffRecoveryTests(unittest.TestCase):
         self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 1)
         self.assertFalse(queued.exists())
         self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
-        self.assertIsNone(daemon._queue_receipt(self.state, self.receipt))
+        self.assertIsNone(daemon._queue_receipt(self.state, self.receipt, repo=self.repo))
         self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 0)
         press.assert_called_once()
 
@@ -407,7 +407,7 @@ class DeliveryFinalizationTests(unittest.TestCase):
         resend.assert_not_called()
         self.assertEqual(daemon._pending_outbox(self.state), [])
         for receipt in self.receipts:
-            self.assertIsNone(daemon._queue_receipt(self.state, receipt))
+            self.assertIsNone(daemon._queue_receipt(self.state, receipt, repo=self.repo))
 
     def test_an_old_fingerprint_cannot_complete_a_legacy_uncertain_journal(self):
         self.persist_uncertainty()

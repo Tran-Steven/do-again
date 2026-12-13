@@ -39,7 +39,9 @@ def queue_revision(control: Path, state: Path) -> str | None:
     root = control / "automation/do_again"
     outbox = state / "browser_outbox"
     locks = state / "locks"
+    holds = state / "browser_delivery_holds"
     if (_stamp(state / "browser_submission_uncertain.json")
+            or (_stamp(holds) and any(holds.iterdir()))
             or (_stamp(outbox) and any(outbox.glob("*.json")))
             or (_stamp(locks) and any(locks.glob("*.lock")))):
         return None
