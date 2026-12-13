@@ -205,7 +205,7 @@ integration, end-to-end acceptance, or release authorization.
 
 ## Proposed one-request ordinary Chat canary
 
-The [source implementation and verification record](delivery-qualification.md) now cover the default-off CLI and single gesture budget. The existing two-project preparation path has no dedicated fixture slot. Its detached snapshot and disabled production gate do not meet the reviewed main-branch fixture contract. Keep the installed operator in maintenance.
+The [source verification record](delivery-qualification.md) covers the default-off CLI and single gesture budget. The [isolated fixture preparation](isolated-read-fixture.md) provides a separate closed installer, main checkout and scope. Preserve the three installed identities observed on the Mac. Keep the installed operator in maintenance.
 
 **On hold.** This is a specification for a separately approved installed test. It grants no maintenance exception, account access or service activation. Do not use a real goal, an evaluation packet, a provider, a model workload or another executor's control files.
 
