@@ -8,13 +8,16 @@ from ..core.schema import OperatorError
 from .macos_client import broker_request
 
 
-def require_active(repo: Path, *, timeout: float | None = None) -> dict:
+def require_active(repo: Path, *, timeout: float | None = None, canary: tuple | None = None) -> dict:
     if sys.platform != 'darwin':
         raise OperatorError('verified native project admission is unavailable; no fallback')
     status = broker_request(repo, {'operation': 'status'}, timeout=timeout)
-    if (status.get('operator_intent') != 'active'
-            or status.get('production_ready') is not True
-            or status.get('enforcement_verified') is not True):
+    if status.get('operator_intent') != 'active' or status.get('enforcement_verified') is not True:
+        raise OperatorError('operator or enforcement gate is closed')
+    if canary is not None:
+        from .fixture import validate_client
+        validate_client(repo, canary, status)
+    elif status.get('production_ready') is not True or 'fixture' in status:
         raise OperatorError('project admission is closed by operator intent or incomplete production migration')
     return status
 

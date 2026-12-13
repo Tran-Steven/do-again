@@ -36,7 +36,7 @@ def _read(root: Path) -> dict:
 
 
 def read_via_broker(broker, packet: dict) -> dict:
-    from .macos_server import verify_installation, worktree_authority
+    from .macos_server import verify_installation
 
     if (set(packet) != {"operation", "request", "request_fingerprint", "expected_epoch", "goal_revision"}
             or packet["operation"] != "canary_read" or type(packet["expected_epoch"]) is not int
@@ -45,7 +45,6 @@ def read_via_broker(broker, packet: dict) -> dict:
     request = packet["request"]
     rid = request.get("request_id")
     read_canary.validate(request, rid, packet["request_fingerprint"])
-    head = request["expected"]["repo_head"]
     project = broker.project
     with broker.lock:
         verify_installation(broker.config)
@@ -55,16 +54,25 @@ def read_via_broker(broker, packet: dict) -> dict:
                     or not status["goal_revision"] or status["goal_revision"] != packet["goal_revision"]
                     or broker.config.get("production_ready") is not True or not broker._verified()):
                 raise ExecutionBlocked("native canary admission is closed")
-            before = worktree_authority(project.worktree)
-            if before != {"repo_branch": "main", "repo_head": head}:
-                raise ExecutionBlocked("canary authority differs")
-            read_canary.validate(request, rid, packet["request_fingerprint"])
-            fingerprint = hashlib.sha256(canonical_json(packet)).hexdigest()
-            recovered = broker.ledger.reserve(project.key, rid, fingerprint)
-            if recovered is not None:
-                return recovered
-            result = _read(project.worktree)
-            if worktree_authority(project.worktree) != before:
-                raise ExecutionBlocked("canary authority changed")
-            broker.ledger.finish(project.key, rid, result)
-            return result
+            return read_once(project, broker.ledger, packet)
+
+
+def read_once(project, ledger, packet):
+    from .macos_server import worktree_authority
+
+    request = packet["request"]
+    rid = request["request_id"]
+    head = request["expected"]["repo_head"]
+    before = worktree_authority(project.worktree)
+    if before != {"repo_branch": "main", "repo_head": head}:
+        raise ExecutionBlocked("canary authority differs")
+    read_canary.validate(request, rid, packet["request_fingerprint"])
+    fingerprint = hashlib.sha256(canonical_json(packet)).hexdigest()
+    recovered = ledger.reserve(project.key, rid, fingerprint)
+    if recovered is not None:
+        return recovered
+    result = _read(project.worktree)
+    if worktree_authority(project.worktree) != before:
+        raise ExecutionBlocked("canary authority changed")
+    ledger.finish(project.key, rid, result)
+    return result

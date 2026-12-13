@@ -1,0 +1,214 @@
+"""Private disposable checkouts and simulated peers. Never enroll a service or open a browser."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from do_again.browser import runtime as browser
+from do_again.core import read_canary as c
+from do_again.core.schema import OperatorError, request_fingerprint, utc_now
+from do_again.service import canary_agent, daemon
+from do_again.supervisor import admission, fixture, macos_execution as native
+from do_again.supervisor.authority import AuthorityRegistry
+from do_again.supervisor.macos_server import worktree_authority
+from receipt_fixture import ReceiptSurface
+
+SOURCE = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX fixture packaging")
+class IsolatedFixture(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(sys, "path", [str(SOURCE / "tools"), *sys.path]))
+        import prepare_read_fixture as prep
+        self.prep = prep
+        self.enterContext(patch.dict(os.environ, {"GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file",
+                                               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}))
+        self.enterContext(patch.object(Path, "home", return_value=self.root))
+        for m in (fixture, native):
+            self.enterContext(patch.object(m, "EXECUTION_ROOT", self.root / "dedicated"))
+        self.remote = self.root / "only.git"
+        self.enterContext(patch.object(c, "ORIGIN", str(self.remote)))
+        self.config = fixture.configuration(self.root, 501, 20, 489, prep.build.git(SOURCE, "rev-parse", "HEAD"))
+        self.project = fixture.validate_config(self.config)
+
+    def test_package_has_real_source_and_no_installer_for_the_other_projects_is_selected(self):
+        def fake_runtime(rel):
+            def fake(payload):
+                p = payload / rel
+                p.parent.mkdir(parents=True)
+                p.write_bytes(b"synthetic native file")
+            return fake
+
+        output = self.root / "stage"
+        with patch.object(self.prep.build, "seal_runtime", fake_runtime("runtimes/python/bin/python3")), \
+                patch.object(self.prep.build, "seal_git", fake_runtime("runtimes/git/bin/git")):
+            report = self.prep.stage(SOURCE, output, self.config)
+        self.assertFalse(report["production_ready"])
+        self.assertEqual(report["expired_example"], "c6537fb81adc9951ef960495ab6b1a7526a140972f9fd7dec113c89c706c0780")
+        self.assertEqual(report["policy_sha256"], "de32f34a59fc42b7b6849368eb10241dd6db7183f5cefff9ebc6e3cb7db689b1")
+        self.assertEqual(c.HEAD, "2891af79aeac3867d03b7158852164bd99605be2")
+        with self.assertRaises(OperatorError):
+            c.validate(json.loads((output / "expired-example.json").read_bytes()),
+                       "fixture-expired-0001", report["expired_example"])
+        payload = output / "payload"
+        self.assertEqual(worktree_authority(payload / "assigned"), fixture.MAIN)
+        self.assertFalse((payload / "bootstrap.py").exists())
+        self.assertEqual(self.prep.file_hash(payload / "fixture.py"),
+                         self.prep.file_hash(SOURCE / "tools/read_fixture_install.py"))
+        self.assertFalse(Path(self.config["client_home"]).exists())
+        pins = json.loads((payload / "manifest.json").read_bytes())["files"]
+        self.assertEqual({key: self.prep.file_hash(payload / key) for key in pins}, pins)
+        self.assertEqual(pins["package/do_again/supervisor/fixture.py"],
+                         self.prep.file_hash(SOURCE / "src/do_again/supervisor/fixture.py"))
+        with self.assertRaises(OperatorError):
+            self.prep.stage(SOURCE, output, self.config)
+
+    def test_profile_rejects_expanded_authority_and_other_projects(self):
+        for patch_value in ({"production_ready": True}, {"gestures": True}, {"branch": "main"},
+                            {"client_home": str(self.root)}, {"socket": "/tmp/operator.sock"},
+                            {"projects": [dict(self.config["projects"][0], account="_doagain_da")]},
+                            {"projects": self.config["projects"] * 2}):
+            with self.assertRaises((OperatorError, ValueError)):
+                fixture.validate_config({**self.config, **patch_value})
+        old = self.root / ".do-again-read-fixture"
+        old.mkdir()
+        (old / "uncertain").write_text("retain")
+        with self.assertRaises(OperatorError):
+            self.prep.prepare_client(self.config)
+        self.assertEqual((old / "uncertain").read_text(), "retain")
+
+    def prepare(self):
+        self.prep._git(self.root, "init", "--bare", "--template=", str(self.remote))
+        self.control = self.prep.prepare_client(self.config)
+        self.repo = self.project.repo
+        self.prep._git(self.repo, "push", "origin", "main")
+        self.request = c.request("read-fixture-test-0001", utc_now().isoformat())
+        evidence = self.prep.stage_request(self.control, self.request)
+        self.scope = (evidence["request_id"], evidence["request_fingerprint"])
+        self.prep._git(self.control, "push", "origin", c.CONTROL)
+        self.tip = evidence["control_tip"]
+        self.project.worktree.parent.mkdir(parents=True)
+        self.prep.checkout(self.project.worktree)
+        self.state = self.root / "registry"
+        self.state.mkdir()
+        self.registry = AuthorityRegistry(self.state / "authority.sqlite")
+        self.registry.initialize()
+        self.registry.set_intent(self.repo, "maintenance", goal_revision="a" * 64)
+        actual = admission.require_active
+        self.ui = ReceiptSurface(self, self.repo, home=self.config["client_home"])
+        self.ui.admission.side_effect = actual
+        self.ui.record.update(control_branch=c.CONTROL, remote_url=c.ORIGIN, repo=str(self.repo))
+        self.binding = fixture.grant(
+            self.config, self.request, manifest_sha256="a"*64, native_proof_sha256="b"*64,
+            destination_sha256=fixture.sha(self.ui.url.encode()), control_tip=self.tip)
+        self.revision = request_fingerprint(self.binding)
+        self.restart()
+        self.enterContext(patch.object(admission, "sys", SimpleNamespace(platform="darwin")))
+        for module in (admission, canary_agent):
+            self.enterContext(patch.object(module, "broker_request", side_effect=self.transport))
+        self.enterContext(patch.object(browser, "browser_status", return_value={
+            "running": True, "authenticated": True, "auth_required": False, "port": 9224,
+        }))
+        self.ui.answers.side_effect = self.observe
+        self.layout = daemon.runtime_layout(self.repo)
+        self.assertEqual(self.layout.control_worktree, self.control)
+
+    def restart(self):
+        self.broker = fixture.FixtureBroker(self.config, self.registry, native.ExecutionLedger(
+            self.state / "reads.sqlite"), self.state, lambda: self.binding)
+
+    def transport(self, repo, packet, **kw):
+        self.assertEqual(repo, self.repo)
+        return self.broker.dispatch(packet, 501)
+
+    def open_synthetic(self):
+        self.registry.set_intent(self.repo, "active", goal_revision=self.revision)
+
+    def observe(self, *args):
+        key = "automation/do_again/receipts/" + self.scope[0] + ".json"
+        self.ui.receipts = [json.loads(self.prep._git(self.remote, "show", c.CONTROL + ":" + key))]
+        return self.ui.observe(*args)
+
+    def invoke(self):
+        args = ["--repo", str(self.repo), "--control-worktree", str(self.control), "--branch", c.CONTROL,
+                "--state-dir", str(self.layout.state_dir), "--policy", str(self.layout.policy_path),
+                "--once", "--reviewed-read-canary", *self.scope]
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            return daemon.main(args)
+
+    def test_wrong_operator_wrong_grant_and_ordinary_daemon_denied(self):
+        self.prepare()
+        self.assertEqual(self.invoke(), 2)
+        self.open_synthetic()
+        self.assertIs(admission.require_active(self.repo, canary=self.scope)["production_ready"], False)
+        with self.assertRaises(OperatorError):
+            admission.require_active(self.repo)
+        with self.assertRaises(OperatorError):
+            admission.require_active(self.repo, canary=(self.scope[0], "9"*64))
+        with self.assertRaises(OperatorError):
+            self.broker.dispatch({"operation": "status"}, 502)
+        for op in ("run_command", "probe", "dependency_install", "set_intent", "publish", "canary_read"):
+            with self.assertRaises(OperatorError):
+                self.broker.dispatch({"operation": op}, 501)
+        self.ui.record.update(chat_url="https://chatgpt.com/c/other")
+        self.assertEqual(self.invoke(), 2)
+        self.ui.record.update(chat_url=self.ui.url)
+        self.layout.policy_path.write_bytes(c.POLICY + b" ")
+        self.assertEqual(self.invoke(), 2)
+        self.assertEqual(self.tip, self.prep._git(self.remote, "rev-parse", c.CONTROL))
+        self.assertEqual(self.ui.messages, [])
+
+    def test_actual_client_reopens_after_lost_response_with_one_lifetime_gesture(self):
+        self.prepare()
+        self.open_synthetic()
+        self.ui.lost = True
+        self.assertEqual(self.invoke(), 2)
+        self.assertTrue((self.state / "gesture.json").exists())
+        tip = self.prep._git(self.remote, "rev-parse", c.CONTROL)
+        self.assertEqual(self.prep._git(self.remote, "rev-list", "--count", self.tip + ".." + tip), "2")
+        self.assertEqual(self.broker.ledger.pending(self.project.key), [])
+        self.restart()
+        self.assertEqual(self.invoke(), 0)
+        gesture = json.loads((self.state / "gesture.json").read_bytes())
+        with self.assertRaises(OperatorError):
+            self.broker.dispatch(gesture, 501)
+        with self.assertRaises(OperatorError):
+            self.broker.dispatch(dict(gesture, reservation_sha256="e"*64), 501)
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(len(self.ui.messages), 1)
+        self.assertEqual(self.prep._git(self.remote, "rev-parse", c.CONTROL), tip)
+        self.assertTrue((self.layout.state_dir / "read-canary/confirmed.json").exists())
+        self.registry.set_intent(self.repo, "maintenance", goal_revision=self.revision)
+        self.assertEqual(self.invoke(), 2)
+        self.open_synthetic()
+        self.assertEqual(self.invoke(), 2)
+        self.ui.enter.assert_called_once()
+
+    def test_pending_read_blocks_restart_and_notice_requires_terminal(self):
+        self.prepare()
+        self.open_synthetic()
+        notice = dict(operation="reserve_canary_notice", request_fingerprint=self.scope[1],
+                      goal_revision=self.revision, reservation_sha256="d"*64)
+        with self.assertRaises(OperatorError):
+            self.broker.dispatch(notice, 501)
+        request = dict(operation="canary_read", request=self.request, request_fingerprint=self.scope[1],
+                       expected_epoch=2, goal_revision=self.revision)
+        with self.assertRaises(OperatorError):
+            self.broker.dispatch(dict(request, expected_epoch=2.0), 501)
+        self.broker.ledger.reserve(self.project.key, self.scope[0], request_fingerprint(request))
+        self.restart()
+        self.assertEqual(self.invoke(), 2)
+        with self.assertRaisesRegex(OperatorError, "ambiguous"):
+            self.broker.dispatch(request, 501)
+        self.assertFalse((self.state / "gesture.json").exists())
+        self.assertEqual(self.tip, self.prep._git(self.remote, "rev-parse", c.CONTROL))

@@ -55,8 +55,15 @@ class CanaryExecutor(BrokerExecutor):
         self.status = status
 
     def check_authority(self) -> None:
-        if admission.require_active(self.repo, timeout=3.0) != self.status:
+        if admission.require_active(self.repo, timeout=3.0, canary=self.scope) != self.status:
             raise OperatorError("canary execution authority changed")
+
+    def reserve_notice(self, reservation: str) -> None:
+        self.check_authority()
+        packet = {"operation": "reserve_canary_notice", "request_fingerprint": self.scope[1],
+                  "goal_revision": self.status["goal_revision"], "reservation_sha256": reservation}
+        if broker_request(self.repo, packet, timeout=3.0) != {"reserved": reservation}:
+            raise OperatorError("missing durable canary reservation")
 
     def execute(self, request: dict) -> dict:
         read_canary.validate(request, *self.scope)
@@ -108,6 +115,17 @@ class CanaryAgent(Agent):
         if self.require_git("ls-remote", "--heads", self.remote, ref, timeout=10).strip() != head + "\t" + ref:
             raise OperatorError("canary requires the independently verified remote tip")
         rid, fingerprint = self.scope
+        if "fixture" in self.executor.status:
+            approved = self.executor.status["fixture"]["control_tip"]
+            if self.require_git("branch", "--show-current").strip() != self.branch:
+                raise OperatorError("fixture control branch differs")
+            self.require_git("merge-base", "--is-ancestor", approved, head)
+            paths = {self.claim_relative(rid).as_posix(), self.receipt_relative(rid).as_posix()}
+            changed = self.require_git("diff", "--name-only", approved, head).splitlines()
+            if (set(changed) - paths or len(changed) != int(self.require_git("rev-list", "--count", approved+".."+head))
+                    or self.require_git("ls-tree", "-r", "--name-only", approved).splitlines()
+                    != [self.request_path.relative_to(self.control_worktree).as_posix()]):
+                raise OperatorError("fixture control history diverged")
         cancellation = self.control_worktree / self.cancellation_relative(rid)
         if (cancellation.exists() or cancellation.is_symlink()
                 or request_fingerprint(self._committed(self.request_path)) != fingerprint):

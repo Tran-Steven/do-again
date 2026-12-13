@@ -288,8 +288,9 @@ class Agent:
 
     def acquire_remote_claim(self, request: dict[str, Any]) -> bool:
         if isinstance(self.executor, BrokerExecutor):
-            from ..supervisor.admission import require_active
-            require_active(self.repo)
+            if self.executor.repo != self.repo:
+                raise OperatorError("broker and agent repositories differ")
+            self.executor.check_authority()
         request_id = str(request["request_id"])
         fingerprint = request_fingerprint(request)
         relative = self.claim_relative(request_id)
@@ -1037,8 +1038,9 @@ class Agent:
         ):
             raise OperatorError("scoped execution requires one request identity")
         if isinstance(self.executor, BrokerExecutor):
-            from ..supervisor.admission import require_active
-            require_active(self.repo)
+            if self.executor.repo != self.repo:
+                raise OperatorError("broker and agent repositories differ")
+            self.executor.check_authority()
         self.ledger_dir.mkdir(parents=True, exist_ok=True)
         try:
             self.publish_status("ready")

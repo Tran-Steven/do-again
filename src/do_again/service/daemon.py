@@ -524,7 +524,10 @@ def main(argv: list[str] | None = None) -> int:
     repo = Path(args.repo).resolve()
     scope = getattr(args, "reviewed_read_canary", None)
     try:
-        admission.require_active(repo, timeout=3.0)
+        if scope is None:
+            admission.require_active(repo, timeout=3.0)
+        else:
+            admission.require_active(repo, timeout=3.0, canary=tuple(scope))
     except OperatorError:
         if scope is not None:
             return 2

@@ -41,6 +41,14 @@ def _context(agent: CanaryAgent) -> dict:
             or agent.require_git("remote", "get-url", "--push", "--all", agent.remote).strip() != remote
             or browser.project_route(agent.repo) != read_canary.ROUTE):
         raise OperatorError("canary authority, fixture, route or destination is not bound")
+    if "fixture" in status:
+        from ..supervisor.fixture import sha
+        if (remote != read_canary.ORIGIN or agent.branch != read_canary.CONTROL or head != read_canary.HEAD
+                or sha(url.encode()) != status["fixture"]["destination_sha256"]
+                or ordinary_file(agent.policy_path) != read_canary.POLICY
+                or ordinary_file(agent.repo / "do-again.toml") != read_canary.SETTINGS
+                or {p.name for p in agent.repo.iterdir()} != {".git", "do-again.toml", read_canary.NAME}):
+            raise OperatorError("sealed fixture client binding changed")
     return {
         "schema_version": 1, "request_id": agent.scope[0], "request_fingerprint": agent.scope[1],
         "authority_sha256": request_fingerprint(status), "goal_revision": status["goal_revision"],
@@ -116,6 +124,8 @@ def _deliver(agent: CanaryAgent, binding: dict, receipt: dict) -> None:
             read_canary.validate(agent.request, *agent.scope)
             row = receipt_proof.reservation(agent.repo, [receipt], token, "canary", url, proof, time.time())
             reserve_bytes(path, canonical_json(row) + b"\n")
+            if "fixture" in agent.executor.status:
+                agent.executor.reserve_notice(row["reservation_sha256"])
 
         browser.send_message(target, prompt, wait_for_response=False, expected_chat_url=url,
                              required_route=read_canary.ROUTE, before_dispatch=reserve, evidence=proof,
@@ -148,7 +158,7 @@ def run(args, layout) -> int:
             raise OperatorError("canary requires an explicit reviewed scope in the original layout")
         scope = tuple(args.reviewed_read_canary)
         read_canary.identity(*scope)
-        status = admission.require_active(layout.repo, timeout=3.0)
+        status = admission.require_active(layout.repo, timeout=3.0, canary=scope)
         with browser._file_lock(layout.state_dir / "canary-owner.lock", timeout=1.0):
             agent = CanaryAgent(layout, scope, status)
             if agent.history.is_symlink():

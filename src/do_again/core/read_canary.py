@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 
-from .schema import OperatorError, parse_utc, request_fingerprint, validate_request
+from .schema import OperatorError, canonical_json, parse_utc, request_fingerprint, validate_request
 
 NAME = "do-again-chat-route.json"
 DATA = b'{"surface":"Chat","model":"GPT-6.2","effort":"High"}\n'
@@ -48,3 +48,32 @@ def expected_result(data: bytes) -> dict:
     if len(data) != 53 or data != DATA or hashlib.sha256(data).hexdigest() != SHA256:
         raise OperatorError("read-only fixture bytes differ")
     return {"path": "$REPO/" + NAME, "size_bytes": len(data), "sha256": SHA256, "content": data.decode()}
+
+
+CONTROL = "read-fixture-control"
+ORIGIN = "https://github.com/Tran-Steven/do-again-read-fixture.git"
+SETTINGS = b'[do_again]\nbrowser = true\nremote = "origin"\ncontrol_branch = "read-fixture-control"\n'
+POLICY = canonical_json({"allowed_operations": ["read_file"], "max_request_ttl_seconds": 300,
+                         "absolute_timeout_seconds": 30}) + b"\n"
+
+
+def _oid(kind: str, data: bytes) -> str:
+    return hashlib.sha1(f"{kind} {len(data)}\0".encode() + data).hexdigest()
+
+
+BLOB = _oid("blob", DATA)
+TREE = _oid("tree", b"100644 " + NAME.encode() + b"\0" + bytes.fromhex(BLOB))
+AUTHOR = b"Fixture <fixture@example.invalid> 946684800 +0000"
+COMMIT = b"tree " + TREE.encode() + b"\nauthor " + AUTHOR + b"\ncommitter " + AUTHOR + b"\n\nRead fixture\n"
+HEAD = _oid("commit", COMMIT)
+
+
+def request(rid: str, issued: str) -> dict:
+    start = parse_utc(issued)
+    value = {"schema_version": 1, "request_id": rid, "operation": "read_file",
+             "issued_at_utc": start.isoformat(), "expires_at_utc": (start + timedelta(minutes=5)).isoformat(),
+             "args": {"path": "$REPO/" + NAME, "mode": "head", "max_bytes": len(DATA)},
+             "expected": {"repo_head": HEAD, "repo_branch": "main", "repo_dirty": False},
+             "limits": {"timeout_seconds": 30}}
+    validate(value, rid, request_fingerprint(value), fresh=False)
+    return value
