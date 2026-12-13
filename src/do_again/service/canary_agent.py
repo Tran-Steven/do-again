@@ -119,13 +119,24 @@ class CanaryAgent(Agent):
             approved = self.executor.status["fixture"]["control_tip"]
             if self.require_git("branch", "--show-current").strip() != self.branch:
                 raise OperatorError("fixture control branch differs")
+            if self.require_git("ls-remote", "--heads", self.remote, "refs/heads/main", timeout=10).strip() != (
+                    read_canary.HEAD + "\trefs/heads/main"):
+                raise OperatorError("fixture main changed")
             self.require_git("merge-base", "--is-ancestor", approved, head)
-            paths = {self.claim_relative(rid).as_posix(), self.receipt_relative(rid).as_posix()}
-            changed = self.require_git("diff", "--name-only", approved, head).splitlines()
-            if (set(changed) - paths or len(changed) != int(self.require_git("rev-list", "--count", approved+".."+head))
+            paths = [self.claim_relative(rid), self.receipt_relative(rid)]
+            commits = self.require_git("rev-list", "--reverse", "--parents", approved+".."+head).splitlines()
+            if (len(commits) > 2 or self.require_git("rev-list", "--parents", "-n", "1", approved).strip() != approved
                     or self.require_git("ls-tree", "-r", "--name-only", approved).splitlines()
-                    != [self.request_path.relative_to(self.control_worktree).as_posix()]):
+                    != [self.request_path.relative_to(self.control_worktree).as_posix()]
+                    or ordinary_file(self.request_path) != canonical_json(self.request) + b"\n"):
                 raise OperatorError("fixture control history diverged")
+            prior = approved
+            for index, line in enumerate(commits):
+                sha, *parents = line.split()
+                diff = self.require_git("diff", "--no-renames", "--name-status", prior, sha).splitlines()
+                if parents != [prior] or diff != ["A\t" + paths[index].as_posix()]:
+                    raise OperatorError("expected a single claim then a single receipt")
+                prior = sha
         cancellation = self.control_worktree / self.cancellation_relative(rid)
         if (cancellation.exists() or cancellation.is_symlink()
                 or request_fingerprint(self._committed(self.request_path)) != fingerprint):

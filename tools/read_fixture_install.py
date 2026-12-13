@@ -55,11 +55,22 @@ def installed_package(root, checksum):
 
 def install_closed(install, config, project):
     from do_again.supervisor.authority import AuthorityRegistry
-    from do_again.supervisor.fixture import MAIN
+    from do_again.supervisor.fixture import MAIN, require_parent_maintenance
     from do_again.supervisor.macos_execution import EXECUTION_ROOT, SOCKET_ROOT, ExecutionLedger
     from do_again.supervisor.macos_server import worktree_authority
     from do_again.supervisor.read_canary import _read
 
+    require_parent_maintenance(config)
+    import pwd
+    import grp
+    operator = pwd.getpwuid(config["operator_uid"])
+    guard((operator.pw_gid, operator.pw_dir) == (config["operator_gid"], config["operator_home"]))
+    try:
+        grp.getgrnam(project.account)
+    except KeyError:
+        pass
+    else:
+        raise RuntimeError("dedicated fixture group already exists")
     for entry in (STATE, CURRENT, project.worktree.parent, Path(config["socket"])):
         guard(not entry.is_symlink() and not entry.exists())
     guard(worktree_authority(STAGE / "assigned") == MAIN)
@@ -87,7 +98,7 @@ def install_closed(install, config, project):
 
 def read_approval(config, expected):
     from do_again.core.schema import request_fingerprint
-    from do_again.supervisor.fixture import grant
+    from do_again.supervisor.fixture import grant, require_parent_maintenance
     from do_again.supervisor.macos_execution import private_root_file
 
     for name in ("approval.json", "native-proof.json"):
@@ -100,6 +111,9 @@ def read_approval(config, expected):
         native_proof_sha256=file_pin(STATE / "native-proof.json"),
         destination_sha256=binding["destination_sha256"], control_tip=binding["control_tip"]))
     guard(proof["manifest_sha256"] == manifest and proof["config_sha256"] == request_fingerprint(config)
+          and proof["maintenance_sha256"] == require_parent_maintenance(config)
+          and proof["destination_sha256"] == binding["destination_sha256"]
+          and proof["control_tip"] == binding["control_tip"]
           and proof["verified"] is True and proof["scope"] == "isolated-read-boundary-v1"
           and proof["checks"] == ["dedicated_uid", "root_peer", "wrong_peer_denied", "other_projects_denied",
                                   "immutable_files", "commands_denied", "maintenance_denied",
@@ -155,7 +169,8 @@ def attended(config, project, approval, *, close=False):
 
 
 def main():
-    guard(sys.platform == "darwin" and os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site)
+    guard(sys.platform == "darwin" and os.geteuid() == 0 and sys.flags.isolated
+          and sys.flags.no_site and sys.flags.dont_write_bytecode)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checksums", required=True)
     group = parser.add_mutually_exclusive_group(required=True)

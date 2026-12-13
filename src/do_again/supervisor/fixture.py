@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import shutil
+import sys
 import threading
 from pathlib import Path
 
@@ -32,10 +35,63 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def configuration(home: Path, operator: int, group: int, execution: int, source: str) -> dict:
+def existing_installation(home, operator, execution):
+    """Read only the two small protected metadata files. No installed worker RPC."""
+    from .macos_execution import INSTALL_ROOT, private_root_file
+
+    paths = [INSTALL_ROOT / "current" / name for name in ("config.json", "manifest.json")]
+    for path in paths:
+        private_root_file(path)
+        check(0 < path.stat().st_size <= 2 * 1024**2)
+    config_bytes, manifest_bytes = (p.read_bytes() for p in paths)
+    return parent_identity(home, operator, execution, config_bytes, manifest_bytes)
+
+
+def parent_identity(home, operator, execution, config_bytes, manifest_bytes):
+    from .macos_execution import INSTALL_ROOT
+
+    config, manifest = json.loads(config_bytes), json.loads(manifest_bytes)
+    items = config["projects"]
+    check(manifest["files"]["config.json"] == sha(config_bytes)
+          and config["source_sha"] == manifest["source_sha"]
+          and config["production_ready"] is False and config["operator_uid"] == operator
+          and config["operator_home"] == str(home)
+          and config["authority_path"] == str(INSTALL_ROOT / "state/supervisor.sqlite")
+          and len(items) == len({x["key"] for x in items}) == len({x["uid"] for x in items}) > 0)
+    root = home / ".do-again-read-fixture"
+    key = project_identity(root / "fixture")
+    for row in items:
+        old = Path(row["repo"])
+        check(old.is_absolute() and old != root and root not in old.parents and old not in root.parents
+              and sha(os.fsencode(old)) == row["key"] and not row["key"].startswith(key[:24])
+              and row["worktree"] == str(EXECUTION_ROOT / row["key"] / "worktree")
+              and row["account"] != ACCOUNT and execution not in (row["uid"], row["gid"]))
+    return sha(manifest_bytes), config
+
+
+def require_parent_maintenance(config):
+    from .authority import AuthorityRegistry
+    from .macos_execution import MacOSProcesses, private_root_file
+
+    item = config["projects"][0]
+    pin, previous = existing_installation(Path(config["operator_home"]), config["operator_uid"], item["uid"])
+    check(pin == config["existing_manifest_sha256"])
+    path = Path(previous["authority_path"])
+    private_root_file(path)
+    registry = AuthorityRegistry(path, owner_uid=0)
+    processes = MacOSProcesses()
+    snapshots = {}
+    for row in previous["projects"]:
+        status = registry.status(Path(row["repo"]))
+        check(status["intent"] == "maintenance" and not processes.owned(row["uid"]))
+        snapshots[row["key"]] = status
+    return request_fingerprint(snapshots)
+
+
+def configuration(home: Path, operator: int, group: int, execution: int, source: str, *, parent: str) -> dict:
     check(home.is_absolute() and home.resolve() == home and home != Path("/")
           and all(type(x) is int and x > 0 for x in (operator, group, execution))
-          and re.fullmatch("[a-f0-9]{40}", source))
+          and re.fullmatch("[a-f0-9]{40}", source) and re.fullmatch("[a-f0-9]{64}", parent))
     root = home / ".do-again-read-fixture"
     repo = root / "fixture"
     check(repo.resolve() == repo)
@@ -52,13 +108,14 @@ def configuration(home: Path, operator: int, group: int, execution: int, source:
                 socket=str(SOCKET_ROOT / (key[:24] + ".sock")), client_home=str(root / "client"),
                 policy_sha256=sha(c.POLICY), settings_sha256=sha(c.SETTINGS), route_sha256=c.SHA256,
                 branch=c.CONTROL, remote="origin", remote_sha256=sha(c.ORIGIN.encode()),
-                gestures=1, service="once", startup="maintenance")
+                gestures=1, service="once", startup="maintenance", existing_manifest_sha256=parent)
 
 
 def validate_config(config: dict):
     item, = config["projects"]
     expected = configuration(Path(config["operator_home"]), config["operator_uid"],
-                             config["operator_gid"], item["uid"], config["source_sha"])
+                             config["operator_gid"], item["uid"], config["source_sha"],
+                             parent=config["existing_manifest_sha256"])
     check(canonical_json(config) == canonical_json(expected))
     return project_from_dict(item)
 
@@ -77,6 +134,34 @@ def grant(config, request, *, manifest_sha256, native_proof_sha256, destination_
                 control_tip=control_tip, epoch=2, gestures=1)
 
 
+def verify_client_install(repo: Path, status: dict):
+    from .macos_execution import private_root_file
+
+    root = ROOT / "current"
+    manifest_path, config_path = root / "manifest.json", root / "config.json"
+    private_root_file(manifest_path)
+    private_root_file(config_path)
+    binding = status["fixture"]
+    raw = manifest_path.read_bytes()
+    check(sha(raw) == binding["manifest_sha256"])
+    manifest = json.loads(raw)
+    config = json.loads(config_path.read_bytes())
+    project = validate_config(config)
+    check(project.repo == repo and project.uid == status["uid"] and config["operator_uid"] == os.getuid()
+          and config["source_sha"] == status["source_sha"] == manifest["source_sha"]
+          and request_fingerprint(config) == binding["config_sha256"]
+          and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode
+          and Path(sys.executable) == Path(config["python"]) and shutil.which("git") == config["git"]
+          and Path(__file__) == root / "package/do_again/supervisor/fixture.py")
+    for name in ("config.json", "policy.json", "runtimes/python/bin/python3", "runtimes/git/bin/git",
+                 "package/do_again/supervisor/fixture.py", "package/do_again/service/canary.py",
+                 "package/do_again/service/canary_agent.py"):
+        path = root / name
+        private_root_file(path)
+        with path.open("rb") as stream:
+            check(hashlib.file_digest(stream, "sha256").hexdigest() == manifest["files"][name])
+
+
 def validate_client(repo: Path, scope: tuple, status: dict) -> None:
     c.identity(*scope)
     binding = status.get("fixture", {})
@@ -89,6 +174,7 @@ def validate_client(repo: Path, scope: tuple, status: dict) -> None:
           and status.get("goal_revision") == request_fingerprint(binding)
           and binding.get("kind") == ROLE and binding.get("gestures") == 1
           and binding.get("request_fingerprint") == scope[1])
+    verify_client_install(repo, status)
     c.validate(binding["request"], *scope)
 
 

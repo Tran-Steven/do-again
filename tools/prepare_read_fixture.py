@@ -148,16 +148,20 @@ def main():
     if build.git(source, "status", "--porcelain"):
         raise SystemExit("require a clean reviewed source")
     sys.path.insert(0, str(source / "src"))
-    from do_again.supervisor.fixture import check, configuration
+    from do_again.supervisor.fixture import check, configuration, existing_installation
     owner = pwd.getpwuid(os.getuid())
     revision = build.git(source, "rev-parse", "HEAD")
     if args.client_only:
         config = json.loads((args.output / "payload/config.json").read_bytes())
         check(config["source_sha"] == revision and config["operator_uid"] == owner.pw_uid
               and config["operator_home"] == owner.pw_dir)
+        pin, _ = existing_installation(Path(owner.pw_dir), owner.pw_uid, config["projects"][0]["uid"])
+        check(pin == config["existing_manifest_sha256"])
         prepare_client(config)
         return
-    config = configuration(Path(owner.pw_dir), owner.pw_uid, owner.pw_gid, build.available_ids()[0], revision)
+    candidate = build.available_ids()[0]
+    pin, _ = existing_installation(Path(owner.pw_dir), owner.pw_uid, candidate)
+    config = configuration(Path(owner.pw_dir), owner.pw_uid, owner.pw_gid, candidate, revision, parent=pin)
     print(json.dumps(stage(source, args.output, config), sort_keys=True))
 
 

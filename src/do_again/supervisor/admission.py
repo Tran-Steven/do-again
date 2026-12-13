@@ -11,6 +11,8 @@ from .macos_client import broker_request
 def require_active(repo: Path, *, timeout: float | None = None, canary: tuple | None = None) -> dict:
     if sys.platform != 'darwin':
         raise OperatorError('verified native project admission is unavailable; no fallback')
+    if canary is not None and repo != Path.home().resolve() / ".do-again-read-fixture/fixture":
+        raise OperatorError("canary requires the dedicated fixture")
     status = broker_request(repo, {'operation': 'status'}, timeout=timeout)
     if status.get('operator_intent') != 'active' or status.get('enforcement_verified') is not True:
         raise OperatorError('operator or enforcement gate is closed')

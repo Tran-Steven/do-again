@@ -38,10 +38,11 @@ class IsolatedFixture(unittest.TestCase):
             self.enterContext(patch.object(m, "EXECUTION_ROOT", self.root / "dedicated"))
         self.remote = self.root / "only.git"
         self.enterContext(patch.object(c, "ORIGIN", str(self.remote)))
-        self.config = fixture.configuration(self.root, 501, 20, 489, prep.build.git(SOURCE, "rev-parse", "HEAD"))
+        self.config = fixture.configuration(self.root, 501, 20, 489, prep.build.git(SOURCE, "rev-parse", "HEAD"),
+                                            parent="a"*64)
         self.project = fixture.validate_config(self.config)
 
-    def test_package_has_real_source_and_no_installer_for_the_other_projects_is_selected(self):
+    def test_distribution_stage_uses_tracked_source_and_an_expired_example(self):
         def fake_runtime(rel):
             def fake(payload):
                 p = payload / rel
@@ -107,6 +108,8 @@ class IsolatedFixture(unittest.TestCase):
         actual = admission.require_active
         self.ui = ReceiptSurface(self, self.repo, home=self.config["client_home"])
         self.ui.admission.side_effect = actual
+        self.real_client_check = fixture.verify_client_install
+        self.enterContext(patch.object(fixture, "verify_client_install"))
         self.ui.record.update(control_branch=c.CONTROL, remote_url=c.ORIGIN, repo=str(self.repo))
         self.binding = fixture.grant(
             self.config, self.request, manifest_sha256="a"*64, native_proof_sha256="b"*64,
@@ -212,3 +215,73 @@ class IsolatedFixture(unittest.TestCase):
             self.broker.dispatch(request, 501)
         self.assertFalse((self.state / "gesture.json").exists())
         self.assertEqual(self.tip, self.prep._git(self.remote, "rev-parse", c.CONTROL))
+
+    def test_existing_third_project_and_changed_parent_seal_are_checked(self):
+        rows = []
+        for n in range(3):
+            repo = self.root / ("other-" + str(n))
+            key = fixture.project_identity(repo)
+            rows.append(dict(key=key, account="other-" + str(n), uid=411+n, gid=411+n, repo=str(repo),
+                             worktree=str(native.EXECUTION_ROOT / key / "worktree")))
+        parent = dict(installation="older", projects=rows, operator_home=str(self.root), operator_uid=501,
+                      authority_path=str(native.INSTALL_ROOT / "state/supervisor.sqlite"),
+                      source_sha="0"*40, production_ready=False)
+        encoded = json.dumps(parent).encode()
+        manifest = json.dumps(dict(files={"config.json": fixture.sha(encoded)}, source_sha="0"*40)).encode()
+        pin, covered = fixture.parent_identity(self.root, 501, 489, encoded, manifest)
+        self.assertEqual(pin, fixture.sha(manifest))
+        self.assertEqual(len(covered["projects"]), 3)
+        with self.assertRaises(OperatorError):
+            fixture.parent_identity(self.root, 501, 413, encoded, manifest)
+        with self.assertRaises(OperatorError):
+            fixture.parent_identity(self.root, 501, 489, encoded + b" ", manifest)
+        with patch.object(fixture, "existing_installation", return_value=(pin, parent)), self.assertRaises(OperatorError):
+            fixture.require_parent_maintenance(self.config)
+
+    def test_unsealed_client_and_unrelated_socket_rejected(self):
+        self.prepare()
+        self.open_synthetic()
+        status = self.broker.dispatch({"operation": "status"}, 501)
+        with patch.object(native, "private_root_file", side_effect=OperatorError("unsealed")):
+            with self.assertRaises(OperatorError):
+                self.real_client_check(self.repo, status)
+        with patch.object(admission, "broker_request", side_effect=AssertionError("other socket")):
+            with self.assertRaises(OperatorError):
+                admission.require_active(self.root / "other", canary=self.scope)
+        self.prep._git(self.remote, "update-ref", "refs/heads/main", self.tip)
+        self.assertEqual(self.invoke(), 2)
+        self.assertEqual(self.ui.messages, [])
+        self.assertEqual(self.prep._git(self.remote, "rev-parse", c.CONTROL), self.tip)
+
+    def test_approval_is_bound_to_verified_install_and_unchanged_maintenance(self):
+        import read_fixture_install as install
+        self.prepare()
+        current = self.root / "sealed"
+        current.mkdir()
+        (current / "manifest.json").write_bytes(b"synthetic")
+        manifest = install.file_pin(current / "manifest.json")
+        proof = dict(manifest_sha256=manifest, scope="isolated-read-boundary-v1", verified=True,
+                     config_sha256=request_fingerprint(self.config), maintenance_sha256="e"*64,
+                     control_tip=self.tip, destination_sha256=self.binding["destination_sha256"],
+                     checks=["dedicated_uid", "root_peer", "wrong_peer_denied", "other_projects_denied",
+                             "immutable_files", "commands_denied", "maintenance_denied", "private_remote",
+                             "account_destination", "ordinary_chat_route"])
+        path = self.state / "native-proof.json"
+        path.write_text(json.dumps(proof))
+        binding = fixture.grant(self.config, self.request, manifest_sha256=manifest, control_tip=self.tip,
+                                native_proof_sha256=install.file_pin(path),
+                                destination_sha256=self.binding["destination_sha256"])
+        (self.state / "approval.json").write_text(json.dumps(binding))
+        pin = request_fingerprint(binding)
+        with patch.object(install, "STATE", self.state), patch.object(install, "CURRENT", current), \
+             patch.object(native, "private_root_file"), patch.object(
+                 fixture, "require_parent_maintenance", return_value="e"*64) as maintenance:
+            self.assertEqual(install.read_approval(self.config, pin), binding)
+            maintenance.return_value = "f"*64
+            with self.assertRaises(RuntimeError):
+                install.read_approval(self.config, pin)
+            maintenance.return_value = "e"*64
+            path.write_text(json.dumps({**proof, "verified": False}))
+            with self.assertRaises(RuntimeError):
+                install.read_approval(self.config, pin)
+        self.assertEqual(self.registry.status(self.repo)["intent"], "maintenance")
