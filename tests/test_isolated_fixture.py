@@ -285,3 +285,24 @@ class IsolatedFixture(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 install.read_approval(self.config, pin)
         self.assertEqual(self.registry.status(self.repo)["intent"], "maintenance")
+
+    def test_closed_probe_cannot_admit_even_if_registry_changes(self):
+        import read_fixture_install as install
+        from do_again.supervisor import macos_server
+        self.prepare()
+
+        def denied(config, project, broker):
+            with self.assertRaises(OperatorError):
+                broker.dispatch({"operation": "status"}, 501)
+            self.open_synthetic()
+            with self.assertRaisesRegex(RuntimeError, "closed boundary"):
+                broker.dispatch({"operation": "status"}, 501)
+
+        with patch.object(install, "STATE", self.state), patch.object(install.signal, "alarm") as timer, \
+             patch.object(native, "load_configuration", return_value=self.config), \
+             patch.object(native, "private_root_file"), patch.object(fixture, "require_parent_maintenance"), \
+             patch("do_again.supervisor.authority.AuthorityRegistry", return_value=self.registry), \
+             patch.object(macos_server, "serve_project", side_effect=denied):
+            install.probe_closed(self.config, self.project)
+            self.assertEqual([call.args for call in timer.call_args_list], [(30,), (0,)])
+        self.assertFalse((self.state / "gesture.json").exists())

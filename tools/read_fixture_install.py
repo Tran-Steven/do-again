@@ -121,6 +121,30 @@ def read_approval(config, expected):
     return binding
 
 
+def probe_closed(config, project):
+    from do_again.supervisor.authority import AuthorityRegistry
+    from do_again.supervisor.fixture import FixtureBroker, require_parent_maintenance
+    from do_again.supervisor.macos_execution import ExecutionLedger, load_configuration, private_root_file
+    from do_again.supervisor.macos_server import serve_project
+
+    guard(load_configuration(CURRENT / "config.json") == config)
+    require_parent_maintenance(config)
+    private_root_file(STATE / "reads.sqlite")
+    registry = AuthorityRegistry(Path(config["authority_path"]), owner_uid=0)
+    status = registry.status(project.repo)
+    guard(status["intent"] == "maintenance" and status["epoch"] == 1)
+
+    def refuse():
+        raise RuntimeError("closed boundary probe grants no read or notice")
+
+    broker = FixtureBroker(config, registry, ExecutionLedger(STATE / "reads.sqlite"), STATE, refuse)
+    signal.alarm(30)
+    try:
+        serve_project(config, config["projects"][0], broker)
+    finally:
+        signal.alarm(0)
+
+
 def attended(config, project, approval, *, close=False):
     from do_again.core import read_canary as c
     from do_again.core.schema import parse_utc, utc_now
@@ -150,6 +174,7 @@ def attended(config, project, approval, *, close=False):
         raise SystemExit("fixture window ended")
 
     signal.signal(signal.SIGALRM, expired)
+    signal.signal(signal.SIGTERM, expired)
     remaining = (parse_utc(request["expires_at_utc"]) - utc_now()).total_seconds()
     guard(0 < remaining <= 300)
     signal.alarm(math.ceil(remaining))
@@ -175,6 +200,7 @@ def main():
     parser.add_argument("--checksums", required=True)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--install-closed", action="store_true")
+    group.add_argument("--probe-closed", action="store_true")
     group.add_argument("--attended-approval")
     group.add_argument("--close", action="store_true")
     args = parser.parse_args()
@@ -187,7 +213,10 @@ def main():
     else:
         with (STATE / "owner.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            attended(config, project, args.attended_approval)
+            if args.probe_closed:
+                probe_closed(config, project)
+            else:
+                attended(config, project, args.attended_approval)
 
 
 if __name__ == "__main__":
