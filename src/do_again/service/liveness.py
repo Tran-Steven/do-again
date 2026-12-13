@@ -11,7 +11,7 @@ from typing import Any
 
 from ..browser import cdp
 from ..browser import runtime as browser
-from ..core.progress import ordered_requests, record_time as _record_time
+from ..core.progress import blocker, ordered_requests, record_time as _record_time, reviewed_progress
 from ..core.persistence import reserve_bytes
 from ..core.schema import atomic_json, canonical_json, request_fingerprint
 from . import wakes
@@ -80,14 +80,9 @@ def _decision(
 ) -> tuple[dict[str, Any], str]:
     value = dict(state)
     if receipt_id != str(value.get("receipt_id", "")):
-        value = {
-            "receipt_id": receipt_id,
-            "progress_at": receipt_time or now,
-            "attempts": 0,
-            "state": "working",
-        }
-    if "progress_at" not in value:
-        value["progress_at"] = now
+        value.update(receipt_id=receipt_id, queue_moved_at=receipt_time or now)
+    value.setdefault("progress_at", receipt_time or now)
+    value.setdefault("attempts", 0)
     if pending:
         value["state"] = "working"
         return value, "wait"
@@ -462,6 +457,33 @@ def _pending_stale(control: Path, now: float, timeout: float = 7200.0) -> bool:
     )
 
 
+def _idle_history(fence: wakes.Fence, value: dict, goal: dict, now: float) -> tuple[wakes.Reservation, dict | None]:
+    revision = fence.binding["goal_revision"]
+    reviewed = reviewed_progress(fence.control, fence.state, goal, revision, now)
+    changed_goal = value.get("idle_goal_revision", revision) != revision
+    if changed_goal:
+        value.pop("progress_key", None)
+    new_progress = (reviewed is not None and reviewed[0] != value.get("progress_key")
+                    and (changed_goal or reviewed[1] > value.get("idle_resume_at", 0))
+                    and reviewed[1] > value.get("progress_checked_at", 0))
+    if changed_goal or new_progress:
+        for key in tuple(value):
+            if key.startswith("idle_") or key in ("attempts", "last_resume_at", "busy_since"):
+                value.pop(key)
+        value["progress_at"] = now
+        if new_progress:
+            value.update(progress_key=reviewed[0], progress_checked_at=reviewed[1])
+    value["idle_goal_revision"] = revision
+    reservation = fence.reservation("idle", {"progress": value.get("progress_key")})
+    prior = reservation.read()
+    if prior is not None:
+        if any(prior["binding"][k] != fence.binding[k] for k in ("branch", "chat_url", "route")):
+            raise browser.BrowserError("idle reservation belongs to a different destination")
+        value.update(idle_resume_marker=prior["marker"], idle_resume_phase=prior["phase"], attempts=1,
+                     idle_resume_at=min(value.get("idle_resume_at", now), prior["reserved_at"]))
+    return reservation, prior
+
+
 def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
     config = _settings(repo)
     if not config["continuous"]:
@@ -474,6 +496,12 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         return "working"
     receipt_id, receipt_time, pending = _activity(control)
     goal = _latest_goal(control)
+    if receipt_id and value.get("last_checked_receipt") != receipt_id:
+        key = blocker(control, receipt_id)
+        if key:
+            count = value.get("blocker_repeats", 0) if key == value.get("last_blocker") else 0
+            value.update(last_blocker=key, blocker_repeats=count + 1)
+        value["last_checked_receipt"] = receipt_id
 
     def unchanged() -> bool:
         return (_settings(repo) == config and _latest_goal(control) == goal
@@ -579,22 +607,27 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         return str(new_state["state"])
     # Escalation must not depend on a healthy browser/CDP connection. An
     # unknown send can remain invisible to all DOM probes indefinitely.
-    if receipt_id == str(value.get("receipt_id") or ""):
-        marker = str(value.get("idle_resume_marker") or "")
-        age = time.time() - float(value.get("idle_resume_at") or time.time())
-        if marker and age >= config["recovery_seconds"]:
-            value["state"] = "stalled_idle_handoff"
-            value["idle_resume_error"] = "No receipt arrived before browser-handoff deadline"
-            value = _report_stall(repo, config, value, reason="idle")
-            atomic_json(path, value)
-            return str(value["state"])
-        if int(value.get("attempts", 0)) and not marker:
-            value["state"] = "stalled_legacy_continuation_unverified"
-            value["idle_resume_error"] = "Old continuation lacks delivery marker; manual reconciliation required"
-            value = _report_stall(repo, config, value, reason="idle")
-            atomic_json(path, value)
-            return str(value["state"])
     fence = dispatch_fence()
+    idle, prior = _idle_history(fence, value, goal, time.time())
+    if receipt_id != value.get("receipt_id"):
+        value.update(receipt_id=receipt_id, queue_moved_at=receipt_time or time.time())
+    marker = str(value.get("idle_resume_marker") or "")
+    action = wakes.transition(
+        {"reserved_at": value.get("idle_resume_at")} if marker else None,
+        time.time(), config["recovery_seconds"],
+    )
+    if action == "stall":
+        value["state"] = "stalled_idle_handoff"
+        value["idle_resume_error"] = "No verified decision or accepted goal revision before handoff deadline"
+        value = _report_stall(repo, config, value, reason="idle")
+        atomic_json(path, value)
+        return str(value["state"])
+    if int(value.get("attempts", 0)) and not marker:
+        value["state"] = "stalled_legacy_continuation_unverified"
+        value["idle_resume_error"] = "Old continuation lacks delivery marker; manual reconciliation required"
+        value = _report_stall(repo, config, value, reason="idle")
+        atomic_json(path, value)
+        return str(value["state"])
     session = browser.ensure_browser_running(verify_auth=True)
     url = fence.binding["chat_url"]
     if not url:
@@ -606,31 +639,18 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
     busy = bool(browser._assistant_snapshot(target).get("busy"))
     # A prior intent can have been accepted despite an unknown CDP result.
     # Read only the exact bound conversation, never submit again on restart.
-    marker = str(value.get("idle_resume_marker") or "")
-    if marker and receipt_id == str(value.get("receipt_id") or ""):
+    if action == "observe":
         try:
             if browser._page_contains(target, marker):
+                if prior is not None and prior["phase"] != "observed":
+                    idle.update(prior, phase="observed")
                 value["idle_resume_phase"] = "observed"
                 value.pop("idle_resume_probe_error", None)
         except (browser.BrowserError, TimeoutError, OSError) as exc:
             value["idle_resume_probe_error"] = type(exc).__name__
-        age = time.time() - float(value.get("idle_resume_at") or time.time())
-        if age >= config["recovery_seconds"]:
-            value["state"] = "stalled_idle_handoff"
-            value["idle_resume_error"] = "No new execution receipt or explicit goal transition after continuation"
-            value = _report_stall(repo, config, value, reason="idle")
-        else:
-            value["state"] = ("idle_handoff_observed" if value.get("idle_resume_phase") == "observed"
-                              else "idle_delivery_uncertain" if value.get("idle_resume_phase") == "uncertain"
-                              else "recovering")
-        atomic_json(path, value)
-        return str(value["state"])
-    if int(value.get("attempts", 0)) and not marker and receipt_id == str(value.get("receipt_id") or ""):
-        # Legacy in-flight sends predate durable markers. Their delivery is
-        # indeterminate; do not issue a duplicate on upgrade.
-        value["state"] = "stalled_legacy_continuation_unverified"
-        value["idle_resume_error"] = "Old continuation lacks delivery marker; manual reconciliation required"
-        value = _report_stall(repo, config, value, reason="idle")
+        value["state"] = ("idle_handoff_observed" if value.get("idle_resume_phase") == "observed"
+                          else "idle_delivery_uncertain" if value.get("idle_resume_phase") == "uncertain"
+                          else "recovering")
         atomic_json(path, value)
         return str(value["state"])
     value, action = _decision(
@@ -643,7 +663,7 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
             raise browser.BrowserError("context limit requires rollover before continuation")
         prompt = (
             "DO_AGAIN_LIVENESS_CONTINUE: This project has an active continuous development "
-            "goal, but no new Do Again execution receipt has appeared within the configured "
+            "goal, but no verified decision has appeared within the configured "
             "idle window. Re-read your current task, operator-control evidence, and goal; "
             "choose exactly one scoped high-value next development step with an acceptance "
             "test and issue a Do Again request. Do not claim progress without its receipt. "
@@ -653,25 +673,32 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         )
         # Persist a deterministic marker before any uncertain browser side
         # effect, so a crash/restart cannot duplicate this continuation.
-        fingerprint = f"{repo.resolve()}:{receipt_id}:{value.get('progress_at')}:{value.get('goal_id')}"
-        marker = "DO_AGAIN_LIVENESS_CONTINUE token=" + hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:20]
+        marker = "DO_AGAIN_LIVENESS_CONTINUE token=" + request_fingerprint(idle.identity)[:20]
         value["attempts"] = 1
         value["last_resume_at"] = time.time()
         value["idle_resume_at"] = value["last_resume_at"]
         value["idle_resume_marker"] = marker
         value["idle_resume_phase"] = "uncertain"
         value["state"] = "idle_delivery_uncertain"
-        fence.guard(lambda: atomic_json(path, value))
+        row = idle.claim(fence, value["idle_resume_at"], marker)
+        atomic_json(path, value)
+
+        def record_idle_dispatch() -> None:
+            nonlocal row
+            row = idle.update(row, dispatch=dict(value["idle_dispatch"]))
+            atomic_json(path, value)
+
         try:
             value["idle_dispatch"] = {}
             browser.send_message(target, marker + ": " + prompt, wait_for_response=False,
                                  expected_chat_url=url, required_route=fence.binding["route"],
                                  evidence=value["idle_dispatch"],
-                                 before_dispatch=lambda: fence.guard(lambda: atomic_json(path, value)))
+                                 before_dispatch=lambda: fence.guard(record_idle_dispatch))
         except Exception as exc:
             value["idle_resume_probe_error"] = type(exc).__name__
             atomic_json(path, value)
             raise
+        idle.update(row, phase="submitted_unverified")
         value["idle_resume_phase"] = "submitted_unverified"
         value["state"] = "recovering"
     elif action in {"report", "report_busy"}:

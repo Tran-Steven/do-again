@@ -41,15 +41,17 @@ class LivenessDecisionTests(unittest.TestCase):
         self.assertEqual(value["state"], "stalled_generating")
         self.assertEqual(action, "report_busy")
 
-    def test_progress_resets_retry_budget(self):
+    def test_queue_activity_alone_never_resets_retry_budget(self):
         old = {"receipt_id": "r1", "progress_at": 100, "attempts": 2, "last_resume_at": 180}
         value, action = liveness._decision(
             old, receipt_id="r2", receipt_time=220, pending=False,
             busy=False, now=240, idle_seconds=60, recovery_seconds=60,
         )
-        self.assertEqual(action, "wait")
-        self.assertEqual(value["attempts"], 0)
-        self.assertEqual(value["state"], "idle_grace")
+        self.assertEqual(action, "report")
+        self.assertEqual(value["attempts"], 2)
+        self.assertEqual(value["state"], "stalled_idle_handoff")
+        self.assertEqual(value["queue_moved_at"], 220)
+        self.assertEqual(value["progress_at"], 100)
 
     def test_pending_or_generating_never_prompts(self):
         old = {"receipt_id": "r1", "progress_at": 100, "attempts": 1}
@@ -125,7 +127,7 @@ class LivenessIntegrationTests(unittest.TestCase):
         row["idle_resume_at"]=time.time()-120
         (self.state/"liveness.json").write_text(json.dumps(row))
         self.assertEqual(liveness.check_liveness(self.repo,self.control,self.state),"stalled_idle_handoff")
-        self.assertIn("No receipt arrived",json.loads((self.state/"liveness.json").read_text())["idle_resume_error"])
+        self.assertIn("No verified decision",json.loads((self.state/"liveness.json").read_text())["idle_resume_error"])
         send.assert_called_once()
 
     def test_unreachable_browser_still_escalates_at_local_deadline(self):
@@ -152,14 +154,16 @@ class LivenessIntegrationTests(unittest.TestCase):
         send.assert_called_once()
         self.assertEqual(json.loads((self.state/"liveness.json").read_text())["idle_resume_phase"],"observed")
 
-    def test_new_receipt_clears_legacy_idle_marker(self):
+    def test_new_receipt_preserves_old_idle_marker(self):
         mocks=self._mock_browser()
         liveness.check_liveness(self.repo,self.control,self.state)
+        old_marker = json.loads((self.state/"liveness.json").read_text())["idle_resume_marker"]
         (self.receipts/"r2.json").write_text('{"request_id":"r2"}')
-        self.assertEqual(liveness.check_liveness(self.repo,self.control,self.state),"idle_grace")
+        self.assertEqual(liveness.check_liveness(self.repo,self.control,self.state),"recovering")
         row=json.loads((self.state/"liveness.json").read_text())
-        self.assertEqual(row["attempts"],0)
-        self.assertNotIn("idle_resume_marker",row)
+        self.assertEqual(row["attempts"],1)
+        self.assertEqual(old_marker,row["idle_resume_marker"])
+        self.assertEqual(row["receipt_id"], "r2")
         mocks[-1].assert_called_once()
 
     def test_preupgrade_unverified_resume_fails_closed(self):
@@ -184,14 +188,91 @@ class LivenessIntegrationTests(unittest.TestCase):
         (requests / "r2.json").write_text("{}")
         self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "working")
 
-    def test_new_receipt_resets_stall(self):
+    def test_new_receipt_cannot_reset_stall_even_after_mirror_loss(self):
         mocks = self._mock_browser()
         liveness.check_liveness(self.repo, self.control, self.state)
+        (self.state / "liveness.json").unlink()
         receipt = self.receipts / "r2.json"
         receipt.write_text('{"request_id": "r2"}')
-        self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "idle_grace")
+        with patch.object(liveness.time, "time", return_value=time.time()+61):
+            self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "stalled_idle_handoff")
         state = json.loads((self.state / "liveness.json").read_text())
-        self.assertEqual(state["attempts"], 0)
+        self.assertEqual(state["attempts"], 1)
+        mocks[-1].assert_called_once()
+
+    def test_repeated_negative_evidence_needs_a_consequential_review(self):
+        from datetime import datetime, timezone
+        from do_again.core.progress import inputs_digest
+        from do_again.core.schema import OperatorError, atomic_json, request_fingerprint
+        send = self._mock_browser()[-1]
+        now = time.time()
+
+        def tick(offset):
+            with patch.object(liveness.time, "time", return_value=now + offset):
+                return liveness.check_liveness(self.repo, self.control, self.state)
+
+        def negative(rid, offset):
+            request = {"request_id": rid, "operation": "check", "args": {"case": "one"},
+                       "continuation": {"goal_id": "same-goal"}}
+            digest = request_fingerprint(request)
+            result = {"request_fingerprint": digest, "result": {"returncode": 1, "timed_out": False}}
+            receipt = {"request_id": rid, "request_fingerprint": digest, "state": "failed", "result": result,
+                       "finished_at_utc": datetime.fromtimestamp(now + offset, timezone.utc).isoformat()}
+            atomic_json(self.receipts.parent / "requests" / f"{rid}.json", request)
+            atomic_json(self.receipts / f"{rid}.json", receipt)
+            atomic_json(self.state / "ledger" / f"{rid}.json", {
+                "state": "terminal", "receipt": receipt, "request_fingerprint": digest})
+            return {"schema_version": 1, "goal_revision": "v1", "goal_id": "same-goal", "request_id": rid,
+                    "request_fingerprint": digest, "receipt_sha256": request_fingerprint(receipt),
+                    "observation_sha256": request_fingerprint(result), "inputs_sha256": inputs_digest(request),
+                    "kind": "uncertainty_reduced", "decision_sha256": "b"*64,
+                    "before": ["a"*64, "b"*64], "after": ["b"*64]}
+
+        self.assertEqual(tick(0), "recovering")
+        negative("failed-001", 2)
+        self.assertEqual(tick(3), "recovering")
+        review = negative("failed-002", 62)
+        self.assertEqual(tick(63), "stalled_idle_handoff")
+        state = json.loads((self.state / "liveness.json").read_text())
+        self.assertEqual(state["blocker_repeats"], 2)
+        send.assert_called_once()
+        for change in ({"receipt_sha256": "f"*64}, {"after": review["before"]}, {"kind": "queue_moved"}):
+            atomic_json(self.state / "progress_review.json", review | change)
+            with self.assertRaises(OperatorError):
+                tick(64)
+        atomic_json(self.state / "progress_review.json", review)
+        self.assertEqual(tick(65), "idle_grace")
+        self.assertEqual(tick(126), "recovering")
+        self.assertEqual(send.call_count, 2)
+        atomic_json(self.state / "progress_review.json", negative("failed-003", 190))
+        self.assertEqual(tick(191), "stalled_idle_handoff")
+        self.assertEqual(send.call_count, 2)
+
+    def test_receipt_after_empty_outbox_check_suppresses_idle_wake(self):
+        from do_again.service.daemon import _queue_receipt
+        mocks = self._mock_browser()
+
+        def interleave(target):
+            _queue_receipt(self.state, {"request_id": "new-receipt"})
+            return ""
+
+        mocks[4].side_effect = interleave
+        with self.assertRaisesRegex(liveness.browser.BrowserError, "changed before wake"):
+            liveness.check_liveness(self.repo, self.control, self.state)
+        mocks[-1].assert_not_called()
+        self.assertFalse((self.state / "wake-history").exists())
+
+    def test_only_an_accepted_goal_revision_moves_the_budget_without_review(self):
+        mocks = self._mock_browser()
+        tick = lambda: liveness.check_liveness(self.repo, self.control, self.state)
+        self.assertEqual(tick(), "recovering")
+        self.admission.return_value["epoch"] = 5
+        with patch.object(liveness.time, "time", return_value=time.time() + 120):
+            self.assertEqual(tick(), "stalled_idle_handoff")
+            self.admission.return_value["goal_revision"] = "new"
+            self.assertEqual(tick(), "idle_grace")
+            self.admission.return_value["goal_revision"] = "v1"
+            self.assertEqual(tick(), "stalled_idle_handoff")
         mocks[-1].assert_called_once()
 
     def test_stale_unfinished_request_is_classified_as_stall(self):
