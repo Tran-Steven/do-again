@@ -345,15 +345,18 @@ class Agent:
             if push.returncode == 0:
                 return True
 
-            # Another agent may have won the race. Discard only our unpushed
-            # claim commit and inspect the authoritative remote branch.
-            self.require_git("fetch", "--quiet", self.remote, self.branch)
-            self.require_git("reset", "--hard", "FETCH_HEAD")
+            self.reconcile_claim_race()
             time.sleep(0.1 * (attempt + 1))
 
         raise OperatorError(
             f"unable to acquire durable remote claim for request {request_id}"
         )
+
+    def reconcile_claim_race(self) -> None:
+        # Another agent may have won the race. Discard only our unpushed
+        # claim commit and inspect the authoritative remote branch.
+        self.require_git("fetch", "--quiet", self.remote, self.branch)
+        self.require_git("reset", "--hard", "FETCH_HEAD")
 
     def conflict_relative(self, request_id: str, fingerprint: str) -> Path:
         return Path(

@@ -43,6 +43,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--policy", required=True)
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--reviewed-read-canary", nargs=2, metavar=("REQUEST_ID", "SHA256"))
     return parser.parse_args(argv)
 
 
@@ -280,6 +281,7 @@ def _start_probe(repo: Path, state_dir: Path, state: dict, paths: list[Path],
         browser_runtime.send_message(
             target, prompt, wait_for_response=False, expected_chat_url=state["chat_url"],
             required_route=state["dispatch"]["required_route"], before_dispatch=persist_probe, evidence=proof,
+            verify_reservation=True,
         )
     except Exception as exc:
         raise BrowserSubmissionUncertain(
@@ -444,10 +446,14 @@ def _browser_monitor(
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo = Path(args.repo).resolve()
-    from ..supervisor.admission import require_active
-    require_active(repo)
     state_dir = Path(args.state_dir).resolve()
+    from . import canary
+    if args.reviewed_read_canary or canary.reserved(state_dir):
+        return canary.run(args, runtime_layout(repo))
+    admission.require_active(repo)
     layout = runtime_layout(repo)
+    if isinstance(layout.state_dir, Path) and canary.reserved(layout.state_dir):
+        return 2
     browser_enabled = layout.browser_enabled
 
     browser_monitor_stop = threading.Event()

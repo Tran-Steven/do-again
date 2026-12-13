@@ -850,6 +850,18 @@ return {url:location.href, surfaces, controls, users:users.length, accepted,
     return state
 
 
+def _ready_to_dispatch(target, text: str, expected: str, route: dict,
+                       required_route: dict | None, before: dict) -> dict:
+    ready = _composer_state(target, text)
+    check_destination(expected, ready.get("url", ""))
+    if (not ready.get("matches") or not ready.get("focused") or ready.get("busy")
+            or ready["users"] != before["users"] or ready.get("last_user_id") != before.get("last_user_id")
+            or ready.get("matching_users") != before.get("matching_users")
+            or observe_route(ready, required_route) != route):
+        raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
+    return ready
+
+
 def send_message(
     target: cdp.Target,
     text: str,
@@ -860,6 +872,7 @@ def send_message(
     expected_chat_url: str | None = None,
     required_route: dict | None = None,
     evidence: dict | None = None,
+    verify_reservation: bool = False,
 ) -> dict[str, Any]:
     baseline = _assistant_snapshot(target)
     if baseline.get("busy"):
@@ -883,11 +896,7 @@ def send_message(
     try:
         cdp.insert_text(target, text)
         time.sleep(0.15)
-        ready = _composer_state(target, text)
-        check_destination(expected, ready.get("url", ""))
-        if (not ready.get("matches") or not ready.get("focused") or ready.get("busy")
-                or ready["users"] != before["users"] or observe_route(ready, required_route) != route):
-            raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
+        ready = _ready_to_dispatch(target, text, expected, route, required_route, before)
         proof = dict(chat_url=ready["url"], target_id=getattr(target, "id", None),
                      prompt_sha256=hashlib.sha256(text.encode()).hexdigest(),
                      prior_assistant_turns=baseline.get("count"),
@@ -897,6 +906,8 @@ def send_message(
             evidence.update(proof)
         if before_dispatch is not None:
             before_dispatch()
+        if verify_reservation:
+            _ready_to_dispatch(target, text, expected, route, required_route, ready)
         # Exactly one gesture. Only a new matching user turn confirms acceptance.
         dispatch_started = True
         cdp.press_enter(target)
@@ -2120,6 +2131,7 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
             target, message, timeout=180.0, wait_for_response=False,
             expected_chat_url=record["chat_url"], required_route=project_route(repo),
             before_dispatch=record_dispatch, evidence=evidence,
+            verify_reservation=reservation_id is not None,
         )
 
     rollover = _context_limit_warning(target) if single else _rollover_needed(target)

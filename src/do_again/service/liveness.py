@@ -581,7 +581,7 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
             value["ci_dispatch"] = {}
             browser.send_message(target, prompt, wait_for_response=False, expected_chat_url=url,
                                  required_route=fence.binding["route"], evidence=value["ci_dispatch"],
-                                 before_dispatch=lambda: fence.guard(record_ci_dispatch))
+                                 before_dispatch=lambda: fence.guard(record_ci_dispatch), verify_reservation=True)
         except Exception as exc:
             # The browser may have clicked before disconnecting. Reconcile
             # the bound conversation; do NOT send again on restart.
@@ -693,7 +693,7 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
             browser.send_message(target, marker + ": " + prompt, wait_for_response=False,
                                  expected_chat_url=url, required_route=fence.binding["route"],
                                  evidence=value["idle_dispatch"],
-                                 before_dispatch=lambda: fence.guard(record_idle_dispatch))
+                                 before_dispatch=lambda: fence.guard(record_idle_dispatch), verify_reservation=True)
         except Exception as exc:
             value["idle_resume_probe_error"] = type(exc).__name__
             atomic_json(path, value)

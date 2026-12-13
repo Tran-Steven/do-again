@@ -1,0 +1,156 @@
+"""Only the reviewed request may be claimed. A disconnected or divergent tip is unresolved."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+from ..core import read_canary
+from ..core.agent import Agent
+from ..core.broker_executor import BrokerExecutor
+from ..core.persistence import reserve_bytes
+from ..core.schema import OperatorError, canonical_json, request_fingerprint
+from ..supervisor import admission
+from ..supervisor.macos_client import broker_request
+
+
+def ordinary_file(path: Path, limit: int = 16384) -> bytes:
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise OperatorError("unsafe canary evidence path")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise OperatorError("oversize canary evidence")
+    return data
+
+
+def exact_json(path: Path, row: dict) -> None:
+    if path.exists() or path.is_symlink():
+        if ordinary_file(path) != canonical_json(row) + b"\n":
+            raise OperatorError("canary evidence conflicts with the original record")
+    else:
+        reserve_bytes(path, canonical_json(row) + b"\n")
+
+
+def fixture_head(repo: Path) -> str:
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                              timeout=10, check=True).stdout.decode().strip()
+
+    head = git("rev-parse", "HEAD")
+    data = ordinary_file(repo / read_canary.NAME, 53)
+    read_canary.expected_result(data)
+    blob = hashlib.sha1(b"blob 53\0" + data).hexdigest()
+    if (git("branch", "--show-current") != "main" or git("status", "--porcelain")
+            or git("ls-tree", "-r", head) != f"100644 blob {blob}\t{read_canary.NAME}"):
+        raise OperatorError("canary requires the exact clean one-file main tree")
+    return head
+
+
+class CanaryExecutor(BrokerExecutor):
+    def __init__(self, layout, scope: tuple[str, str], status: dict):
+        super().__init__(repo=layout.repo, policy_path=layout.policy_path, state_dir=layout.state_dir)
+        self.scope = scope
+        self.status = status
+
+    def check_authority(self) -> None:
+        if admission.require_active(self.repo, timeout=3.0) != self.status:
+            raise OperatorError("canary execution authority changed")
+
+    def execute(self, request: dict) -> dict:
+        read_canary.validate(request, *self.scope)
+        self.check_authority()
+        if "read_file" not in self.policy.get("allowed_operations", []):
+            raise OperatorError("policy does not allow the read-only fixture")
+        packet = {
+            "operation": "canary_read", "request": request, "request_fingerprint": self.scope[1],
+            "expected_epoch": self.status["epoch"], "goal_revision": self.status["goal_revision"],
+        }
+        result = broker_request(self.repo, packet, timeout=30.0)
+        self.check_authority()
+        if result != read_canary.expected_result(read_canary.DATA):
+            raise OperatorError("unexpected canary result")
+        return {"operation": "read_file", "request_fingerprint": self.scope[1], "result": result,
+                "authority_before": self.status["authority"], "authority_after": self.status["authority"]}
+
+
+class CanaryAgent(Agent):
+    def __init__(self, layout, scope: tuple[str, str], status: dict):
+        super().__init__(repo=layout.repo, control_worktree=layout.control_worktree, branch=layout.branch,
+                         remote=layout.remote, policy_path=layout.policy_path, state_dir=layout.state_dir,
+                         executor=CanaryExecutor(layout, scope, status))
+        self.scope = scope
+        self.history = self.state_dir / "read-canary"
+        self.request_path = self.requests_dir / (scope[0] + ".json")
+        self.request = json.loads(ordinary_file(self.request_path))
+        read_canary.validate(self.request, *scope, fresh=False)
+        if ("read_file" not in self.policy.get("allowed_operations", [])
+                or self.policy.get("max_request_ttl_seconds", 3600) < 300
+                or self.policy.get("absolute_timeout_seconds", 3600) < 30):
+            raise OperatorError("the existing policy does not admit this fixture")
+
+    def _committed(self, path: Path) -> dict:
+        ref = "HEAD:" + path.relative_to(self.control_worktree).as_posix()
+        if int(self.require_git("cat-file", "-s", ref)) > 16384:
+            raise OperatorError("oversize control evidence")
+        saved = json.loads(self.require_git("show", ref))
+        if canonical_json(saved) != canonical_json(json.loads(ordinary_file(path))):
+            raise OperatorError("canary evidence differs from the committed branch")
+        return saved
+
+    def sync(self) -> None:
+        self.executor.check_authority()
+        if self.require_git("status", "--porcelain").strip():
+            raise OperatorError("canary control checkout is dirty")
+        head = self.require_git("rev-parse", "HEAD").strip()
+        ref = "refs/heads/" + self.branch
+        if self.require_git("ls-remote", "--heads", self.remote, ref, timeout=10).strip() != head + "\t" + ref:
+            raise OperatorError("canary requires the independently verified remote tip")
+        rid, fingerprint = self.scope
+        cancellation = self.control_worktree / self.cancellation_relative(rid)
+        if (cancellation.exists() or cancellation.is_symlink()
+                or request_fingerprint(self._committed(self.request_path)) != fingerprint):
+            raise OperatorError("canary was cancelled or its request changed")
+
+    def reconcile_claim_race(self) -> None:
+        self.sync()
+
+    def publish_status(self, state: str, **extra) -> None:
+        return
+
+    def publish_json(self, relative: Path, value: dict, message: str) -> None:
+        if relative != self.receipt_relative(self.scope[0]):
+            raise OperatorError("canary cannot publish unrelated state")
+        super().publish_json(relative, value, message)
+
+    def write_ledger(self, request_id: str, value: dict) -> None:
+        if (request_id, value.get("request_fingerprint")) != self.scope:
+            raise OperatorError("canary ledger identity mismatch")
+        if value.get("state") == "started":
+            reserve_bytes(self.history / "started.json", canonical_json(value) + b"\n")
+        super().write_ledger(request_id, value)
+
+    def terminal(self) -> dict:
+        self.sync()
+        rid, fingerprint = self.scope
+        claim = self._committed(self.control_worktree / self.claim_relative(rid))
+        receipt = self._committed(self.control_worktree / self.receipt_relative(rid))
+        started = json.loads(ordinary_file(self.history / "started.json"))
+        ledger = json.loads(ordinary_file(self.ledger_path(rid)))
+        payload = receipt.get("result")
+        actor = started.get("agent_instance_id")
+        if (not actor or started.get("state") != "started" or ledger.get("state") != "terminal"
+                or canonical_json(ledger.get("receipt")) != canonical_json(receipt)
+                or any(row.get("request_id") != rid or row.get("agent_instance_id") != actor
+                       for row in (claim, receipt))
+                or receipt.get("started_at_utc") != started.get("started_at_utc")
+                or receipt.get("state") != "succeeded" or receipt.get("operation") != "read_file"
+                or not isinstance(payload, dict) or payload.get("operation") != "read_file"
+                or any(row.get("request_fingerprint") != fingerprint
+                       for row in (claim, started, ledger, receipt, payload))
+                or any(payload.get(k) != self.executor.status["authority"]
+                       for k in ("authority_before", "authority_after"))
+                or payload.get("result") != read_canary.expected_result(read_canary.DATA)):
+            raise OperatorError("incomplete canary terminal evidence")
+        return receipt

@@ -37,7 +37,7 @@ def answer(prompt, receipts, url, *, prior=4):
 
 
 class ReceiptSurface:
-    def __init__(self, test, repo, *, lost=False):
+    def __init__(self, test, repo, *, lost=False, home=None):
         self.url = "https://chatgpt.com/c/bound"
         self.record = {"chat_url": self.url, "control_branch": "operator-control"}
         self.target = cdp.Target("target", self.url, "", "ws://127.0.0.1/unused")
@@ -46,7 +46,7 @@ class ReceiptSurface:
         self.lost = lost
         self.draft = ""
         self.reply = None
-        test.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(repo / "fake-home")}))
+        test.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(home or repo / "fake-home")}))
 
         def mock(module, method, **kwargs):
             return test.enterContext(patch.object(module, method, **kwargs))
