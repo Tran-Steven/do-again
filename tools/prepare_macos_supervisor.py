@@ -108,6 +108,20 @@ def seal_git(payload: Path) -> str:
     return '/Library/Application Support/DoAgainSupervisor/current/runtimes/git/bin/git'
 
 
+def stage_package(source: Path, source_sha: str, payload: Path) -> None:
+    package=payload/'package/do_again';package.parent.mkdir()
+    package.mkdir()
+    for entry in git(source,'ls-tree','-r',source_sha,'src/do_again').splitlines():
+        metadata,name=entry.split('\t',1)
+        if metadata.split()[0] not in {'100644','100755'}:raise ValueError('non-regular source payload')
+        relative=Path(name).relative_to('src/do_again')
+        if any(character in str(relative) for character in ('\n','\r','\\')):raise ValueError('unsupported payload filename')
+        target=package/relative;target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_bytes(subprocess.check_output(['git','-C',str(source),'show',source_sha+':'+name]))
+    (payload/'bootstrap.py').write_bytes(subprocess.check_output(['git','-C',str(source),'show',source_sha+':tools/macos_supervisor_bootstrap.py']))
+    (payload/'install.py').write_bytes(subprocess.check_output(['git','-C',str(source),'show',source_sha+':tools/macos_supervisor_install.py']))
+
+
 def prepare(source: Path, jobpipe: Path, do_again_repo: Path, output: Path, *, ids=None, dependency_lock=None):
     if output.exists():raise ValueError('output already exists; refusing overwrite')
     source=source.resolve();jobpipe=jobpipe.resolve();do_again_repo=do_again_repo.resolve()
@@ -140,17 +154,7 @@ def prepare(source: Path, jobpipe: Path, do_again_repo: Path, output: Path, *, i
             raise ValueError('source repository identity does not match approved projects')
     output.mkdir(parents=True,mode=0o700)
     payload=output/'payload';payload.mkdir(mode=0o700)
-    package=payload/'package/do_again';package.parent.mkdir()
-    package.mkdir()
-    for entry in git(source,'ls-tree','-r',source_sha,'src/do_again').splitlines():
-        metadata,name=entry.split('\t',1)
-        if metadata.split()[0] not in {'100644','100755'}:raise ValueError('non-regular source payload')
-        relative=Path(name).relative_to('src/do_again')
-        if any(character in str(relative) for character in ('\n','\r','\\')):raise ValueError('unsupported payload filename')
-        target=package/relative;target.parent.mkdir(parents=True,exist_ok=True)
-        target.write_bytes(subprocess.check_output(['git','-C',str(source),'show',source_sha+':'+name]))
-    (payload/'bootstrap.py').write_bytes(subprocess.check_output(['git','-C',str(source),'show',source_sha+':tools/macos_supervisor_bootstrap.py']))
-    (payload/'install.py').write_bytes(subprocess.check_output(['git','-C',str(source),'show',source_sha+':tools/macos_supervisor_install.py']))
+    stage_package(source,source_sha,payload)
     runtime=seal_runtime(payload)
     native_git=seal_git(payload)
     ca=Path('/private/etc/ssl/cert.pem')
