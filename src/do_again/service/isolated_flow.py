@@ -7,7 +7,7 @@ from ..browser import runtime
 from ..core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 from .isolated_cycle import TEST_COMMANDS, _git
 from .isolated_planner import (
-    _ack_matches_plan, _digest, _execution_context, _pre_dispatch_retry_attempts,
+    _ack_matches_plan, _execution_context, _planning_identity, _pre_dispatch_retry_attempts,
     _read_source, plan_isolated_request,
 )
 from .isolated_receipts import _load_verified_receipt, _receipt_digest, report_isolated_receipt
@@ -17,18 +17,7 @@ from .isolated_worker import create_isolated_worker
 def _published_identity(*, repo: Path, state_dir: Path, goal: str, context: str,
                         files: list[str], test_command: list[str]) -> tuple[str, str] | None:
     head, sources = _read_source(repo, files)
-    basis = {
-        "project": str(repo),
-        "head": head,
-        "goal": goal.strip(),
-        "files": [
-            {key: item[key] for key in ("path", "before_sha256")}
-            for item in sources
-        ],
-        "test_command": test_command,
-    }
-    digest = _digest(basis)
-    request_id = "isolated-" + digest[:24]
+    request_id, digest = _planning_identity(repo, head, goal, sources, test_command)
     journal = state_dir / "planning-intents" / (request_id + ".json")
     if not journal.exists() and not journal.is_symlink():
         return None

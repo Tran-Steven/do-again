@@ -28,6 +28,16 @@ def _digest(value: object) -> str:
     ).hexdigest()
 
 
+def _planning_identity(repo: Path, head: str, goal: str, sources: list[dict],
+                       test_command: list[str]) -> tuple[str, str]:
+    digest = _digest({
+        "project": str(repo), "head": head, "goal": goal.strip(),
+        "files": [{key: row[key] for key in ("path", "before_sha256")} for row in sources],
+        "test_command": test_command,
+    })
+    return "isolated-" + digest[:24], digest
+
+
 def _receipt_digest(receipt: dict) -> str:
     # Preserve the existing receipt-report serialization, including ASCII escaping.
     return hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -203,12 +213,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
                      files: list[str], test_command: list[str],
                      chat_repo: Path) -> dict:
     head, context = _read_source(repo, files)
-    basis = {
-        "project": str(repo), "head": head, "goal": goal.strip(),
-        "files": [{k: row[k] for k in ("path", "before_sha256")} for row in context],
-        "test_command": test_command,
-    }
-    call_id = "isolated-" + _digest(basis)[:24]
+    call_id, digest = _planning_identity(repo, head, goal, context, test_command)
     intent_dir = agent.state_dir / "planning-intents"
     retry_intent = None
     if intent_dir.is_symlink():
@@ -282,7 +287,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
         "state": "reserved", "conversation_id": conversation,
         "execution_context_sha256": execution_context,
         "required_chat_route": runtime.project_route(chat_repo),
-        "source_head": head, "goal_sha256": _digest(basis),
+        "source_head": head, "goal_sha256": digest,
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "recorded_at_utc": utc_now().isoformat(),
         "dispatch_hook_version": 1, "pre_dispatch_attempts": 1,

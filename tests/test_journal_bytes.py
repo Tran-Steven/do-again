@@ -50,6 +50,14 @@ class JournalBytesTests(unittest.TestCase):
         self.assertEqual(winners, [self.path.read_bytes()])
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
+    def test_planning_identity_reproduces_legacy_projection(self):
+        sources = [{"path": "é.py", "before_sha256": "old", "content": "ignored"}]
+        key, digest = planner._planning_identity(Path("project"), "head", " goal ", sources, ["test"])
+        prior = ('{"files":[{"before_sha256":"old","path":"é.py"}],"goal":"goal",'
+                 '"head":"head","project":"project","test_command":["test"]}').encode()
+        self.assertEqual(digest, hashlib.sha256(prior).hexdigest())
+        self.assertEqual(key, "isolated-" + digest[:24])
+
     @unittest.skipUnless(hasattr(os, "O_DIRECTORY"), "directory fsync unavailable")
     def test_file_flush_precedes_publication_and_then_directory_flush(self):
         events = []
