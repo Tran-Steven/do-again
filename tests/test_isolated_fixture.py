@@ -53,8 +53,11 @@ class IsolatedFixture(unittest.TestCase):
                 path.chmod(0o700)
             return write
 
-        self.enterContext(patch.object(self.prep.build, "seal_runtime",
-                                       facade("runtimes/python/bin/python3", sys.executable)))
+        framework = (sys.platform == "darwin" and
+                     (Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python").is_file())
+        if not framework:
+            self.enterContext(patch.object(self.prep.build, "seal_runtime",
+                                           facade("runtimes/python/bin/python3", sys.executable)))
         if sys.platform != "darwin":
             self.enterContext(patch.object(self.prep.build, "seal_git",
                                            facade("runtimes/git/bin/git", shutil.which("git"))))
@@ -80,6 +83,11 @@ class IsolatedFixture(unittest.TestCase):
         self.assertEqual(pins["package/do_again/supervisor/fixture.py"],
                          self.prep.file_hash(SOURCE / "src/do_again/supervisor/fixture.py"))
         self.assertEqual(report["git_https_sha256"], pins["runtimes/git/bin/git-remote-https"])
+        if framework:
+            self.assertIn("runtimes/python/Python", pins)
+        payload = payload.rename(self.root / "moved fixture")
+        self.prep.check_client_package(payload)
+        self.assertEqual({key: self.prep.file_hash(payload / key) for key in pins}, pins)
         git = payload / "runtimes/git/bin/git"
         with patch.dict(os.environ, dict(PATH=str(git.parent), GIT_EXEC_PATH=str(git.parent),
                                          GIT_ALLOW_PROTOCOL="https", GIT_TERMINAL_PROMPT="0")):
