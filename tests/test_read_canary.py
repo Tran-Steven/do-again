@@ -126,6 +126,16 @@ class ReadCanaryTests(unittest.TestCase):
         self.ui.enter.assert_called_once()
         self.ui.notify.assert_not_called()
 
+    def test_restart_rejects_incomplete_committed_turn_evidence(self):
+        self.invoke(0)
+        record = self.history / "confirmed.json"
+        saved = json.loads(record.read_bytes())
+        del saved["proof"]["turns_sha256"]
+        atomic_json(record, saved)
+        self.invoke(2)
+        self.ui.enter.assert_called_once()
+        self.issue.assert_called_once()
+
     def test_uncertain_enter_never_resends_during_reconciliation(self):
         self.ui.lost = True
         self.invoke(2)

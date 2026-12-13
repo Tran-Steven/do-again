@@ -127,8 +127,8 @@ def _deliver(agent: CanaryAgent, binding: dict, receipt: dict) -> None:
               "reply_sha256": hashlib.sha256(expected.encode()).hexdigest()}
     if confirmed.exists():
         saved = json.loads(ordinary_file(confirmed))
-        if (saved.get("result") != result or saved.get("proof", {}).get("reply_sha256") != result["reply_sha256"]
-                or saved.get("proof", {}).get("receipt_fields_matched") is not True):
+        receipt_proof.validate_confirmation(agent.repo, [receipt], row, "canary", saved.get("proof"))
+        if saved.get("result") != result:
             raise OperatorError("inconsistent confirmation")
         return
     observed = receipt_proof.stable_reply(agent.repo, _target(url), [receipt], row, "canary")

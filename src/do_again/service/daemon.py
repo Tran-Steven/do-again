@@ -177,8 +177,22 @@ def _read_uncertain_delivery(state_dir: Path) -> dict[str, Any]:
     return value
 
 
+def _confirmation_source(repo: Path, receipts: list[dict], state: dict):
+    receipt_proof.validate(repo, receipts, state, "notification")
+    probe_started = any(key.startswith("ack_probe") for key in state)
+    mode = "probe" if probe_started else "notification"
+    source = state.get("ack_probe") if probe_started else state
+    if probe_started and source is not None:
+        receipt_proof.validate(repo, receipts, source, mode)
+        if (state.get("ack_probe_token") != source["reservation_id"]
+                or source["chat_url"] != state["chat_url"]
+                or source["dispatch"]["observed_route"] != state["dispatch"]["observed_route"]):
+            raise BrowserSubmissionUncertain("probe binding differs from the original notification")
+    return source, mode
+
+
 def _acknowledge_uncertain_batch(
-    state_dir: Path, paths: list[Path], *, confirmation: receipt_proof.Confirmation | None = None
+    state_dir: Path, paths: list[Path], *, repo: Path, confirmation: receipt_proof.Confirmation | None = None
 ) -> None:
     with _file_lock(state_dir / "browser_outbox.lock", timeout=30.0):
         state = _read_uncertain_delivery(state_dir)
@@ -201,23 +215,46 @@ def _acknowledge_uncertain_batch(
             if delivered.get(path.stem) not in {None, fingerprint}:
                 raise BrowserError("browser receipt conflicts with its delivered content")
             fingerprints[path.stem] = fingerprint
+        receipts = []
+        for path in paths:
+            terminal = _read_outbox(state_dir / "ledger" / (path.stem + ".json")).get("receipt")
+            if (not isinstance(terminal, dict) or terminal.get("request_id") != path.stem
+                    or _receipt_fingerprint(terminal) != fingerprints[path.stem]):
+                raise BrowserSubmissionUncertain("terminal ledger changed during delivery cleanup")
+            _match_terminal(state_dir, terminal)
+            receipts.append(terminal)
+        source, mode = _confirmation_source(repo, receipts, state)
+        if source is None:
+            raise BrowserSubmissionUncertain("no matching probe reservation")
+        ledger = state_dir / "browser_deliveries.json"
+        history = _read_outbox(ledger).get("confirmations", {}) if ledger.exists() else {}
+        seal = source["reservation_sha256"]
+        if not isinstance(history, dict):
+            raise BrowserSubmissionUncertain("invalid confirmation history")
         if any(delivered.get(rid) != digest for rid, digest in fingerprints.items()):
-            source = state.get("ack_probe", state)
             if (confirmation is None or source.get("reservation_sha256") != confirmation.reservation_sha256
                     or request_fingerprint(source) != confirmation.source_sha256
                     or source.get("receipt_fingerprints") != fingerprints):
                 raise BrowserSubmissionUncertain("receipt acknowledgment lacks matching proof")
-            for path in paths:
-                _match_terminal(state_dir, _read_outbox(path))
-            ledger = state_dir / "browser_deliveries.json"
-            history = _read_outbox(ledger).get("confirmations", {}) if ledger.exists() else {}
-            history[confirmation.reservation_sha256] = dict(
-                confirmation.record, receipts=fingerprints, request_fingerprints=source["request_fingerprints"])
+            receipt_proof.validate_confirmation(repo, receipts, source, mode, confirmation.record)
+            if seal in history:
+                raise BrowserSubmissionUncertain("conflicting confirmation history")
+            history[seal] = dict(confirmation.record, receipts=fingerprints,
+                                 request_fingerprints=source["request_fingerprints"],
+                                 journal_sha256=request_fingerprint(state))
             delivered.update(fingerprints)
             atomic_json(ledger, {
                 "schema_version": 1, "receipts": delivered, "confirmations": history,
                 "last_dispatch": state["dispatch"], "last_confirmation": confirmation.record,
             })
+        else:
+            stored = history.get(seal)
+            if (not isinstance(stored, dict) or stored.get("receipts") != fingerprints
+                    or stored.get("request_fingerprints") != source["request_fingerprints"]
+                    or stored.get("journal_sha256") != request_fingerprint(state)):
+                raise BrowserSubmissionUncertain("delivery fingerprint lacks a matching committed confirmation")
+            record = {k: v for k, v in stored.items() if k not in ("receipts", "request_fingerprints", "journal_sha256")}
+            receipt_proof.validate_confirmation(repo, receipts, source, mode, record)
         for path in paths:
             path.unlink(missing_ok=True)
         sync_directory(_browser_outbox_dir(state_dir))
@@ -226,8 +263,7 @@ def _acknowledge_uncertain_batch(
     _record_browser_state(state_dir, "queued" if _pending_outbox(state_dir) else "ready")
 
 
-def _prune_delivered_outbox(state_dir: Path) -> int:
-    removed = 0
+def _check_unreserved_outbox(state_dir: Path) -> None:
     with _file_lock(state_dir / "browser_outbox.lock", timeout=30.0):
         delivered = _delivered_receipts(state_dir)
         for path in _pending_outbox(state_dir):
@@ -236,9 +272,7 @@ def _prune_delivered_outbox(state_dir: Path) -> int:
                 continue
             if _receipt_fingerprint(_read_outbox(path)) != fingerprint:
                 raise BrowserError("browser receipt conflicts with its delivered content")
-            path.unlink()
-            removed += 1
-    return removed
+            raise BrowserSubmissionUncertain("delivered item remains queued without its recovery journal")
 
 
 def _pre_dispatch(state_dir: Path, paths: list[Path], receipts: list[dict],
@@ -304,7 +338,7 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
     expected = state["receipt_fingerprints"]
     delivered = _delivered_receipts(state_dir)
     if all(expected[rid] and delivered.get(rid) == expected[rid] for rid in ids):
-        _acknowledge_uncertain_batch(state_dir, paths)
+        _acknowledge_uncertain_batch(state_dir, paths, repo=repo)
         return len(paths)
     if any(not p.exists() for p in paths):
         raise BrowserSubmissionUncertain("uncertain browser delivery was modified outside reconciliation")
@@ -314,16 +348,8 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
             raise BrowserSubmissionUncertain("browser receipt changed after dispatch")
         _match_terminal(state_dir, receipt)
 
-    receipt_proof.validate(repo, receipts, state, "notification")
-    probe_started = any(key.startswith("ack_probe") for key in state)
-    mode = "probe" if probe_started else "notification"
-    source = state.get("ack_probe") if probe_started else state
-    if probe_started and source is not None:
-        receipt_proof.validate(repo, receipts, source, mode)
-        if (state.get("ack_probe_token") != source["reservation_id"]
-                or source["chat_url"] != state["chat_url"]
-                or source["dispatch"]["observed_route"] != state["dispatch"]["observed_route"]):
-            raise BrowserSubmissionUncertain("probe binding differs from the original notification")
+    source, mode = _confirmation_source(repo, receipts, state)
+    probe_started = mode == "probe"
     admission.require_active(repo, timeout=3.0)
     activate_project(repo)
     session = ensure_browser_running(verify_auth=True)
@@ -331,7 +357,7 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
     if target is not None and source is not None:
         confirmation = receipt_proof.stable_reply(repo, target, receipts, source, mode)
         if confirmation is not None:
-            _acknowledge_uncertain_batch(state_dir, paths, confirmation=confirmation)
+            _acknowledge_uncertain_batch(state_dir, paths, repo=repo, confirmation=confirmation)
             return len(paths)
     age = time.time() - state["first_seen_epoch"]
     if age >= 300:
@@ -355,11 +381,11 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
     uncertain = _read_uncertain_delivery(state_dir)
     if uncertain:
         return _reconcile_uncertain_delivery(repo, state_dir, uncertain)
-    pruned = _prune_delivered_outbox(state_dir)
+    _check_unreserved_outbox(state_dir)
     paths = _pending_outbox(state_dir)[:20]
     if not paths:
         _record_browser_state(state_dir, "ready")
-        return pruned
+        return 0
 
     receipts = [_read_outbox(path) for path in paths]
     ids = [str(r.get("request_id") or "") for r in receipts]

@@ -409,28 +409,44 @@ class DeliveryFinalizationTests(unittest.TestCase):
         for receipt in self.receipts:
             self.assertIsNone(daemon._queue_receipt(self.state, receipt))
 
-    def test_uncertain_batch_cleanup_resumes_from_delivery_record_without_browser(self):
+    def test_an_old_fingerprint_cannot_complete_a_legacy_uncertain_journal(self):
         self.persist_uncertainty()
+        old = daemon._read_uncertain_delivery(self.state)
         daemon.atomic_json(self.state / "browser_deliveries.json", {
-            "schema_version": 1, "receipts": daemon._read_uncertain_delivery(self.state)["receipt_fingerprints"]
+            "schema_version": 1, "receipts": old["receipt_fingerprints"]
         })
-        with self.crash_during_cleanup():
-            with self.assertRaises(SimulatedCrash):
-                daemon._acknowledge_uncertain_batch(self.state, self.paths)
-        other = daemon._queue_receipt(self.state, {"request_id": "receipt-other", "state": "succeeded"})
-        with (
-            patch.object(daemon, "ensure_browser_running") as ensure,
-            patch.object(daemon, "notify_receipts") as notify,
-            patch.object(browser, "project_record") as record,
-        ):
-            self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 2)
-        ensure.assert_not_called()
-        notify.assert_not_called()
-        record.assert_not_called()
-        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
-        self.assertEqual(daemon._pending_outbox(self.state), [other])
-        for receipt in self.receipts:
-            self.assertIsNone(daemon._queue_receipt(self.state, receipt))
+        with self.assertRaises(BrowserSubmissionUncertain):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertEqual(daemon._read_uncertain_delivery(self.state), old)
+        self.assertTrue(all(path.is_file() for path in self.paths))
+        self.surface.enter.assert_not_called()
+        daemon._uncertain_delivery_path(self.state).unlink()
+        with self.assertRaises(BrowserSubmissionUncertain):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertTrue(all(path.is_file() for path in self.paths))
+        self.surface.enter.assert_not_called()
+
+    def test_interrupted_cleanup_revalidates_the_exact_reply_and_context(self):
+        self.submit()
+        with self.crash_during_cleanup(), self.assertRaises(SimulatedCrash):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        ledger = self.state / "browser_deliveries.json"
+        saved = json.loads(ledger.read_bytes())
+        for change in ({"journal_sha256": "a"*64}, {"reply_sha256": "a"*64},
+                       {"turns_sha256": ""}, {"turns_sha256": "c"*64}, {"accepted_user_turns": 1}, {"receipts": {}}):
+            changed = json.loads(json.dumps(saved))
+            entry, = changed["confirmations"].values()
+            entry.update(change)
+            daemon.atomic_json(ledger, changed)
+            with self.assertRaises(BrowserSubmissionUncertain):
+                daemon._drain_browser_outbox_locked(self.repo, self.state)
+            self.assertTrue(self.paths[1].is_file())
+        daemon.atomic_json(ledger, saved)
+        with patch.dict(self.surface.record, control_branch="other"), self.assertRaises(BrowserSubmissionUncertain):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertTrue(self.paths[1].exists())
+        self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 2)
+        self.surface.enter.assert_called_once()
 
     def test_delivery_record_failure_retains_entire_batch_and_uncertainty(self):
         self.submit()
@@ -453,7 +469,7 @@ class DeliveryFinalizationTests(unittest.TestCase):
 
     def test_delivered_identity_rejects_changed_receipt_content(self):
         with self.assertRaises(BrowserSubmissionUncertain):
-            daemon._acknowledge_uncertain_batch(self.state, self.paths)
+            daemon._acknowledge_uncertain_batch(self.state, self.paths, repo=self.repo)
         self.submit()
         daemon._drain_browser_outbox_locked(self.repo, self.state)
         changed = dict(self.receipts[0], state="failed")

@@ -91,13 +91,28 @@ def stable_reply(repo: Path, target, receipts: list[dict], row: dict, mode: str)
     if identity is None:
         return None
     validate(repo, receipts, row, mode)
-    return Confirmation(row["reservation_sha256"], request_fingerprint(row), {
+    proof_record = _confirmation_record(proof, mode, expected, _digest("|".join(identity)))
+    return Confirmation(row["reservation_sha256"], request_fingerprint(row), proof_record)
+
+
+def _confirmation_record(proof: dict, mode: str, expected: str, turns_digest: str) -> dict:
+    record = {
         "kind": {"notification": "bound_receipt_reply", "probe": "bound_read_only_probe",
                  "canary": "bound_canary_reply"}[mode],
-        "dispatch": proof, "reply_sha256": _digest(expected), "turns_sha256": _digest("|".join(identity)),
+        "dispatch": proof, "reply_sha256": _digest(expected), "turns_sha256": turns_digest,
         "accepted_user_turns": proof["prior_user_turns"] + 1, "receipt_fields_matched": True,
         "receipt_fetch_observed": False, "goal_transition_observed": False,
-    })
+    }
+    return dict(record, confirmation_sha256=request_fingerprint(record))
+
+
+def validate_confirmation(repo: Path, receipts: list[dict], row: dict, mode: str, record: dict) -> None:
+    _, expected = validate(repo, receipts, row, mode)
+    turns = record.get("turns_sha256") if isinstance(record, dict) else None
+    if (not isinstance(turns, str) or not re.fullmatch("[a-f0-9]{64}", turns)
+            or request_fingerprint(record) != request_fingerprint(
+                _confirmation_record(row["dispatch"], mode, expected, turns))):
+        raise BrowserSubmissionUncertain("incomplete or inconsistent saved reply evidence")
 
 
 def stable_turn(target, url: str, proof: dict, prompt: str, expected: str) -> tuple[str, str] | None:
