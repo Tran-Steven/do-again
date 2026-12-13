@@ -418,8 +418,7 @@ def _browser_monitor(
         try:
             delivered = _drain_browser_outbox(repo, state_dir)
             if not delivered and not _pending_outbox(state_dir):
-                with _file_lock(state_dir / "browser_delivery.lock", timeout=600.0):
-                    check_liveness(repo, runtime_layout(repo).control_worktree, state_dir)
+                check_liveness(repo, runtime_layout(repo).control_worktree, state_dir)
             delay = 3.0 if delivered else 30.0
         except BrowserSubmissionUncertain as exc:
             _record_browser_state(state_dir, "submission_uncertain", error=str(exc))

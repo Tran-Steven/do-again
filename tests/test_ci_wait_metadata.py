@@ -29,6 +29,8 @@ class CIWaitMetadataValidationTests(unittest.TestCase):
             {"run_id": 0},
             {"run_id": -3},
             {"run_id": "37716899421"},
+            {"run_attempt": False},
+            {"run_attempt": 0},
             {"head_sha": "deadbeef"},
             {"head_sha": "g" * 40},
             {"head_sha": None},
@@ -46,6 +48,9 @@ class CIWaitMetadataValidationTests(unittest.TestCase):
             returncode=0,
             stdout=json.dumps({
                 "status": "completed",
+                "id": self.valid["run_id"],
+                "run_attempt": 1,
+                "repository": self.valid["repository"],
                 "conclusion": "success",
                 "head_sha": "a" * 40,
             }),
@@ -57,6 +62,19 @@ class CIWaitMetadataValidationTests(unittest.TestCase):
         self.assertEqual(result["head_sha"], "a" * 40)
         args = run.call_args.args[0]
         self.assertEqual(args[0:3], ["gh", "api", "repos/Tran-Steven/do-again/actions/runs/37716899421"])
+
+    def test_missing_or_mismatched_attempt_run_or_project_never_wakes(self):
+        body = dict(status="completed", conclusion="success", head_sha="a" * 40,
+                    id=self.valid["run_id"], repository=self.valid["repository"], run_attempt=2)
+        for change in ({}, {"run_attempt": None}, {"run_attempt": True},
+                       {"run_attempt": 1, "repository": "another/repo"},
+                       {"run_attempt": 1, "id": self.valid["run_id"] + 1}):
+            response = Mock(returncode=0, stdout=json.dumps(body | change))
+            with self.subTest(change=change), patch.object(liveness.subprocess, "run", return_value=response):
+                self.assertEqual(liveness._github_actions_run(self.valid)["state"], "mismatch")
+        response = Mock(returncode=0, stdout=json.dumps(body))
+        with patch.object(liveness.subprocess, "run", return_value=response):
+            self.assertEqual(liveness._github_actions_run(self.valid | {"run_attempt": 2})["state"], "terminal")
 
     def test_non_object_api_payload_fails_closed(self):
         for payload in ("[]", "null", "true", '"completed"', "42"):

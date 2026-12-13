@@ -149,6 +149,8 @@ def validate_request(
                 raise OperatorError("continuation.ci.repository must identify an owner/repository")
             if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
                 raise OperatorError("continuation.ci.run_id must be a positive integer")
+            if type(ci.get("run_attempt", 1)) is not int or ci.get("run_attempt", 1) <= 0:
+                raise OperatorError("continuation.ci.run_attempt must be a positive integer")
             if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
                 raise OperatorError("continuation.ci.head_sha must be a 40-character commit SHA")
             normalized_continuation["ci"] = {
@@ -156,6 +158,8 @@ def validate_request(
                 "run_id": run_id,
                 "head_sha": head_sha.lower(),
             }
+            if "run_attempt" in ci:
+                normalized_continuation["ci"]["run_attempt"] = ci["run_attempt"]
         elif goal_state == "waiting_for_ci":
             raise OperatorError("waiting_for_ci requires continuation.ci")
         if goal_id is not None:

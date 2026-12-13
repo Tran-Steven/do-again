@@ -8,10 +8,10 @@ from ..core.schema import OperatorError
 from .macos_client import broker_request
 
 
-def require_active(repo: Path) -> dict:
+def require_active(repo: Path, *, timeout: float | None = None) -> dict:
     if sys.platform != 'darwin':
         raise OperatorError('verified native project admission is unavailable; no fallback')
-    status = broker_request(repo, {'operation': 'status'})
+    status = broker_request(repo, {'operation': 'status'}, timeout=timeout)
     if (status.get('operator_intent') != 'active'
             or status.get('production_ready') is not True
             or status.get('enforcement_verified') is not True):

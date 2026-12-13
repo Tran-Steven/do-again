@@ -12,7 +12,9 @@ from typing import Any
 from ..browser import cdp
 from ..browser import runtime as browser
 from ..core.progress import ordered_requests, record_time as _record_time
-from ..core.schema import atomic_json
+from ..core.persistence import reserve_bytes
+from ..core.schema import atomic_json, canonical_json, request_fingerprint
+from . import wakes
 
 
 def _settings(repo: Path) -> dict[str, Any]:
@@ -186,9 +188,22 @@ def _latest_goal(control: Path) -> dict[str, Any]:
         goal_state = str(continuation.get("goal_state") or "in_progress")
         result = {
             "request_id": request_id,
+            "request_fingerprint": request_fingerprint(request),
             "goal_state": goal_state,
             "goal_id": continuation.get("goal_id"),
         }
+        base = control / "automation/do_again"
+        cancellation = base / "cancellations" / (request_id + ".json")
+        if cancellation.exists() or cancellation.is_symlink():
+            result["goal_state"] = "cancelled"
+        receipt_path = base / "receipts" / (request_id + ".json")
+        if goal_state == "waiting_for_ci" and receipt_path.is_file():
+            receipt = _read_state(receipt_path)
+            result["accepted"] = (
+                not receipt_path.is_symlink() and receipt.get("request_id") == request_id
+                and receipt.get("state") == "succeeded"
+                and receipt.get("request_fingerprint") == result["request_fingerprint"]
+            )
         if isinstance(continuation.get("ci"), dict):
             result["ci"] = dict(continuation["ci"])
         return result
@@ -199,12 +214,14 @@ def _github_actions_run(ci: dict[str, Any]) -> dict[str, Any]:
     repository = ci.get("repository")
     run_id = ci.get("run_id")
     head_sha = ci.get("head_sha")
+    run_attempt = ci.get("run_attempt", 1)
     if (
         not isinstance(repository, str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", repository)
         or any(part in {".", ".."} for part in repository.split("/"))
         or type(run_id) is not int
         or run_id <= 0
+        or type(run_attempt) is not int or run_attempt <= 0
         or not isinstance(head_sha, str)
         or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha)
     ):
@@ -215,7 +232,8 @@ def _github_actions_run(ci: dict[str, Any]) -> dict[str, Any]:
             [
                 "gh", "api",
                 f"repos/{repository}/actions/runs/{run_id}",
-                "--jq", "{status:.status,conclusion:.conclusion,head_sha:.head_sha}",
+                "--jq", "{status:.status,conclusion:.conclusion,head_sha:.head_sha,"
+                        "id:.id,run_attempt:.run_attempt,repository:.repository.full_name}",
             ],
             capture_output=True,
             text=True,
@@ -233,7 +251,10 @@ def _github_actions_run(ci: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {"state": "unavailable", "error": "github_actions_invalid_response"}
     actual_head = str(value.get("head_sha") or "").lower()
-    if actual_head != expected_head:
+    if (actual_head != expected_head
+            or type(value.get("id")) is not int or value["id"] != run_id
+            or type(value.get("run_attempt")) is not int or value["run_attempt"] != run_attempt
+            or str(value.get("repository")).lower() != repository.lower()):
         return {
             "state": "mismatch",
             "status": value.get("status"),
@@ -244,12 +265,36 @@ def _github_actions_run(ci: dict[str, Any]) -> dict[str, Any]:
     conclusion = value.get("conclusion")
     if status != "completed":
         return {"state": "waiting", "status": status, "head_sha": actual_head}
+    if conclusion not in ("success", "failure", "cancelled", "timed_out", "action_required",
+                          "neutral", "skipped", "stale", "startup_failure"):
+        return {"state": "invalid", "error": "github_actions_unknown_conclusion"}
     return {
         "state": "terminal",
+        "run_attempt": run_attempt,
         "status": status,
         "conclusion": conclusion,
         "head_sha": actual_head,
     }
+
+
+def _legacy_ci_history(state: dict, state_dir: Path) -> None:
+    fingerprint = state.get("ci_terminal_fingerprint")
+    if not fingerprint or state.get("ci_history_version") == 2:
+        return
+    repo, run, head, _ = fingerprint.split(":")
+    key = request_fingerprint({"repo": repo.lower(), "run": int(run), "head": head.lower()})
+    path = state_dir / "wake-history" / f"legacy-{key}.json"
+    try:
+        reserve_bytes(path, canonical_json({k: v for k, v in state.items() if k.startswith("ci_")}) + b"\n")
+    except FileExistsError:
+        pass
+
+
+def _ci_delivery(fence: wakes.Fence, goal: dict) -> wakes.Reservation:
+    ci = goal["ci"]
+    event = {"repo": ci["repository"].lower(), "run": ci["run_id"], "head": ci["head_sha"].lower(),
+             "attempt": ci.get("run_attempt", 1), "goal_id": goal.get("goal_id")}
+    return fence.reservation("ci", event)
 
 
 def _handle_goal_lifecycle(
@@ -258,8 +303,12 @@ def _handle_goal_lifecycle(
     state_dir: Path,
     state: dict[str, Any],
     config: dict[str, Any],
+    *,
+    fence: wakes.Fence | None = None,
+    goal: dict | None = None,
 ) -> tuple[dict[str, Any], str | None]:
-    goal = _latest_goal(control)
+    if goal is None:
+        goal = _latest_goal(control)
     goal_state = str(goal.get("goal_state") or "in_progress")
     state["goal_state"] = goal_state
     if goal.get("goal_id") is not None:
@@ -267,7 +316,7 @@ def _handle_goal_lifecycle(
     else:
         state.pop("goal_id", None)
 
-    if goal_state in {"completed", "validated_complete", "paused"}:
+    if goal_state in {"completed", "validated_complete", "paused", "cancelled"}:
         state["state"] = goal_state
         return state, "stop"
 
@@ -316,11 +365,16 @@ def _handle_goal_lifecycle(
         state["state"] = "blocked"
         state["ci_error"] = "waiting_for_ci has no durable CI metadata"
         return state, "stop"
+    if fence is None or not goal.get("accepted") or not goal.get("goal_id"):
+        state["state"] = "blocked"
+        state["ci_error"] = "CI goal needs a matching successful request, receipt and authority"
+        return state, "stop"
 
     probe = _github_actions_run(ci)
     state["ci"] = {
         "repository": ci.get("repository"),
         "run_id": ci.get("run_id"),
+        "run_attempt": ci.get("run_attempt", 1),
         "head_sha": ci.get("head_sha"),
         "probe_state": probe.get("state"),
         "status": probe.get("status"),
@@ -336,14 +390,39 @@ def _handle_goal_lifecycle(
         state["ci_error"] = probe.get("error") or probe["state"]
         return state, "stop"
 
-    fingerprint = f"{ci.get('repository')}:{ci.get('run_id')}:{ci.get('head_sha')}:{probe.get('conclusion')}"
+    if (probe.get("state") != "terminal" or probe.get("status") != "completed"
+            or probe.get("head_sha") != ci["head_sha"].lower()
+            or probe.get("run_attempt", 1) != ci.get("run_attempt", 1)):
+        state.update(state="blocked", ci_error="Unmatched CI result")
+        return state, "stop"
+    delivery = _ci_delivery(fence, goal)
+    fingerprint = request_fingerprint(delivery.identity)
+    event = delivery.identity["event"]
+    legacy_key = request_fingerprint({k: event[k] for k in ("repo", "run", "head")})
+    legacy = delivery.path.parent / f"legacy-{legacy_key}.json"
+    if legacy.is_symlink() or legacy.exists():
+        state.update(state="stalled_ci_handoff", ci_error="Earlier CI delivery lacks a bound attempt")
+        return state, "stop"
     now = time.time()
-    if state.get("ci_terminal_fingerprint") == fingerprint:
+    prior = delivery.read()
+    action = wakes.transition(prior, now, config["recovery_seconds"])
+    if prior is None and state.get("ci_delivery_identity") == fingerprint:
+        state.update(state="stalled_ci_handoff", ci_error="CI reservation history is missing")
+        return state, "stop"
+    state.update(ci_delivery_identity=fingerprint, ci_history_version=2,
+                 ci_terminal_fingerprint=f"{ci['repository']}:{ci['run_id']}:{ci['head_sha']}:{probe['conclusion']}")
+    state.pop("ci_error", None)
+    if prior is not None:
         # A terminal CI result is NOT evidence that the wake-up message was
         # accepted, acknowledged, or acted on. Never blindly replay it.
         # Persisted unknown delivery survives daemon restarts.
-        age = now - float(state.get("ci_terminal_at", now))
-        if age >= max(60, int(config["recovery_seconds"])):
+        state.update(ci_terminal_at=prior["reserved_at"], ci_delivery_phase=prior["phase"],
+                     ci_delivery_marker=prior["marker"], ci_conclusion=prior["conclusion"])
+        if (prior["conclusion"] != probe["conclusion"]
+                or any(prior["binding"][k] != fence.binding[k] for k in ("branch", "chat_url", "route"))):
+            state.update(state="stalled_ci_handoff", ci_error="CI conclusion or destination changed")
+            return state, "stop"
+        if action == "stall":
             state["state"] = "stalled_ci_handoff"
             state["ci_error"] = "CI is terminal, but no subsequent goal transition was verified"
             state = _report_stall(repo, config, state, reason="ci")
@@ -356,13 +435,16 @@ def _handle_goal_lifecycle(
 
     # Persist before attempting any side-effect. A crash or uncertain send
     # can never trigger a second submission of the same terminal CI event.
-    state["ci_terminal_fingerprint"] = fingerprint
     state["ci_terminal_at"] = now
     state["ci_conclusion"] = probe.get("conclusion")
     state["ci_delivery_phase"] = "uncertain"
+    for key in ("ci_delivery_error", "ci_probe_error", "ci_dispatch"):
+        state.pop(key, None)
     state["ci_delivery_marker"] = "DO_AGAIN_CI_GATE_COMPLETE token=" + hashlib.sha256(
         fingerprint.encode("utf-8")
     ).hexdigest()[:20]
+    delivery.claim(fence, now, state["ci_delivery_marker"], conclusion=probe["conclusion"],
+                   request_fingerprint=goal["request_fingerprint"])
     state["state"] = "ci_continuation_due"
     atomic_json(state_dir / "liveness.json", state)
     return state, "resume_ci"
@@ -386,15 +468,31 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         return "disabled"
     path = state_dir / "liveness.json"
     value = _read_state(path)
+    _legacy_ci_history(value, state_dir)
+    revision = wakes.queue_revision(control, state_dir)
+    if revision is None:
+        return "working"
     receipt_id, receipt_time, pending = _activity(control)
+    goal = _latest_goal(control)
+
+    def unchanged() -> bool:
+        return (_settings(repo) == config and _latest_goal(control) == goal
+                and _activity(control) == (receipt_id, receipt_time, pending))
+
+    def dispatch_fence() -> wakes.Fence:
+        return wakes.Fence(repo, control, state_dir, revision, wakes.authority(repo), unchanged)
     # In-flight local execution has priority over any external CI event.
     # Never wake the agent to mutate the repo while a claimed request runs.
     # A claimed execution must not be interrupted by a CI wake-up, but an
     # explicit paused/completed/blocked goal still needs to be honored.
-    if pending and _latest_goal(control).get("goal_state") == "waiting_for_ci":
+    fence = None
+    if pending and goal.get("goal_state") == "waiting_for_ci":
         lifecycle_action = None
     else:
-        value, lifecycle_action = _handle_goal_lifecycle(repo, control, state_dir, value, config)
+        if goal.get("goal_state") == "waiting_for_ci":
+            fence = dispatch_fence()
+        value, lifecycle_action = _handle_goal_lifecycle(repo, control, state_dir, value, config,
+                                                         fence=fence, goal=goal)
     if lifecycle_action in {"stop", "wait"}:
         atomic_json(path, value)
         return str(value["state"])
@@ -404,11 +502,14 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         # newer request or goal transition, bounded escalation still applies.
         try:
             session = browser.ensure_browser_running(verify_auth=True)
-            record = browser.project_record(repo)
-            url = str(record.get("chat_url") or "")
+            url = fence.binding["chat_url"]
             if url:
                 target = browser._find_chatgpt_target(int(session["port"]), url)
                 if target and browser._page_contains(target, str(value["ci_delivery_marker"])):
+                    delivery = _ci_delivery(fence, goal)
+                    row = delivery.read()
+                    if row["phase"] != "observed":
+                        delivery.update(row, phase="observed")
                     value["ci_delivery_phase"] = "observed"
                     value["state"] = "ci_handoff_observed"
                     value.pop("ci_probe_error", None)
@@ -417,9 +518,10 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         atomic_json(path, value)
         return str(value["state"])
     if lifecycle_action == "resume_ci":
+        delivery = _ci_delivery(fence, goal)
+        row = delivery.read()
         session = browser.ensure_browser_running(verify_auth=True)
-        record = browser.project_record(repo)
-        url = str(record.get("chat_url") or "")
+        url = fence.binding["chat_url"]
         if not url:
             raise browser.BrowserError("project has no bound automation chat")
         target = browser._find_chatgpt_target(int(session["port"]), url)
@@ -440,12 +542,18 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         value["state"] = "ci_delivery_uncertain"
         value["last_resume_at"] = time.time()
         atomic_json(path, value)
+
+        def record_ci_dispatch() -> None:
+            nonlocal row
+            row = delivery.update(row, dispatch=dict(value["ci_dispatch"]))
+            atomic_json(path, value)
+
         try:
             # This only proves the browser submit step, never consumption.
             value["ci_dispatch"] = {}
             browser.send_message(target, prompt, wait_for_response=False, expected_chat_url=url,
-                                 required_route=browser.project_route(repo), evidence=value["ci_dispatch"],
-                                 before_dispatch=lambda: atomic_json(path, value))
+                                 required_route=fence.binding["route"], evidence=value["ci_dispatch"],
+                                 before_dispatch=lambda: fence.guard(record_ci_dispatch))
         except Exception as exc:
             # The browser may have clicked before disconnecting. Reconcile
             # the bound conversation; do NOT send again on restart.
@@ -453,6 +561,7 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
             value["ci_delivery_error"] = type(exc).__name__
             atomic_json(path, value)
             raise
+        delivery.update(row, phase="submitted_unverified")
         value["ci_delivery_phase"] = "submitted_unverified"
         value["state"] = "recovering"
         atomic_json(path, value)
@@ -485,9 +594,9 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
             value = _report_stall(repo, config, value, reason="idle")
             atomic_json(path, value)
             return str(value["state"])
+    fence = dispatch_fence()
     session = browser.ensure_browser_running(verify_auth=True)
-    record = browser.project_record(repo)
-    url = str(record.get("chat_url") or "")
+    url = fence.binding["chat_url"]
     if not url:
         raise browser.BrowserError("project has no bound automation chat")
     target = browser._find_chatgpt_target(int(session["port"]), url)
@@ -552,12 +661,13 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
         value["idle_resume_marker"] = marker
         value["idle_resume_phase"] = "uncertain"
         value["state"] = "idle_delivery_uncertain"
-        atomic_json(path, value)
+        fence.guard(lambda: atomic_json(path, value))
         try:
             value["idle_dispatch"] = {}
             browser.send_message(target, marker + ": " + prompt, wait_for_response=False,
-                                 expected_chat_url=url, required_route=browser.project_route(repo),
-                                 evidence=value["idle_dispatch"], before_dispatch=lambda: atomic_json(path, value))
+                                 expected_chat_url=url, required_route=fence.binding["route"],
+                                 evidence=value["idle_dispatch"],
+                                 before_dispatch=lambda: fence.guard(lambda: atomic_json(path, value)))
         except Exception as exc:
             value["idle_resume_probe_error"] = type(exc).__name__
             atomic_json(path, value)

@@ -189,6 +189,11 @@ class RequestFingerprintTests(unittest.TestCase):
             "1d92d174d49e058e0dfe46d55b5fe7bceba70fe5",
         )
         base = request_fingerprint(request)
+        request["continuation"]["ci"]["run_attempt"] = 2
+        retry = validate_request(request, max_ttl_seconds=3600)
+        self.assertEqual(retry["continuation"]["ci"]["run_attempt"], 2)
+        self.assertNotEqual(base, request_fingerprint(retry))
+        del request["continuation"]["ci"]["run_attempt"]
         request["continuation"]["ci"]["run_id"] += 1
         self.assertNotEqual(base, request_fingerprint(request))
 

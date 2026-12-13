@@ -20,6 +20,9 @@ TERMINAL = {
 
 class CiUncertainDeliveryTests(unittest.TestCase):
     def setUp(self):
+        self.admission = self.enterContext(patch.object(liveness.wakes, "require_active", return_value={
+            "epoch": 1, "goal_revision": "v1", "unresolved_executions": [],
+        }))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -47,10 +50,19 @@ class CiUncertainDeliveryTests(unittest.TestCase):
                 },
             },
         }
-        (requests / "wait-1.json").write_text(json.dumps(request))
-        (receipts / "wait-1.json").write_text(
-            json.dumps({"request_id": "wait-1", "state": "succeeded"})
-        )
+        self.request, self.requests, self.receipts = request, requests, receipts
+        self.publish()
+
+    def publish(self):
+        rid = self.request["request_id"]
+        (self.requests / f"{rid}.json").write_text(json.dumps(self.request))
+        (self.receipts / f"{rid}.json").write_text(json.dumps({
+            "request_id": rid, "state": "succeeded",
+            "request_fingerprint": liveness.request_fingerprint(self.request),
+        }))
+
+    def tick(self):
+        return liveness.check_liveness(self.repo, self.control, self.state)
 
     def mocks(self):
         from contextlib import ExitStack
@@ -66,6 +78,172 @@ class CiUncertainDeliveryTests(unittest.TestCase):
 
     def snapshot(self):
         return json.loads((self.state / "liveness.json").read_text())
+
+    def test_activity_and_unrelated_receipts_never_renew_ci_wake(self):
+        send, _ = self.mocks()
+        self.tick()
+        marker = self.snapshot()["ci_delivery_marker"]
+        self.tick()
+        for status in ("failed", "succeeded"):
+            rid = "other-" + status
+            (self.requests / f"{rid}.json").write_text(json.dumps({"request_id": rid}))
+            self.assertEqual(self.tick(), "working")
+            (self.receipts / f"{rid}.json").write_text(json.dumps({"request_id": rid, "state": status}))
+            self.tick()
+            self.assertEqual(self.snapshot()["ci_delivery_marker"], marker)
+            send.assert_called_once()
+
+    def test_attempt_and_goal_revision_are_independent_of_token_or_pause_epoch(self):
+        send, _ = self.mocks()
+        self.tick()
+        self.request["request_id"] = "wait-2"
+        self.publish()
+        self.admission.return_value["epoch"] = 3
+        self.tick()
+        send.assert_called_once()
+        self.request["continuation"]["ci"]["run_attempt"] = 2
+        self.request["request_id"] = "wait-3"
+        self.publish()
+        self.assertEqual(self.tick(), "blocked")
+        with patch.object(liveness, "_github_actions_run", return_value=TERMINAL | {"run_attempt": 2}):
+            self.tick()
+            self.tick()
+            self.assertEqual(send.call_count, 2)
+            self.admission.return_value["goal_revision"] = "v2"
+            self.request["request_id"] = "wait-4"
+            self.request["continuation"]["goal_id"] = "new-goal"
+            self.publish()
+            self.tick()
+            self.assertEqual(send.call_count, 3)
+            self.admission.return_value["goal_revision"] = "v1"
+            self.request["request_id"] = "wait-5"
+            self.request["continuation"]["goal_id"] = "fix-12"
+            self.publish()
+            self.tick()
+            self.assertEqual(send.call_count, 3)
+
+    def test_cancelled_or_reused_goal_does_not_dispatch(self):
+        send, _ = self.mocks()
+        self.request["continuation"]["ci"]["run_id"] = 202
+        (self.requests / "wait-1.json").write_text(json.dumps(self.request))
+        self.assertEqual(self.tick(), "blocked")
+        self.publish()
+        cancel = self.requests.parent / "cancellations"
+        cancel.mkdir()
+        (cancel / "wait-1.json").write_text("{}")
+        self.assertEqual(self.tick(), "cancelled")
+        send.assert_not_called()
+
+    def test_receipt_arriving_during_ci_probe_prevents_reservation(self):
+        from do_again.service.daemon import _queue_receipt
+        send, _ = self.mocks()
+
+        def probe(ci):
+            _queue_receipt(self.state, {"request_id": "other"})
+            return TERMINAL
+
+        with patch.object(liveness, "_github_actions_run", side_effect=probe):
+            with self.assertRaisesRegex(liveness.browser.BrowserError, "changed before wake"):
+                self.tick()
+        self.assertEqual(self.tick(), "working")
+        self.assertFalse((self.state / "wake-history").exists())
+        send.assert_not_called()
+
+    def test_pause_between_probe_and_reservation_blocks(self):
+        send, _ = self.mocks()
+
+        def probe(ci):
+            self.admission.return_value["epoch"] += 1
+            return TERMINAL
+
+        with patch.object(liveness, "_github_actions_run", side_effect=probe):
+            with self.assertRaisesRegex(liveness.browser.BrowserError, "changed before wake"):
+                self.tick()
+        send.assert_not_called()
+
+    def test_changed_goal_between_probe_and_reservation_blocks(self):
+        send, _ = self.mocks()
+
+        def probe(ci):
+            self.request["continuation"]["goal_state"] = "paused"
+            self.publish()
+            return TERMINAL
+
+        with patch.object(liveness, "_github_actions_run", side_effect=probe):
+            with self.assertRaisesRegex(liveness.browser.BrowserError, "changed before wake"):
+                self.tick()
+        self.assertEqual(self.tick(), "paused")
+        send.assert_not_called()
+
+    def test_racing_probes_acquire_at_most_one_claim(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        send, _ = self.mocks()
+        barrier = Barrier(2)
+
+        def probe(ci):
+            barrier.wait(timeout=3)
+            return TERMINAL
+
+        def compete():
+            try:
+                return self.tick()
+            except FileExistsError:
+                return "lost-exclusive-claim"
+
+        with patch.object(liveness, "_github_actions_run", side_effect=probe):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                tasks = [pool.submit(compete) for _ in range(2)]
+                self.assertIn("recovering", [task.result() for task in tasks])
+        send.assert_called_once()
+        self.assertEqual(len(list((self.state / "wake-history").glob("ci-*.json"))), 1)
+
+    def test_crash_after_claim_and_before_mirror_preserves_budget(self):
+        send, _ = self.mocks()
+        with patch.object(liveness, "atomic_json", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.tick()
+        self.assertEqual(self.tick(), "ci_delivery_uncertain")
+        send.assert_not_called()
+
+    def test_pause_after_reservation_but_before_gesture(self):
+        send, _ = self.mocks()
+        gestures = []
+
+        def fake(*args, before_dispatch, **kwargs):
+            self.admission.return_value["epoch"] += 1
+            before_dispatch()
+            gestures.append(1)
+
+        send.side_effect = fake
+        with self.assertRaisesRegex(liveness.browser.BrowserError, "changed before wake"):
+            self.tick()
+        self.assertEqual(self.tick(), "ci_delivery_uncertain")
+        self.assertFalse(gestures)
+        send.assert_called_once()
+
+    def test_legacy_marker_and_lost_gesture_result_never_replay(self):
+        send, _ = self.mocks()
+        old = "Tran-Steven/do-again:101:" + "a" * 40 + ":failure"
+        (self.state / "liveness.json").write_text(json.dumps({"ci_terminal_fingerprint": old}))
+        self.assertEqual(self.tick(), "stalled_ci_handoff")
+        send.assert_not_called()
+        self.request["continuation"]["ci"]["run_id"] += 1
+        self.request["request_id"] = "wait-2"
+        self.publish()
+        gestures = []
+
+        def fake(*args, before_dispatch, **kwargs):
+            before_dispatch()
+            gestures.append(1)
+            raise TimeoutError
+
+        send.side_effect = fake
+        with self.assertRaises(TimeoutError):
+            self.tick()
+        (self.state / "liveness.json").unlink()
+        self.assertEqual(self.tick(), "ci_delivery_uncertain")
+        self.assertEqual(gestures, [1])
 
     def test_timeout_on_send_does_not_stall_silently_forever(self):
         send, contains = self.mocks()

@@ -15,6 +15,9 @@ from do_again.service import liveness
 
 class DurableLivenessOrderTests(unittest.TestCase):
     def setUp(self):
+        self.admission = self.enterContext(patch.object(liveness.wakes, "require_active", return_value={
+            "epoch": 1, "goal_revision": "v1", "unresolved_executions": [],
+        }))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)

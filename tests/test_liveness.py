@@ -63,6 +63,9 @@ class LivenessDecisionTests(unittest.TestCase):
 
 class LivenessIntegrationTests(unittest.TestCase):
     def setUp(self):
+        self.admission = self.enterContext(patch.object(liveness.wakes, "require_active", return_value={
+            "epoch": 1, "goal_revision": "v1", "unresolved_executions": [],
+        }))
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         root = Path(self.dir.name)
@@ -271,6 +274,9 @@ class LivenessIntegrationTests(unittest.TestCase):
 
 class CiGoalLifecycleTests(unittest.TestCase):
     def setUp(self):
+        self.admission = self.enterContext(patch.object(liveness.wakes, "require_active", return_value={
+            "epoch": 1, "goal_revision": "v1", "unresolved_executions": [],
+        }))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -308,7 +314,8 @@ class CiGoalLifecycleTests(unittest.TestCase):
         path = self.control / "automation/do_again/requests/ci-wait-1.json"
         path.write_text(json.dumps(payload))
         (self.control / "automation/do_again/receipts/ci-wait-1.json").write_text(
-            json.dumps({"request_id":"ci-wait-1","state":"succeeded"})
+            json.dumps({"request_id":"ci-wait-1","state":"succeeded",
+                        "request_fingerprint": liveness.request_fingerprint(payload)})
         )
 
     def _browser(self):
