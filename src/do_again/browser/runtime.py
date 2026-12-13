@@ -9,7 +9,6 @@ import sqlite3
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -21,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..core.progress import ordered_requests, record_time
+from ..core.persistence import replace_bytes
 from ..core.schema import request_fingerprint
 from ..platforms.process import pid_alive
 from . import cdp
@@ -63,16 +63,8 @@ def browser_paths() -> BrowserPaths:
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    text = json.dumps(value, indent=2, sort_keys=True) + "\n"
+    replace_bytes(path, text.replace("\n", os.linesep).encode("utf-8"))
 
 
 def _read_json(path: Path) -> dict[str, Any]:

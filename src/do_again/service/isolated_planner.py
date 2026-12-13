@@ -16,6 +16,7 @@ import re
 
 from ..browser import runtime
 from ..browser.errors import BrowserError, BrowserSubmissionUncertain
+from ..core.persistence import reserve_bytes, sync_directory
 from ..core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 from .isolated_cycle import _git, _path, TEST_COMMANDS
 from .isolated_worker import create_isolated_worker
@@ -89,30 +90,18 @@ def _pre_dispatch_retry_attempts(record: object) -> int | None:
 
 def _private_exclusive_json(path: Path, payload: dict) -> None:
     """Claim a planning identity durably; never overwrite a previous attempt."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        sync_directory(path.parent.parent)
     directory = path.parent.stat()
     if hasattr(os, "getuid") and (
         directory.st_uid != os.getuid() or directory.st_mode & 0o077
     ):
         raise OperatorError("planning intents must be user-private")
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags, 0o600)
-    except OSError as exc:
+        reserve_bytes(path, json.dumps(payload, sort_keys=True).encode() + b"\n")
+    except FileExistsError as exc:
         raise OperatorError("planning identity already reserved; never resend it") from exc
-    try:
-        with os.fdopen(fd, "wb", closefd=False) as file:
-            file.write(json.dumps(payload, sort_keys=True).encode() + b"\n")
-            file.flush()
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    if hasattr(os, "O_DIRECTORY"):
-        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
 
 
 def _read_source(repo: Path, paths: list[str]) -> tuple[str, list[dict]]:

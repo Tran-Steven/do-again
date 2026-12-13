@@ -4,10 +4,11 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from .persistence import replace_bytes
 
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,160}$")
 OPERATION_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
@@ -48,20 +49,8 @@ def read_json(path: Path) -> Any:
 
 
 def atomic_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, sort_keys=True, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+    text = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    replace_bytes(path, text.replace("\n", os.linesep).encode("utf-8"))
 
 
 def validate_request(
