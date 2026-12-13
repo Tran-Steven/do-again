@@ -87,6 +87,22 @@ class Confirmation:
 def stable_reply(repo: Path, target, receipts: list[dict], row: dict, mode: str) -> Confirmation | None:
     prompt, expected = validate(repo, receipts, row, mode)
     proof = row["dispatch"]
+    identity = stable_turn(target, row["chat_url"], proof, prompt, expected)
+    if identity is None:
+        return None
+    validate(repo, receipts, row, mode)
+    return Confirmation(row["reservation_sha256"], request_fingerprint(row), {
+        "kind": {"notification": "bound_receipt_reply", "probe": "bound_read_only_probe",
+                 "canary": "bound_canary_reply"}[mode],
+        "dispatch": proof, "reply_sha256": _digest(expected), "turns_sha256": _digest("|".join(identity)),
+        "accepted_user_turns": proof["prior_user_turns"] + 1, "receipt_fields_matched": True,
+        "receipt_fetch_observed": False, "goal_transition_observed": False,
+    })
+
+
+def stable_turn(target, url: str, proof: dict, prompt: str, expected: str) -> tuple[str, str] | None:
+    if proof.get("prompt_sha256") != _digest(prompt):
+        return None
     previous = None
     users = proof["prior_user_turns"] + 1
     for sample in range(2):
@@ -94,7 +110,7 @@ def stable_reply(repo: Path, target, receipts: list[dict], row: dict, mode: str)
             time.sleep(1.0)
         try:
             answer = runtime._answer_state(target, prompt, users)
-            runtime.check_destination(row["chat_url"], answer.get("url", ""))
+            runtime.check_destination(url, answer.get("url", ""))
             observed = runtime.observe_route(answer, proof["required_route"])
         except BrowserError:
             return None
@@ -109,11 +125,4 @@ def stable_reply(repo: Path, target, receipts: list[dict], row: dict, mode: str)
                 or runtime._normalize_assistant_text(answer.get("latest")) != expected):
             return None
         previous = identity
-    validate(repo, receipts, row, mode)
-    return Confirmation(row["reservation_sha256"], request_fingerprint(row), {
-        "kind": {"notification": "bound_receipt_reply", "probe": "bound_read_only_probe",
-                 "canary": "bound_canary_reply"}[mode],
-        "dispatch": proof, "reply_sha256": _digest(expected), "turns_sha256": _digest("|".join(identity)),
-        "accepted_user_turns": users, "receipt_fields_matched": True,
-        "receipt_fetch_observed": False, "goal_transition_observed": False,
-    })
+    return previous
