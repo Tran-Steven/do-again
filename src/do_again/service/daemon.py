@@ -22,7 +22,7 @@ from ..browser import (
 )
 from ..core.agent import Agent
 from ..core.persistence import reserve_bytes, sync_directory
-from ..core.schema import atomic_json, canonical_json, request_fingerprint, utc_now
+from ..core.schema import OperatorError, atomic_json, canonical_json, request_fingerprint, utc_now
 from ..browser import cdp
 from ..browser.errors import BrowserSubmissionUncertain
 from ..browser.notifications import challenge, marker_for
@@ -446,13 +446,19 @@ def _browser_monitor(
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo = Path(args.repo).resolve()
-    state_dir = Path(args.state_dir).resolve()
+    scope = getattr(args, "reviewed_read_canary", None)
+    try:
+        admission.require_active(repo, timeout=3.0)
+    except OperatorError:
+        if scope is not None:
+            return 2
+        raise
     from . import canary
-    if args.reviewed_read_canary or canary.reserved(state_dir):
-        return canary.run(args, runtime_layout(repo))
-    admission.require_active(repo)
+    state_dir = Path(args.state_dir).resolve()
     layout = runtime_layout(repo)
-    if isinstance(layout.state_dir, Path) and canary.reserved(layout.state_dir):
+    if scope is not None:
+        return canary.run(args, layout)
+    if canary.reserved(state_dir) or (isinstance(layout.state_dir, Path) and canary.reserved(layout.state_dir)):
         return 2
     browser_enabled = layout.browser_enabled
 
