@@ -149,13 +149,7 @@ Core invariants:
 
 Requests may include continuation metadata with acknowledged_receipts, goal_state, optional goal_id, and summary. Acknowledged receipt IDs must already exist durably.
 
-This deliberately separates three states:
-
-1. the browser delivered a receipt to ChatGPT;
-2. the operator acknowledged that receipt;
-3. the overall development goal is in_progress, completed, or blocked.
-
-A sent browser message is therefore not treated as proof that a task is complete.
+The local ledger first records that a callback accepted a receipt for queuing. A visible user turn proves submission only. The [delivery protocol](docs/delivery-qualification.md) requires a stable answer to that exact reserved turn and matching terminal fields before removing a batch. Independent retrieval, an accepted goal transition and useful progress each need their own evidence.
 
 ### Binding a project to ordinary Chat
 
@@ -314,7 +308,7 @@ report_stalls = true
 stall_issue_repo = "YOUR_ORG/do-again"
 ~~~
 
-With continuous mode enabled, Do Again evaluates project liveness after browser receipt delivery is drained. It waits during active model generation or pending local requests, performs bounded durable continuation for an idle unfinished goal, and escalates repeated no-progress or stuck states instead of prompting forever.
+With continuous mode enabled, Do Again evaluates project liveness after browser receipt delivery is drained. It waits for pending requests, preserves uncertainty through restart and escalates stuck work. Each accepted goal revision has one idle continuation per verified decision. A new receipt ID alone cannot renew it. A CI wait requires a successful, fingerprinted goal request with a goal ID. The default run attempt is 1. A new attempt needs an explicit matching `continuation.ci.run_attempt`.
 
 Issue reporting is optional and requires an authenticated GitHub CLI with permission to create issues in the configured destination. Reports are sanitized and deduplicated; browser content, credentials, prompts, candidate/customer data, and raw private logs are excluded. If GitHub reporting is unavailable, local liveness state remains visible through do-again status.
 

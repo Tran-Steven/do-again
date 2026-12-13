@@ -205,6 +205,8 @@ integration, end-to-end acceptance, or release authorization.
 
 ## Proposed one-request ordinary Chat canary
 
+The [source implementation and verification record](delivery-qualification.md) now cover the default-off CLI and single gesture budget. The existing two-project preparation path has no dedicated fixture slot. Its detached snapshot and disabled production gate do not meet the reviewed main-branch fixture contract. Keep the installed operator in maintenance.
+
 **On hold.** This is a specification for a separately approved installed test. It grants no maintenance exception, account access or service activation. Do not use a real goal, an evaluation packet, a provider, a model workload or another executor's control files.
 
 1. Require an authorized test window, the approved immutable install and policy hashes, execution user and socket, exact service configuration, and a dedicated private fixture repository, clean checkout and private control branch. Verify the signed-in account and project binding locally. Verify ordinary Chat, the required model and effort in the controls and the exact conversation immediately before and after dispatch. Retain private evidence hashes. Never infer the selected route from prompt text or silently choose a fallback. Stop on quota, login, maintenance, UI change, route mismatch, active work or a nonempty composer.

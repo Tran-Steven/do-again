@@ -41,10 +41,16 @@ Do Again is a developer-alpha local execution bridge. Near-term work emphasizes 
 
 ## P1 acknowledgement and progress
 
+[Current source qualification and rollback](docs/delivery-qualification.md) cover the wake, delivery and persistence changes. Native admission remains closed.
+
 - [x] Durable acknowledgement of prior receipts through continuation metadata
 - [x] Explicit goal state: in-progress, completed, blocked
 - [x] Receipt echo of operator progress
 - [x] Separate browser delivery, operator acknowledgement, and goal completion
+- [x] Reserve each authorized CI attempt independently of idle counters
+- [x] Verify bound user and assistant turns for new receipt batches and probes
+- [x] Exercise one reviewed fixture request with a disconnected supervisor and a private test remote
+- [ ] Qualify installed identity, project enrollment, account controls, restart and sleep/wake in a separately approved test
 - [ ] Optional long-term progress index beyond request-file history
 
 ## P1 diagnostics and recovery
