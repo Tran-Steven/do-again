@@ -669,6 +669,7 @@ class Agent:
                 "goal_state": continuation.get("goal_state", "in_progress"),
                 "goal_id": continuation.get("goal_id"),
                 "summary": continuation.get("summary"),
+                **({"review_notice": continuation["review_notice"]} if "review_notice" in continuation else {}),
                 "recorded_at_utc": utc_now().isoformat(),
             },
         )

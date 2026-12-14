@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from ..core.progress import ordered_requests, record_time
 from ..core.persistence import replace_bytes
-from ..core.schema import request_fingerprint
+from ..core.schema import OperatorError, checked_review_notice, ordinary_summary, request_fingerprint
 from ..platforms.process import pid_alive
 from . import cdp
 from .dispatch import COMPOSER_JS, chat_id as _chat_id, check_destination, observe_route, project_route
@@ -1581,6 +1581,41 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _handoff_progress(progress):
+    safe = {k: progress[k] for k in ("goal_id", "goal_state", "ci", "acknowledged_receipts") if k in progress}
+    summary = progress.get("summary")
+    if "review_notice" in progress:
+        try:
+            if summary is not None or not safe.get("goal_id") or safe.get("goal_state", "in_progress") != "in_progress":
+                raise OperatorError("unbound review")
+            safe["review_notice"] = checked_review_notice(progress["review_notice"])
+        except OperatorError:
+            safe["review_withheld"] = True
+    elif summary is not None:
+        if ordinary_summary(summary):
+            safe["summary"] = summary.strip()
+        else:
+            safe["review_withheld"] = True
+    if progress.get("review_withheld") is True:
+        safe["review_withheld"] = True
+    return safe
+
+
+def _review_references(requests, goal):
+    found = {}
+    if goal:
+        for request in reversed(requests.values()):
+            progress = request.get("continuation")
+            if not isinstance(progress, dict) or progress.get("goal_id") != goal:
+                continue
+            note = _handoff_progress(progress).get("review_notice")
+            if note:
+                found.setdefault(note["case_sha256"], note)
+                if len(found) == 2:
+                    break
+    return list(found.values())
+
+
 def _build_rollover_checkpoint(
     repo: Path,
     record: dict[str, Any],
@@ -1628,7 +1663,7 @@ def _build_rollover_checkpoint(
     pending = [key for key in requests if key not in receipts]
     current = next((key for key in reversed(requests)
                     if isinstance(requests[key].get("continuation"), dict)), None)
-    latest_continuation = requests[current]["continuation"] if current else {}
+    latest_continuation = _handoff_progress(requests[current]["continuation"]) if current else {}
     if latest_continuation.get("summary"):
         objective = str(latest_continuation["summary"])[:2000]
     unresolved = [
@@ -1663,6 +1698,8 @@ def _build_rollover_checkpoint(
         "pending_request_ids": pending,
         "receipts": {key: receipts[key] for key in completed},
         "latest_operator_progress": latest_continuation,
+        "review_goal_id": latest_continuation.get("goal_id"),
+        "review_references": _review_references(requests, latest_continuation.get("goal_id")),
         "goal_request_id": current,
         "goal_request_sha256": request_fingerprint(requests[current]) if current else None,
         "excluded_request_ids": excluded,
@@ -1678,8 +1715,16 @@ def _checkpoint_transfer_view(checkpoint: dict[str, Any], *, max_completed: int 
     completed = list(checkpoint.get("completed_request_ids") or [])
     pending = list(checkpoint.get("pending_request_ids") or [])
     receipt_rows = checkpoint.get("receipts") if isinstance(checkpoint.get("receipts"), dict) else {}
-    progress = checkpoint.get("latest_operator_progress") or {}
-    bounded_progress = {k: progress[k] for k in ("goal_id", "goal_state", "summary") if k in progress}
+    progress = _handoff_progress(checkpoint.get("latest_operator_progress") or {})
+    bounded_progress = {k: progress[k] for k in ("goal_id", "goal_state", "summary", "review_withheld") if k in progress}
+    notices = checkpoint.get("review_references", [])
+    if notices and progress.get("goal_id") and checkpoint.get("review_goal_id") == progress["goal_id"]:
+        try:
+            if not isinstance(notices, list) or len(notices) > 2:
+                raise OperatorError("unbounded review")
+            bounded_progress["review_references"] = [checked_review_notice(item) for item in notices]
+        except OperatorError:
+            bounded_progress["review_withheld"] = True
     if isinstance(progress.get("ci"), dict):
         bounded_progress["ci"] = {k: progress["ci"].get(k) for k in ("repository", "run_id", "head_sha")}
     if isinstance(progress.get("acknowledged_receipts"), list):
@@ -1693,7 +1738,7 @@ def _checkpoint_transfer_view(checkpoint: dict[str, Any], *, max_completed: int 
         "handoff_token": checkpoint.get("handoff_token"),
         "project": checkpoint.get("project"),
         "repo": checkpoint.get("repo"),
-        "objective": checkpoint.get("objective"),
+        "objective": checkpoint.get("objective") if ordinary_summary(checkpoint.get("objective")) else None,
         "branch": checkpoint.get("branch"),
         "head": checkpoint.get("head"),
         "control_branch": checkpoint.get("control_branch"),

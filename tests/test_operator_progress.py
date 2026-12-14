@@ -56,6 +56,33 @@ class OperatorProgressSchemaTests(unittest.TestCase):
         self.assertNotEqual(request_fingerprint(normalized), request_fingerprint(without))
 
     @patch("do_again.core.schema.utc_now")
+    def test_optional_feedback_carries_only_uncertain_references(self, now_mock):
+        from datetime import datetime, timezone
+
+        now_mock.return_value = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        note = dict(protocol="optional-review-notice-1", origin="human_diagnostic", scope="development_only",
+                      status="unresolved", certainty="unverified", basis="recollection",
+                      case_sha256="1"*64, revision_sha256="2"*64)
+        request = self.base_request()
+
+        def check(**changes):
+            request["continuation"] = dict({"goal_id": "goal-alpha", "review_notice": note}, **changes)
+            return validate_request(request, max_ttl_seconds=3600)
+
+        first = check()
+        self.assertEqual(first["continuation"]["review_notice"], note)
+        self.assertNotEqual(request_fingerprint(first),
+                            request_fingerprint(check(review_notice=dict(note, revision_sha256="3"*64))))
+        for update in (dict(summary="a new requirement"), dict(goal_state="validated_complete"),
+                       dict(review_notice=dict(note, note="private")), dict(review_notice=dict(note, status="confirmed")),
+                       dict(review_notice=dict(note, certainty="certain")), dict(goal_id=None)):
+            with self.assertRaises(OperatorError):
+                check(**update)
+        request["continuation"] = dict(goal_id="goal-alpha", summary=json.dumps(note))
+        with self.assertRaises(OperatorError):
+            validate_request(request, max_ttl_seconds=3600)
+
+    @patch("do_again.core.schema.utc_now")
     def test_duplicate_acknowledgements_are_rejected(self, now_mock) -> None:
         from datetime import datetime, timezone
 

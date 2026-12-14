@@ -53,6 +53,24 @@ def atomic_json(path: Path, value: Any) -> None:
     replace_bytes(path, text.replace("\n", os.linesep).encode("utf-8"))
 
 
+def checked_review_notice(item: Any) -> dict[str, str]:
+    expected = dict(protocol="optional-review-notice-1", origin="human_diagnostic",
+                    scope="development_only", certainty="unverified", status="unresolved")
+    if (not isinstance(item, dict) or set(item) != expected.keys() | {"case_sha256", "revision_sha256", "basis"}
+            or any(item[k] != value for k, value in expected.items())
+            or any(not isinstance(item[k], str) or not re.fullmatch("[0-9a-f]{64}", item[k])
+                   for k in ("case_sha256", "revision_sha256"))
+            or item["basis"] not in ("context", "plausibility", "recollection", "preference", "uncertain", "mixed")):
+        raise OperatorError("review notice must be a provisional development reference")
+    return dict(item)
+
+
+def ordinary_summary(value: Any) -> bool:
+    return (isinstance(value, str) and len(value.strip()) <= 2000
+            and not re.search(r"""['"](?:diagnostic_only|review_notice)['"]\s*:|optional-review-(?:notice-)?1\b|['"]human_diagnostic['"]""",
+                              value, re.I))
+
+
 def validate_request(
     request: Any,
     *,
@@ -126,14 +144,17 @@ def validate_request(
         ):
             raise OperatorError("continuation.goal_id must be a valid identifier")
         summary = continuation.get("summary")
-        if summary is not None and (
-            not isinstance(summary, str) or len(summary.strip()) > 2000
-        ):
-            raise OperatorError("continuation.summary must be a string up to 2000 characters")
+        if summary is not None and not ordinary_summary(summary):
+            raise OperatorError("continuation.summary must be a short work summary without diagnostic feedback")
         normalized_continuation = {
             "acknowledged_receipts": acknowledged,
             "goal_state": goal_state,
         }
+        if "review_notice" in continuation:
+            if (summary is not None or not goal_id or goal_state != "in_progress"
+                    or set(continuation) - {"goal_id", "goal_state", "acknowledged_receipts", "review_notice"}):
+                raise OperatorError("a notice cannot set an objective or change the work state")
+            normalized_continuation["review_notice"] = checked_review_notice(continuation["review_notice"])
         ci = continuation.get("ci")
         if ci is not None:
             if goal_state != "waiting_for_ci":

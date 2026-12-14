@@ -93,6 +93,45 @@ class HandoffRecoveryTests(unittest.TestCase):
         press = stack.enter_context(patch.object(cdp, "press_enter", side_effect=enter))
         return contains, rollover, press, insert, auth, needed
 
+    def test_optional_review_does_not_supply_the_objective_or_cross_goal_boundaries(self):
+        folder = browser._control_worktree_for_repo(self.repo) / "automation/do_again/requests"
+        folder.mkdir(parents=True)
+        note = dict(protocol="optional-review-notice-1", origin="human_diagnostic", scope="development_only",
+                      status="unresolved", certainty="unverified", basis="recollection",
+                      case_sha256="1"*64, revision_sha256="2"*64)
+
+        def put(number, goal="goal-alpha", **fields):
+            name = f"optional-{number}"
+            (folder / (name + ".json")).write_text(json.dumps(dict(
+                request_id=name, issued_at_utc=f"2025-11-01T16:0{number}:00Z",
+                continuation=dict(goal_id=goal, goal_state="in_progress", **fields))))
+
+        def handoff():
+            result = browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="test")
+            self.assertNotIn("private marker", json.dumps(result))
+            return browser._checkpoint_transfer_view(result)
+
+        put(1, review_notice=note)
+        one = handoff()
+        self.assertEqual(one["latest_operator_progress"]["review_references"], [note])
+        self.assertNotIn(note["case_sha256"], one["objective"])
+        revised = dict(note, revision_sha256="3"*64, basis="uncertain")
+        put(2, review_notice=revised)
+        put(3, summary="Run the next synthetic check")
+        current = handoff()
+        self.assertEqual(current["objective"], "Run the next synthetic check")
+        self.assertEqual(current["latest_operator_progress"]["review_references"], [revised])
+        changed = browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="changed")
+        changed["latest_operator_progress"]["goal_id"] = "unrelated-goal"
+        self.assertNotIn("review_references", browser._checkpoint_transfer_view(changed)["latest_operator_progress"])
+        put(4, summary=dict(protocol="optional-review-1", note="private marker"))
+        self.assertTrue(handoff()["latest_operator_progress"]["review_withheld"])
+        old = dict(objective=json.dumps(dict(protocol="optional-review-1", note="private marker")),
+                   latest_operator_progress=dict(summary=dict(note="private marker")))
+        self.assertNotIn("private marker", json.dumps(browser._checkpoint_transfer_view(old)))
+        put(5, goal="goal-beta", summary="Other work")
+        self.assertNotIn("review_references", handoff()["latest_operator_progress"])
+
     def test_checkpoint_uses_same_goal_as_watchdog_and_retains_latest_receipt(self):
         from do_again.service import liveness
         from do_again.core.schema import request_fingerprint

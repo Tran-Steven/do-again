@@ -875,7 +875,8 @@ def retry_request(request_id: str, path: str = ".") -> int:
         continuation["goal_state"] = "in_progress"
         summary = str(continuation.get("summary") or "").strip()
         linkage = f"Retry of {request_id} after terminal state {state}."
-        continuation["summary"] = (summary + " " + linkage).strip()[:2000]
+        if "review_notice" not in continuation:
+            continuation["summary"] = (summary + " " + linkage).strip()[:2000]
         clone["continuation"] = continuation
 
         _publish_control_json(
