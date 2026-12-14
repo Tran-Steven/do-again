@@ -152,10 +152,7 @@ def stage(source, output, config):
     output.mkdir(mode=0o700)
     payload = output / "payload"
     payload.mkdir()
-    build.stage_package(source, revision, payload)
-    (payload / "bootstrap.py").unlink()
-    (payload / "fixture.py").write_bytes(subprocess.check_output(
-        ["git", "-C", str(source), "show", revision + ":tools/read_fixture_install.py"]))
+    build.stage_package(source, revision, payload, fixture=True)
     checkout(payload / "assigned")
     (payload / "policy.json").write_bytes(c.POLICY)
     (payload / "config.json").write_bytes(canonical_json(config) + b"\n")

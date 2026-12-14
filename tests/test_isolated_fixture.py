@@ -44,6 +44,26 @@ class IsolatedFixture(unittest.TestCase):
                                             parent="a"*64)
         self.project = fixture.validate_config(self.config)
 
+    def test_source_batch_rejects_corrupt_payload_without_writing(self):
+        build = self.prep.build
+        original = build.subprocess.check_output
+        target = self.root / "only"
+        target.mkdir()
+
+        def corrupted(command, **kwargs):
+            data = original(command, **kwargs)
+            if "cat-file" in command:
+                return data[:-2] + bytes([data[-2] ^ 1]) + data[-1:]
+            return data
+
+        with patch.object(build.subprocess, "check_output", side_effect=corrupted), self.assertRaises(ValueError):
+            build.stage_package(SOURCE, self.config["source_sha"], target)
+        self.assertEqual(list(target.iterdir()), [])
+        build.stage_package(SOURCE, self.config["source_sha"], target)
+        self.assertEqual((target / "bootstrap.py").read_bytes(),
+                         (SOURCE / "tools/macos_supervisor_bootstrap.py").read_bytes())
+        self.assertNotIn("fixture.py", os.listdir(target))
+
     def test_distribution_stage_uses_tracked_source_and_an_expired_example(self):
         def facade(rel, executable):
             def write(payload):

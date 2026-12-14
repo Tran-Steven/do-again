@@ -113,18 +113,61 @@ def seal_git(payload: Path) -> str:
     return '/Library/Application Support/DoAgainSupervisor/current/runtimes/git/bin/git'
 
 
-def stage_package(source: Path, source_sha: str, payload: Path) -> None:
-    package=payload/'package/do_again';package.parent.mkdir()
-    package.mkdir()
-    for entry in git(source,'ls-tree','-r',source_sha,'src/do_again').splitlines():
-        metadata,name=entry.split('\t',1)
-        if metadata.split()[0] not in {'100644','100755'}:raise ValueError('non-regular source payload')
-        relative=Path(name).relative_to('src/do_again')
-        if any(character in str(relative) for character in ('\n','\r','\\')):raise ValueError('unsupported payload filename')
-        target=package/relative;target.parent.mkdir(parents=True,exist_ok=True)
-        target.write_bytes(subprocess.check_output(['git','-C',str(source),'show',source_sha+':'+name]))
-    (payload/'bootstrap.py').write_bytes(subprocess.check_output(['git','-C',str(source),'show',source_sha+':tools/macos_supervisor_bootstrap.py']))
-    (payload/'install.py').write_bytes(subprocess.check_output(['git','-C',str(source),'show',source_sha+':tools/macos_supervisor_install.py']))
+def package_blobs(source: Path, source_sha: str, *, fixture=False) -> dict[str, bytes]:
+    """Read one immutable tree, validating every length and Git object before writing."""
+    if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+        raise ValueError("require a pinned source commit")
+    entries = {"tools/macos_supervisor_install.py": "install.py"}
+    if fixture:
+        entries["tools/read_fixture_install.py"] = "fixture.py"
+    else:
+        entries["tools/macos_supervisor_bootstrap.py"] = "bootstrap.py"
+    command = ["git", "--no-replace-objects", "-C", str(source)]
+    tree = subprocess.check_output([*command, "ls-tree", "-rlz", source_sha, "--", "src/do_again", *entries])
+    objects = {}
+    for entry in tree.removesuffix(b"\0").split(b"\0"):
+        metadata, raw = entry.split(b"\t", 1)
+        mode, kind, oid, size = metadata.split()
+        name = raw.decode("utf-8")
+        if (mode not in (b"100644", b"100755") or kind != b"blob" or not size.isdigit()
+                or any(c in name for c in ("\n", "\r", "\\", "\t")) or ".." in Path(name).parts):
+            raise ValueError("unsafe package member")
+        if name in entries:
+            destination = entries[name]
+        else:
+            destination = "package/" + Path(name).relative_to("src").as_posix()
+        if destination in objects:
+            raise ValueError("duplicate package member")
+        objects[destination] = (oid, int(size))
+    if not set(entries.values()).issubset(objects) or "package/do_again/__init__.py" not in objects:
+        raise ValueError("missing installation source")
+    data = subprocess.check_output([*command, "cat-file", "--batch"],
+                                   input=b"".join(oid + b"\n" for oid, _ in objects.values()))
+    blobs = {}
+    offset = 0
+    for name, (oid, length) in objects.items():
+        header = oid + b" blob " + str(length).encode() + b"\n"
+        start = offset + len(header)
+        end = start + length
+        blob = data[start:end]
+        digest = hashlib.sha1(b"blob " + str(length).encode() + b"\0" + blob).hexdigest()
+        if (data[offset:start] != header or data[end:end+1] != b"\n" or digest.encode() != oid):
+            raise ValueError("changed or incomplete package blob")
+        blobs[name] = blob
+        offset = end + 1
+    if offset != len(data):
+        raise ValueError("unexpected package content")
+    return blobs
+
+
+def stage_package(source: Path, source_sha: str, payload: Path, *, fixture=False) -> None:
+    blobs = package_blobs(source, source_sha, fixture=fixture)
+    (payload / "package").mkdir()
+    for name, blob in blobs.items():
+        target = payload / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as stream:
+            stream.write(blob)
 
 
 def prepare(source: Path, jobpipe: Path, do_again_repo: Path, output: Path, *, ids=None, dependency_lock=None):
