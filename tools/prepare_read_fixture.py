@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,7 @@ import subprocess
 import sys
 
 import prepare_macos_supervisor as build
+from read_fixture_install import checked_manifest, checksum_bytes, file_pin as file_hash, inventory
 
 
 def _git(root, *argv, data=None):
@@ -88,11 +88,6 @@ def stage_request(control, request):
     return dict(request_id=rid, request_fingerprint=fingerprint, control_tip=_git(control, "rev-parse", "HEAD"))
 
 
-def file_hash(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def seal_https(payload):
     from do_again.supervisor.fixture import check
 
@@ -160,20 +155,14 @@ def stage(source, output, config):
     build.seal_git(payload)
     seal_https(payload)
     check_client_package(payload)
-    files = {}
-    for path in sorted(payload.rglob("*")):
-        check(not path.is_symlink() and (path.is_dir() or path.is_file() and path.stat().st_nlink == 1))
-        if path.is_file():
-            name = path.relative_to(payload).as_posix()
-            check(not set("\r\n\\").intersection(name))
-            files[name] = file_hash(path)
+    paths, directories = inventory(payload, preparing=True)
+    files = {name: file_hash(path) for name, path in paths.items()}
     check("runtimes/python/bin/python3" in files and "runtimes/git/bin/git" in files
           and "runtimes/git/bin/git-remote-https" in files and "package/do_again/supervisor/fixture.py" in files)
-    manifest = dict(schema_version=1, source_sha=revision, files=files)
+    manifest = dict(schema_version=2, source_sha=revision, directories=directories, files=files)
     (payload / "manifest.json").write_bytes(canonical_json(manifest) + b"\n")
     digest = file_hash(payload / "manifest.json")
-    body = "".join(f"{value}  {name}\n" for name, value in sorted(files.items()))
-    (payload / "MANIFEST.sha256").write_bytes((body + f"{digest}  manifest.json\n").encode())
+    (payload / "MANIFEST.sha256").write_bytes(checksum_bytes(files, digest))
     expired = c.request("fixture-expired-0001", "2000-01-01T00:00:00Z")
     (output / "expired-example.json").write_bytes(canonical_json(expired) + b"\n")
     return dict(source_sha=revision, package_sha256=request_fingerprint(
@@ -185,13 +174,55 @@ def stage(source, output, config):
                 expired_example=request_fingerprint(expired), maintenance=True, production_ready=False)
 
 
+def verify_prepared(source, output, checksum):
+    """Authenticate the retained stage without importing or executing staged code."""
+    from do_again.core import read_canary as c
+    from do_again.core.schema import canonical_json
+    from do_again.supervisor.fixture import MAIN, check, sha, validate_config
+    from do_again.supervisor.macos_server import worktree_authority
+
+    payload = output / "payload"
+    example = output / "expired-example.json"
+    check(output.resolve() == output and output.is_dir() and output.stat().st_uid == os.geteuid()
+          and not output.stat().st_mode & 0o077 and set(output.iterdir()) == {payload, example})
+    check(payload.is_dir() and not payload.is_symlink() and payload.stat().st_uid == os.geteuid()
+          and not payload.stat().st_mode & 0o022)
+    manifest = checked_manifest(payload, checksum)
+    revision = build.git(source, "rev-parse", "HEAD")
+    check(revision == manifest["source_sha"])
+    files = manifest["files"]
+    expected = build.package_blobs(source, revision, fixture=True)
+    check(set(expected) == {key for key in files if key.startswith("package/") or key.endswith(".py") and "/" not in key}
+          and all(files[key] == sha(blob) for key, blob in expected.items()))
+    check(all(file_hash(payload / name) == pin for name, pin in files.items()))
+    raw = (payload / "config.json").read_bytes()
+    config = json.loads(raw)
+    validate_config(config)
+    check(raw == canonical_json(config) + b"\n" and config["source_sha"] == revision
+          and files["policy.json"] == sha(c.POLICY) and files["assigned/" + c.NAME] == c.SHA256
+          and worktree_authority(payload / "assigned") == MAIN)
+    for executable in ("python/bin/python3", "git/bin/git", "git/bin/git-remote-https"):
+        path = payload / "runtimes" / executable
+        check(path.is_file() and os.access(path, os.X_OK))
+    expired = c.request("fixture-expired-0001", "2000-01-01T00:00:00Z")
+    check(example.is_file() and not example.is_symlink() and example.stat().st_nlink == 1
+          and example.stat().st_uid == os.geteuid() and not example.stat().st_mode & 0o022
+          and example.read_bytes() == canonical_json(expired) + b"\n")
+    return config
+
+
 def main():
     if sys.platform != "darwin" or os.geteuid() == 0:
         raise SystemExit("prepare only as the Mac operator")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--client-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--client-only", action="store_true")
+    mode.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--checksums")
     args = parser.parse_args()
+    if (args.client_only or args.verify_only) != bool(args.checksums):
+        parser.error("supply the independently retained --checksums only when reopening a stage")
     source = Path(__file__).resolve().parents[1]
     if build.git(source, "status", "--porcelain"):
         raise SystemExit("require a clean reviewed source")
@@ -199,13 +230,16 @@ def main():
     from do_again.supervisor.fixture import check, configuration, existing_installation
     owner = pwd.getpwuid(os.getuid())
     revision = build.git(source, "rev-parse", "HEAD")
-    if args.client_only:
-        config = json.loads((args.output / "payload/config.json").read_bytes())
+    if args.client_only or args.verify_only:
+        config = verify_prepared(source, args.output, args.checksums)
         check(config["source_sha"] == revision and config["operator_uid"] == owner.pw_uid
-              and config["operator_home"] == owner.pw_dir)
+              and config["operator_gid"] == owner.pw_gid and config["operator_home"] == owner.pw_dir)
         pin, _ = existing_installation(Path(owner.pw_dir), owner.pw_uid, config["projects"][0]["uid"])
         check(pin == config["existing_manifest_sha256"])
-        prepare_client(config)
+        if args.client_only:
+            prepare_client(config)
+        else:
+            print(json.dumps(dict(source_sha=revision, verified=True, production_ready=False)))
         return
     candidate = build.available_ids()[0]
     pin, _ = existing_installation(Path(owner.pw_dir), owner.pw_uid, candidate)

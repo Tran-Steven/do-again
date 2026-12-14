@@ -11,6 +11,7 @@ from pathlib import Path
 import runpy
 import shutil
 import signal
+import stat
 import sys
 
 ROOT = Path("/Library/Application Support/DoAgainReadFixture")
@@ -29,6 +30,48 @@ def file_pin(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def checksum_bytes(files, manifest_pin):
+    expected = "".join(f"{value}  {name}\n" for name, value in sorted(files.items()))
+    return (expected + manifest_pin + "  manifest.json\n").encode()
+
+
+def inventory(root, *, preparing=False):
+    files, directories = {}, []
+    for folder, dirs, names in os.walk(root, onerror=walk_error):
+        parent = Path(folder)
+        for name in (*dirs, *names):
+            path = parent / name
+            member = path.relative_to(root).as_posix()
+            info = path.lstat()
+            guard(info.st_uid == os.geteuid() and not set("\r\n\\").intersection(member)
+                  and (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1))
+            if preparing and info.st_mode & 0o022:
+                guard(os.geteuid() != 0)
+                path.chmod(stat.S_IMODE(info.st_mode) & ~0o022)
+            else:
+                guard(not info.st_mode & 0o022)
+            if stat.S_ISDIR(info.st_mode):
+                directories.append(member)
+            else:
+                files[member] = path
+    return files, sorted(directories)
+
+
+def walk_error(error):
+    raise error
+
+
+def checked_manifest(root, checksum):
+    files, directories = inventory(root)
+    guard({"MANIFEST.sha256", "manifest.json"} <= files.keys() and file_pin(files["MANIFEST.sha256"]) == checksum)
+    manifest_path = files["manifest.json"]
+    manifest = json.loads(manifest_path.read_bytes())
+    guard(manifest["schema_version"] == 2 and manifest["directories"] == directories
+          and set(files) == set(manifest["files"]) | {"manifest.json", "MANIFEST.sha256"}
+          and files["MANIFEST.sha256"].read_bytes() == checksum_bytes(manifest["files"], file_pin(manifest_path)))
+    return manifest
+
+
 def installed_package(root, checksum):
     guard(root in (STAGE, CURRENT) and Path(__file__).resolve() == root / "fixture.py")
     for path in (root, *root.parents):
@@ -36,12 +79,8 @@ def installed_package(root, checksum):
     for path in (root / "MANIFEST.sha256", root / "manifest.json", root / "install.py", root / "fixture.py"):
         guard(not path.is_symlink() and path.is_file() and path.stat().st_uid == 0
               and not path.stat().st_mode & 0o022 and path.stat().st_nlink == 1)
-    guard(file_pin(root / "MANIFEST.sha256") == checksum)
-    manifest = json.loads((root / "manifest.json").read_bytes())
-    expected = "".join(f"{v}  {k}\n" for k, v in sorted(manifest["files"].items()))
-    expected += file_pin(root / "manifest.json") + "  manifest.json\n"
-    guard((root / "MANIFEST.sha256").read_bytes() == expected.encode()
-          and file_pin(root / "install.py") == manifest["files"]["install.py"]
+    manifest = checked_manifest(root, checksum)
+    guard(file_pin(root / "install.py") == manifest["files"]["install.py"]
           and file_pin(root / "fixture.py") == manifest["files"]["fixture.py"])
     install = runpy.run_path(str(root / "install.py"))
     install["verify_stage"](root)

@@ -64,6 +64,25 @@ class IsolatedFixture(unittest.TestCase):
                          (SOURCE / "tools/macos_supervisor_bootstrap.py").read_bytes())
         self.assertNotIn("fixture.py", os.listdir(target))
 
+    def test_incomplete_or_substituted_stage_cannot_reach_client_creation(self):
+        stage = self.root / "stage"
+        payload = stage / "payload"
+        payload.mkdir(parents=True, mode=0o700)
+        stage.chmod(0o700)
+        config = payload / "config.json"
+        config.write_text(json.dumps(self.config))
+        example = stage / "expired-example.json"
+        example.touch()
+        with self.assertRaises(RuntimeError):
+            self.prep.verify_prepared(SOURCE, stage, "a"*64)
+        with patch.object(sys, "platform", "darwin"), patch.object(os, "geteuid", return_value=501), \
+                patch.object(self.prep, "prepare_client") as client, \
+                patch.object(self.prep.build, "git", return_value=""), redirect_stderr(io.StringIO()), \
+                patch.object(sys, "argv", ["synthetic", "--client-only", "--output", str(stage)]), \
+                self.assertRaises(SystemExit):
+            self.prep.main()
+        client.assert_not_called()
+
     def test_distribution_stage_uses_tracked_source_and_an_expired_example(self):
         def facade(rel, executable):
             def write(payload):
@@ -105,6 +124,29 @@ class IsolatedFixture(unittest.TestCase):
         self.assertEqual(report["git_https_sha256"], pins["runtimes/git/bin/git-remote-https"])
         if framework:
             self.assertIn("runtimes/python/Python", pins)
+        pin = report["checksums_sha256"]
+        verify = self.prep.verify_prepared
+        self.assertEqual(verify(SOURCE, output, pin), self.config)
+        with self.assertRaises(RuntimeError):
+            verify(SOURCE, output, "0"*64)
+        extra = payload / "empty"
+        extra.mkdir()
+        with self.assertRaises(RuntimeError):
+            verify(SOURCE, output, pin)
+        extra.rmdir()
+        helper = payload / "runtimes/git/bin/git-remote-https"
+        alias = self.root / "other-name"
+        os.link(helper, alias)
+        with self.assertRaises(RuntimeError):
+            verify(SOURCE, output, pin)
+        alias.unlink()
+        member = payload / "package/do_again/__init__.py"
+        original = member.read_bytes()
+        member.write_bytes(original + b"changed")
+        with self.assertRaises(OperatorError):
+            verify(SOURCE, output, pin)
+        member.write_bytes(original)
+        self.assertEqual(verify(SOURCE, output, pin), self.config)
         payload = payload.rename(self.root / "moved fixture")
         self.prep.check_client_package(payload)
         self.assertEqual({key: self.prep.file_hash(payload / key) for key in pins}, pins)
