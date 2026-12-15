@@ -35,6 +35,7 @@ from .platforms.detect import detect_platform
 from .browser.runtime import use_background_fallback, _find_chatgpt_target
 from .commands.control import cancel_request, retry_request, verify_project
 from .commands.isolated import add_isolated_commands, run_isolated
+from .core.control import read_journal
 from .core.schema import OperatorError
 from .supervisor import admission
 from .service.rollout import staged_upgrade
@@ -971,11 +972,27 @@ def main() -> int:
     )
     browser_login.add_argument("--skip-test", action="store_true")
 
+    cycle = sub.add_parser("isolated-cycle", help="Explicit offline patch+test experiment (not autonomous planning)")
+    cycle.add_argument("manifest", type=Path)
+    cycle.add_argument("--repo", type=Path, default=Path("."))
+    cycle.add_argument("--image", required=True, help="Preinstalled container image pinned to @sha256 digest")
+    cycle.add_argument("--output", type=Path, required=True)
+
     add_isolated_commands(sub)
 
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
+        return 0
+    if args.command == "isolated-cycle":
+        from .service.isolated_cycle import run_isolated_cycle
+        try:
+            manifest = read_journal(args.manifest, "isolated patch manifest")
+            result = run_isolated_cycle(args.repo, manifest, image=args.image, output_dir=args.output)
+        except (OperatorError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"do-again: isolated cycle blocked: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     if args.command.startswith("isolated-"):
         return run_isolated(args)

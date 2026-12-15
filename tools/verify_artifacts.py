@@ -23,6 +23,21 @@ def sources(root):
             for name in tracked.decode().split("\0") if name}
 
 
+def verify_test_tree(root):
+    tests = root / "tests"
+    files = subprocess.check_output(["git", "ls-files", "-z", "tests"], cwd=root).decode().split("\0")
+    modules = [root / path for path in files if Path(path).match("test_*.py")]
+    if not any(path.parent == tests / "chat" for path in modules):
+        raise SystemExit("No packaged Chat checks found")
+    for path in modules:
+        folder = path.parent
+        while folder != tests:
+            if not folder.name.isidentifier() or not (folder / "__init__.py").is_file():
+                raise SystemExit(f"unittest discovery would skip {path.relative_to(root)}")
+            folder = folder.parent
+    return tests
+
+
 def verify_package(expected, names, read):
     counts = Counter(names)
     if counts != Counter(expected.keys()):
@@ -66,6 +81,7 @@ def verify_archive(archive, prefix, expected, *, npm=False):
 
 def main():
     root = Path(__file__).resolve().parents[1]
+    tests = verify_test_tree(root)
     version = json.loads((root / "package.json").read_text())["version"]
     wheel = root / "dist" / f"do_again-{version}-py3-none-any.whl"
     sdist = root / "dist" / f"do_again-{version}.tar.gz"
@@ -93,8 +109,7 @@ def main():
             python = scripts / ("python.exe" if os.name == "nt" else "python")
             run([python, "-m", "pip", "install", artifact], cwd=base, env=env)
             run([scripts / ("do-again.exe" if os.name == "nt" else "do-again"), "--help"], cwd=base, env=env)
-            for pattern in ["test_browser*.py", "test_cdp.py"]:
-                run([python, "-m", "unittest", "discover", "-s", root / "tests", "-p", pattern], cwd=base, env=env)
+            run([python, "-m", "unittest", "discover", "-s", tests / "chat", "-t", tests], cwd=base, env=env)
         node_target = base / "npm"
         run([npm, "install", "--prefix", node_target, "--no-audit", "--no-fund", node_archive], cwd=base, env=env)
         launcher = node_target / "node_modules" / "do-again" / "bin" / "do-again.js"

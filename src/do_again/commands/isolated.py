@@ -39,12 +39,6 @@ def add_isolated_commands(sub) -> None:
     def default_source(parser):
         parser.add_argument("--source", type=Path, default=Path("."))
 
-    cycle = sub.add_parser("isolated-cycle", help="Explicit offline patch+test experiment (not autonomous planning)")
-    cycle.add_argument("manifest", type=Path)
-    cycle.add_argument("--repo", type=Path, default=Path("."))
-    cycle.add_argument("--image", required=True, help="Preinstalled container image pinned to @sha256 digest")
-    cycle.add_argument("--output", type=Path, required=True)
-
     worker = workspace("isolated-worker", "Run isolated patch-only requests from a dedicated Git control branch")
     worker.add_argument("--once", action="store_true", help="Run one queue scan and exit (default: keep polling)")
 
@@ -107,14 +101,6 @@ def run_isolated(args: argparse.Namespace) -> int:
     def selection():
         return dict(goal=args.goal, files=args.file, test_command=list(FIXED_TEST_SUITES[args.test_suite]))
 
-    if args.command == "isolated-cycle":
-        from ..service.isolated_cycle import run_isolated_cycle
-
-        def cycle():
-            manifest = read_journal(args.manifest, "isolated patch manifest")
-            return run_isolated_cycle(args.repo, manifest, image=args.image, output_dir=args.output)
-
-        return _isolated_json("cycle", cycle, errors=_ISOLATED_LOCAL_ERRORS)
     if args.command == "isolated-worker":
         from ..service.isolated_worker import create_isolated_worker
         try:
