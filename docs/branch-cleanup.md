@@ -18,7 +18,7 @@ The comparison reads only commit identities and counts, in batches of up to 16 d
 
 Before deletion can ever be added, a separate guarded phase must provide authoritative agent/session leases and local worktree ownership, re-read the latest remote ref and PR status immediately before the effect, prove the exact expected SHA, enforce protected/default/control ref exclusions, persist a durable audit record, and abort on uncertainty or permission failures. Squash merges and post-merge tip changes must remain protected unless there is independent exact evidence.
 
-Do not run a remote branch cleanup concurrently with native capability qualification, Sol's in-progress work, or uncertain executor state. Do not delete the `operator-control` transport branch.
+Do not run a remote branch cleanup concurrently with native capability qualification, Sol's in-progress work, or uncertain executor state. Preserve `operator-control`, `read-fixture-control` and every `do-again-isolated-*` branch. The isolated checkout can be detached while a project still depends on its transport branch.
 
 ## December 14 review
 

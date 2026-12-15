@@ -96,11 +96,15 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(payload["deletion_enabled"])
 
     def test_protects_transport_open_pr_changed_tip_protection_and_worktree(self):
+        isolated = "do-again-isolated-0123456789ab"
+        self.branches.append(branch(isolated, self.merged_sha))
+        self.pulls.append(pull(20, isolated, self.merged_sha))
         self.local["fix/merged"] = ["/synthetic/active-worktree"]
         payload = self.inspect()
         by_name = {item["branch"]: item for item in payload["branches"]}
         self.assertIn("reserved_branch", by_name["main"]["exclusions"])
         self.assertIn("reserved_branch", by_name["operator-control"]["exclusions"])
+        self.assertIn("reserved_branch", by_name[isolated]["exclusions"])
         self.assertIn("open_pull_request", by_name["fix/open"]["exclusions"])
         self.assertIn("branch_head_differs_from_merged_pull_request", by_name["fix/changed"]["exclusions"])
         self.assertIn("protected_or_unknown", by_name["fix/protected"]["exclusions"])

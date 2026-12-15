@@ -188,7 +188,8 @@ def inventory(repo: str, *, local_repo: Path | None = None) -> dict[str, Any]:
         )
         reasons = []
         if (name in {default, "main", "master", "operator-control", "read-fixture-control"}
-                or name.startswith(("do-again/", "evidence/", "recovery/", "qualification/")) or name.endswith("/control")):
+                or name.startswith(("do-again/", "do-again-isolated-", "evidence/", "recover/", "recovery/",
+                                    "qualification/", "eval/")) or name.endswith("/control")):
             reasons.append("reserved_branch")
         if row.get("protected") is not False:
             reasons.append("protected_or_unknown")
