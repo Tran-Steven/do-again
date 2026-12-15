@@ -7,12 +7,59 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 from ..core.progress import STOP_STATES, latest_goal, ordered_requests, receipt_status, receipt_time
-from ..core.schema import OperatorError, checked_ci, checked_review_notice, ordinary_summary, unique_object
-from .errors import BrowserError
+from ..core.schema import OperatorError, checked_ci, checked_review_notice, ordinary_summary, request_fingerprint, unique_object
+from .dispatch import verified_chat_route
+from .errors import BrowserError, BrowserSubmissionUncertain
 
+CHATGPT_URL = "https://chatgpt.com/"
 PROMPT_LIMIT = 32768
+
+
+def transition_identity(tx: dict) -> str:
+    mutable = {"state", "updated_utc", "archive_state", "archive_error", "recovered_binding"}
+    return request_fingerprint({k: v for k, v in tx.items() if k not in mutable})
+
+
+def verify_transition_dispatch(tx: dict, proof: dict, *, accepted: bool = False) -> None:
+    target = tx.get("successor_target_id")
+    if (not isinstance(target, str) or not target or not verified_chat_route(proof, tx.get("required_route"))
+            or "required_route" not in tx or not isinstance(tx.get("prompt_sha256"), str)):
+        raise BrowserSubmissionUncertain("missing verified Chat transition route or target")
+    expected = dict(chat_url=CHATGPT_URL, target_id=target, prompt_sha256=tx["prompt_sha256"],
+                    prior_assistant_turns=0, prior_user_turns=0, prior_matches=0, prior_user_id=None,
+                    observed_route=proof["observed_route"], required_route=tx["required_route"])
+    if accepted:
+        marker = ("DO_AGAIN_PROJECT_READY" if tx["kind"] == "bootstrap"
+                  else "DO_AGAIN_HANDOFF_READY " + tx["handoff_token"])
+        digest = hashlib.sha256(marker.encode()).hexdigest()
+        if tx.get("reply_sha256") != digest or tx.get("dispatch_reserved") is not True:
+            raise BrowserSubmissionUncertain("unverified Chat transition acknowledgment")
+        expected.update(accepted_user_turns=1, reply_sha256=digest, accepted_chat_url=tx["successor_chat_url"])
+    if request_fingerprint(proof) != request_fingerprint(expected):
+        raise BrowserSubmissionUncertain("incomplete Chat transition evidence")
+
+
+def repository_marker(remote_url: str) -> str | None:
+    try:
+        parsed = urlsplit(remote_url)
+        if remote_url.startswith("git@github.com:"):
+            path = "/" + parsed.path.removeprefix("git@github.com:")
+        elif parsed.scheme in {"https", "ssh"} and parsed.hostname == "github.com":
+            path = parsed.path
+        else:
+            return None
+    except ValueError:
+        return None
+    if re.fullmatch(r"/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,104}", path):
+        return "https://github.com" + path
+    return None
+
+
+def binding_fields(record):
+    return {key: record.get(key) or None for key in ("repo", "key", "control_branch", "remote_url", "chat_url")}
 
 
 def _id(value) -> bool:
