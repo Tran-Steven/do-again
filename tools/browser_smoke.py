@@ -27,7 +27,7 @@ class Handler(BaseHTTPRequestHandler):
 <button aria-pressed="false">Work</button>
 <button data-testid="model-switcher-dropdown-button">6.2 High</button>
 <main id="messages"></main>
-<div contenteditable="true" role="textbox" aria-label="Ask ChatGPT" style="width:600px;min-height:30px;white-space:pre-wrap"></div>
+<div contenteditable="true" role="textbox" aria-label="Ask ChatGPT" style="width:600px;min-height:30px"></div>
 <button aria-label="Send">Send</button>
 <script>
 const modern = """ + str(modern).lower() + """;
@@ -36,7 +36,8 @@ const editor = document.querySelector('[contenteditable]');
 window.enters = 0;
 if (modern) {
   editor.id = 'prompt-textarea';
-  editor.addEventListener('input', () => {
+  new MutationObserver(() => {
+    if (editor.firstElementChild?.tagName === 'P') return;
     const lines = editor.innerText.split('\\n');
     if (lines.length < 2) return;
     editor.replaceChildren(...lines.map(line => {
@@ -45,7 +46,7 @@ if (modern) {
       return p;
     }));
     window.paired = editor.innerText === lines.join('\\n\\n') && editor.textContent === lines.join('');
-  });
+  }).observe(editor, {childList:true, characterData:true, subtree:true});
 }
 const addMessage = (role, text) => {
   const node = document.createElement('div');
@@ -122,6 +123,7 @@ def wait_title(cdp_module, target, expected: str, timeout: float = 15.0) -> None
 def verify_receipt_turn(fixture, route: dict, first: str) -> None:
     from do_again.browser.observations import review_tail
     from do_again.browser import cdp
+    from do_again.browser.errors import BrowserError
     from do_again.browser.notifications import challenge
     from do_again.browser.runtime import send_message
     from do_again.service.receipt_proof import stable_turn
@@ -129,8 +131,19 @@ def verify_receipt_turn(fixture, route: dict, first: str) -> None:
     receipt = {"request_id": "fixture-001", "state": "succeeded", "request_fingerprint": "b"*64}
     prompt, expected = challenge([receipt], "operator-control", "a"*32, "notification")
     proof, reservations = {}, []
-    send_message(fixture, prompt, timeout=15.0, required_route=route, evidence=proof,
-                 before_dispatch=lambda: reservations.append(dict(proof)), verify_reservation=True)
+    try:
+        send_message(fixture, prompt, timeout=15.0, required_route=route, evidence=proof,
+                     before_dispatch=lambda: reservations.append(dict(proof)), verify_reservation=True)
+    except BrowserError as exc:
+        shape = cdp.evaluate(fixture, r"""(text => {
+const rendered = editor.innerText, raw = editor.textContent, lines = text.split('\n');
+return {modern, labeled, enters, paired:window.paired, focused:editor === document.activeElement,
+        nodes:[...editor.childNodes].slice(0,10).map(n => n.nodeName),
+        lengths:[text.length, rendered.length, raw.length],
+        exact:rendered === text, doubled:rendered === lines.join('\n\n'),
+        literal:raw === text, flattened:raw === lines.join('')};
+})(""" + json.dumps(prompt) + ")")
+        raise RuntimeError(f"loopback receipt observation failed {shape}") from exc
     if len(reservations) != 1 or stable_turn(fixture, fixture.url, reservations[0], prompt, expected) is None:
         raise RuntimeError("bound receipt acknowledgment missing")
     if not cdp.evaluate(fixture, "window.enters === 2 && (!modern || window.paired === true)"):
