@@ -121,7 +121,7 @@ def wait_title(cdp_module, target, expected: str, timeout: float = 15.0) -> None
 
 
 def verify_receipt_turn(fixture, route: dict, first: str) -> None:
-    from do_again.browser.observations import review_tail
+    from do_again.browser.observations import _composer_state, review_tail
     from do_again.browser import cdp
     from do_again.browser.errors import BrowserError
     from do_again.browser.notifications import challenge
@@ -134,10 +134,23 @@ def verify_receipt_turn(fixture, route: dict, first: str) -> None:
     try:
         send_message(fixture, prompt, timeout=15.0, required_route=route, evidence=proof,
                      before_dispatch=lambda: reservations.append(dict(proof)), verify_reservation=True)
+        if fixture.url.endswith("/legacy"):
+            cdp.evaluate(fixture, "editor.style.whiteSpace = 'pre-wrap'")
+            before = _composer_state(fixture, prompt, focus=True)
+            if not before["empty"] or not before["focused"]:
+                raise BrowserError("native pre-wrap fixture is not empty")
+            cdp.insert_text(fixture, prompt)
+            time.sleep(0.15)
+            state = _composer_state(fixture, prompt)
+            if not state["matches"] or not state["focused"] or state["submit_blocked"]:
+                raise BrowserError("native pre-wrap receipt was not exact")
+            cdp.evaluate(fixture, "editor.innerText = ''; editor.style.removeProperty('white-space')")
     except BrowserError as exc:
         shape = cdp.evaluate(fixture, r"""(text => {
 const rendered = editor.innerText, raw = editor.textContent, lines = text.split('\n');
 return {modern, labeled, enters, paired:window.paired, focused:editor === document.activeElement,
+        style:getComputedStyle(editor).whiteSpace, rawLines:raw.split('\n').map(s=>s.length),
+        renderedLines:rendered.split('\n').map(s=>s.length), expectedLines:lines.map(s=>s.length),
         nodes:[...editor.childNodes].slice(0,10).map(n => n.nodeName),
         lengths:[text.length, rendered.length, raw.length],
         exact:rendered === text, doubled:rendered === lines.join('\n\n'),
@@ -190,6 +203,7 @@ def verify_composer(fixture, route: dict) -> None:
     send = '<button data-testid="send-button" aria-label="Send">Send</button>'
     cases = {
         "paired paragraphs": (True, paragraphs + send),
+        "pre-wrap paragraphs": (True, paragraphs.replace("<p>", '<p style="white-space:pre-wrap;margin:0">') + send),
         "changed request": (False, paragraphs.replace("alpha", "ALPHA") + send),
         "changed token": (False, paragraphs.replace("abc123", "abc124") + send),
         "collapsed space": (False, paragraphs.replace("Use exact", "Use  exact") + send),
