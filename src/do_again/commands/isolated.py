@@ -123,7 +123,7 @@ def run_isolated(args: argparse.Namespace) -> int:
         from ..service.isolated_planner import plan_isolated_request
         return _isolated_json("plan", plan_isolated_request, repo=args.repo, **workspace(), **selection())
     if args.command == "isolated-report":
-        from ..service.isolated_receipts import report_isolated_receipt
+        from ..service.isolated_flow import report_isolated_receipt
         return _isolated_json("receipt", report_isolated_receipt, repo=args.repo, **workspace(),
                               request_id=args.request_id)
     if args.command == "isolated-once":
