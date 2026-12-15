@@ -78,7 +78,9 @@ editor.addEventListener('keydown', event => {
   if (!text) return;
   addMessage('user', text);
   editor.innerText = '';
-  const reply = text.startsWith('DO_AGAIN_RECEIPTS_READY request_ids=fixture-001.')
+  const reply = text.startsWith('Synthetic observation A') ? 'inspect control'
+    : text.startsWith('Synthetic observation B') ? 'stop with conflict'
+    : text.startsWith('DO_AGAIN_RECEIPTS_READY request_ids=fixture-001.')
     ? 'DO_AGAIN_RECEIPT_ACK token=' + 'a'.repeat(32) + '\\nfixture-001 succeeded ' + 'b'.repeat(64)
     : 'DO_AGAIN_BROWSER_OK';
   setTimeout(() => addMessage('assistant', reply), 100);
@@ -307,6 +309,63 @@ menu.querySelector('button').onclick = () => { result.textContent = 'Chat archiv
         raise RuntimeError("archive lost its menu binding")
 
 
+def review_step(root, fixture, contract, *, interrupt=False):
+    from unittest.mock import patch
+    from do_again.browser import cdp, exchange
+
+    def render(prior):
+        return ("Synthetic observation B\nControl shows one attempt." if prior else
+                "Synthetic observation A\nTwo attempts recorded.")
+
+    def interpret(text, prior):
+        if text != ("stop with conflict" if prior else "inspect control"):
+            raise RuntimeError("unexpected synthetic decision")
+        return dict(action="stop" if prior else "continue", finding=text)
+
+    review = exchange.Review(**contract)
+    if not fixture.url.startswith("http://127.0.0.1:") or not fixture.url.endswith("/modern-restart"):
+        raise RuntimeError("loopback recovery fixture required")
+    press = cdp.press_enter
+
+    def lose_confirmation(target):
+        press(target)
+        os._exit(74)
+
+    with (patch.object(exchange, "chat_id", lambda u: "synthetic" if u == fixture.url else ""),
+          patch.object(cdp, "press_enter", lose_confirmation if interrupt else press)):
+        row = review.advance(root, fixture, guard=lambda: True, render=render, interpret=interpret)
+        if row["state"] == "stop" and review.verify_completed(
+                root, render=render, validate=lambda decision, prior: decision == interpret(decision["finding"], prior)) != row:
+            raise RuntimeError("saved synthetic decisions changed")
+        return row
+
+
+def verify_crash_recovery(root, fixture, route):
+    from do_again.browser import cdp
+    contract = dict(key="synthetic-restart", plan_sha256="e"*64, destination=fixture.url, route=route,
+                    deadline=int(time.time())+90, turns=2, total_bytes=2048)
+    start = ("import json,runpy,sys; from pathlib import Path; from do_again.browser.cdp import Target; "
+             "root,tab,plan=json.load(sys.stdin); "
+             "runpy.run_path(sys.argv[1])['review_step'](Path(root),Target(**tab),plan,interrupt=True)")
+    child = subprocess.run([sys.executable, "-B", "-c", start, str(Path(__file__).resolve())],
+                           input=json.dumps([str(root), vars(fixture), contract]), text=True, timeout=45)
+    if child.returncode != 74 or not (root / "pending.json").is_file():
+        raise RuntimeError("client did not exit between Enter and confirmation")
+    for expected, count in (("submitted", 1), ("ready", 1), ("submitted", 2), ("stop", 2), ("stop", 2)):
+        if (expected, count) != ("submitted", 2):
+            limit = time.monotonic() + 10
+            while cdp.evaluate(fixture, "document.querySelector('#messages').children.length") < 2*count:
+                if time.monotonic() >= limit:
+                    raise RuntimeError("synthetic reply did not appear")
+                time.sleep(0.1)
+        row = review_step(root, fixture, contract)
+        if row["state"] != expected or cdp.evaluate(fixture, "window.enters") != count:
+            raise RuntimeError(f"recovery expected {expected} at {count} gestures, got {row['state']}")
+    if len(list(root.glob("*.claim"))) != 2 or (root / "pending.json").exists():
+        raise RuntimeError("review did not settle exactly two claims")
+    print("Loopback review recovered after process exit with two distinct turns and two Enter gestures.")
+
+
 def kill_browser(pid: int) -> None:
     if os.name == "nt":
         subprocess.run(
@@ -434,6 +493,10 @@ def run_smoke() -> int:
                 if not _context_limit_warning(fixture):
                     raise RuntimeError(f"{variant} limit alert was not detected")
                 cdp.close_target(int(first["port"]), fixture.id)
+            fixture = cdp.create_target(int(first["port"]), url + "modern-restart", background=True)
+            wait_title(cdp, fixture, "Do Again Browser Smoke")
+            verify_crash_recovery(Path(tmp) / "turns", fixture, route)
+            cdp.close_target(int(first["port"]), fixture.id)
             project_a = Path(tmp) / "project-a"
             project_b = Path(tmp) / "project-b"
             project_a.mkdir()
