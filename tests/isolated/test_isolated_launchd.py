@@ -42,6 +42,29 @@ class IsolatedLaunchdTests(unittest.TestCase):
             return_value="gui/501")
         domain.start()
         self.addCleanup(domain.stop)
+        binding = patch("do_again.service.isolated_launchd.require_enrollment_binding")
+        self.binding = binding.start()
+        self.addCleanup(binding.stop)
+
+    def install_fixture(self):
+        with patch(
+            "do_again.service.isolated_launchd._service_loaded", return_value=False
+        ), patch("do_again.service.isolated_launchd._launchctl"):
+            install_isolated_service(self.project)
+
+    def assert_launch_blocked(self, reason):
+        with patch("do_again.service.isolated_launchd._launchctl") as ctl:
+            for action in (install_isolated_service, start_isolated_service):
+                with self.subTest(action=action.__name__), self.assertRaisesRegex(OperatorError, reason):
+                    action(self.project)
+            ctl.assert_not_called()
+
+    def test_unbound_enrollment_blocks_before_any_copy_or_launch(self):
+        self.binding.side_effect = OperatorError("unverified origin")
+        self.assert_launch_blocked("unverified origin")
+        self.binding.assert_called_with(self.layout, self.config)
+        self.assertEqual(list(self.isolated.iterdir()), [])
+        self.assertFalse(self.plist.exists())
 
     def test_install_uses_only_separate_user_label_and_bounded_python_entry(self):
         states = [False, True]
@@ -65,20 +88,16 @@ class IsolatedLaunchdTests(unittest.TestCase):
         self.assertEqual(
             plist["ProgramArguments"][-2:], ["--source", str(self.project)])
         self.assertEqual(plist["KeepAlive"], {"SuccessfulExit": False})
+        self.assertEqual(plist["EnvironmentVariables"]["PYTHONSAFEPATH"], "1")
+        self.assertEqual(plist["EnvironmentVariables"]["PYTHONNOUSERSITE"], "1")
+        self.assertEqual(plist["EnvironmentVariables"]["PYTHONPATH"], str(self.isolated / "runtime"))
         self.assertNotIn("operator-control", json.dumps(plist))
         self.assertNotIn("/bin/sh", json.dumps(plist))
         self.assertTrue((self.isolated / "runtime" / "do_again" / "__init__.py").exists())
         self.assertTrue(any(call.args[0] == "bootstrap" for call in ctl.call_args_list))
 
     def test_start_does_not_interrupt_a_running_browser_send(self):
-        with patch(
-            "do_again.service.isolated_launchd._service_loaded",
-            return_value=False
-        ), patch(
-            "do_again.service.isolated_launchd._launchctl",
-            return_value=subprocess.CompletedProcess([], 0, "", "")
-        ):
-            install_isolated_service(self.project)
+        self.install_fixture()
         with patch(
             "do_again.service.isolated_launchd._service_loaded",
             return_value=True
@@ -92,40 +111,57 @@ class IsolatedLaunchdTests(unittest.TestCase):
         self.assertTrue(all(call.args[0] == "print" for call in ctl.call_args_list))
 
     def test_tampered_installation_is_not_executed(self):
-        with patch(
-            "do_again.service.isolated_launchd._service_loaded",
-            return_value=False
-        ), patch(
-            "do_again.service.isolated_launchd._launchctl",
-            return_value=subprocess.CompletedProcess([], 0, "", "")
-        ):
-            install_isolated_service(self.project)
+        self.install_fixture()
         data = plistlib.loads(self.plist.read_bytes())
         data["ProgramArguments"] = ["/bin/sh", "-c", "echo unsafe"]
         self.plist.write_bytes(plistlib.dumps(data))
-        with self.assertRaisesRegex(OperatorError, "no longer matches"):
-            start_isolated_service(self.project)
+        self.assert_launch_blocked("no longer matches")
 
-    def test_stop_preserves_private_development_state(self):
-        with patch(
-            "do_again.service.isolated_launchd._service_loaded",
-            return_value=False
-        ), patch(
-            "do_again.service.isolated_launchd._launchctl",
-            return_value=subprocess.CompletedProcess([], 0, "", "")
-        ):
-            install_isolated_service(self.project)
+    def test_existing_runtime_must_match_package_without_replacing_prior_files(self):
+        self.install_fixture()
+        runtime = self.isolated / "runtime"
+        module = runtime / "do_again" / "service" / "isolated_enrollment.py"
+        original = module.read_bytes()
+        module.write_bytes(b"outdated")
+        self.assert_launch_blocked("runtime")
+        self.assertEqual(module.read_bytes(), b"outdated")
+        module.write_bytes(original)
+        for extra in (module.with_suffix(".pyc"), runtime / "sitecustomize.py"):
+            extra.write_bytes(b"extra")
+            self.assert_launch_blocked("runtime")
+            extra.unlink()
+        module.unlink()
+        self.assert_launch_blocked("runtime")
+        self.assertFalse(module.exists())
+        if sys.platform != "win32":
+            alternate = self.root / "alternate"
+            alternate.write_bytes(original)
+            module.symlink_to(alternate)
+            self.assert_launch_blocked("runtime")
+            self.assertTrue(module.is_symlink())
+
+    def test_unbound_existing_service_can_be_inspected_and_stopped_with_state_intact(self):
+        self.install_fixture()
+        legacy = plistlib.loads(self.plist.read_bytes())
+        legacy["EnvironmentVariables"].pop("PYTHONSAFEPATH")
+        self.plist.write_bytes(plistlib.dumps(legacy))
+        self.assert_launch_blocked("no longer matches")
+        self.binding.side_effect = OperatorError("unverified origin")
+        self.assert_launch_blocked("unverified origin")
+        self.binding.reset_mock()
         marker = self.isolated / "state" / "resume.json"
         marker.parent.mkdir()
         marker.write_text('{"state":"uncertain"}')
         with patch(
             "do_again.service.isolated_launchd._service_loaded",
-            side_effect=[True, False]
+            side_effect=[False, True, False]
         ), patch(
             "do_again.service.isolated_launchd._launchctl",
             return_value=subprocess.CompletedProcess([], 0, "", "")
         ) as ctl:
+            self.assertTrue(isolated_service_status(self.project)["installed"])
             stopped = stop_isolated_service(self.project)
+        self.binding.assert_not_called()
         self.assertFalse(stopped["launchd_loaded"])
         self.assertEqual(json.loads(marker.read_text())["state"], "uncertain")
         self.assertTrue(self.plist.exists())

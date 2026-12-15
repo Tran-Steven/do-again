@@ -9,9 +9,11 @@ import subprocess
 import sys
 import time
 
-from ..core.control import read_journal
+from ..core.control import read_journal, read_record_bytes
 from ..core.schema import OperatorError, atomic_json, utc_now
-from .isolated_enrollment import _private_layout, enrolled_config, run_enrolled_isolated
+from .isolated_enrollment import (
+    _private_layout, enrolled_config, require_enrollment_binding, run_enrolled_isolated,
+)
 
 
 def _service_layout(source_repo: Path) -> tuple[dict, dict, str, Path]:
@@ -83,6 +85,8 @@ def _expected_plist(layout: dict, label: str, python: str) -> dict:
         "EnvironmentVariables": {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "PYTHONPATH": str(_runtime_dir(layout)),
+            "PYTHONSAFEPATH": "1",
+            "PYTHONNOUSERSITE": "1",
             "DO_AGAIN_HOME": str(root.parent.parent),
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
@@ -96,54 +100,73 @@ def _expected_plist(layout: dict, label: str, python: str) -> dict:
     }
 
 
-def _ensure_packaged_runtime(layout: dict) -> None:
+_ignore_bytecode = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+
+
+def _matches_package(source: Path, target: Path) -> bool:
+    if source.is_symlink() or target.is_symlink():
+        return False
+    if source.is_dir():
+        names = {entry.name for entry in source.iterdir()}
+        names -= _ignore_bytecode(str(source), names)
+        return (target.is_dir() and all(entry.name in names for entry in target.iterdir())
+                and all(_matches_package(source / name, target / name) for name in names))
+    return (source.is_file() and target.is_file() and target.stat().st_nlink == 1
+            and read_record_bytes(source) == read_record_bytes(target))
+
+
+def _ensure_packaged_runtime(layout: dict, *, install: bool) -> None:
     folder = _runtime_dir(layout)
     target = folder / "do_again"
-    if target.exists() or target.is_symlink():
-        if target.is_symlink() or not (target / "__init__.py").is_file():
-            raise OperatorError("existing isolated runtime snapshot is unsafe")
-        return
-    if folder.is_symlink():
-        raise OperatorError("isolated runtime folder cannot be an alias")
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     package = Path(__file__).resolve().parents[1]
-    shutil.copytree(
-        package, target,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-    )
+    try:
+        if (os.pathsep in str(folder) or folder.is_symlink() or target.is_symlink() or target == package
+                or (folder.exists() and any(entry != target for entry in folder.iterdir()))):
+            raise OperatorError("isolated runtime directory is unsafe")
+        if install and not target.exists():
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copytree(package, target, symlinks=True, ignore=_ignore_bytecode)
+        if not _matches_package(package, target):
+            raise OperatorError("isolated runtime is missing or differs from this package; no replacement")
+    except OSError as exc:
+        raise OperatorError("isolated runtime could not be verified") from exc
 
 
-def install_isolated_service(source_repo: Path) -> dict:
+def _prepare_launch(source_repo: Path, *, install: bool) -> tuple[str, Path]:
     layout, config, label, plist = _service_layout(source_repo)
+    require_enrollment_binding(layout, config)
     python = str(Path(sys.executable).resolve())
     if not Path(python).is_file():
         raise OperatorError("isolated service Python executable is unavailable")
     expected = _expected_plist(layout, label, python)
     existing = _verified_plist(plist, label)
+    if existing is None and not install:
+        raise OperatorError("isolated service not installed; enroll and install first")
     if existing is not None and existing != expected:
-        raise OperatorError("existing isolated service definition differs; no replacement")
-    _ensure_packaged_runtime(layout)
+        raise OperatorError("installed isolated service no longer matches its approved definition")
+    _ensure_packaged_runtime(layout, install=install)
     logs = layout["root"] / "logs"
     if logs.is_symlink():
         raise OperatorError("isolated service logs directory cannot be an alias")
-    logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if install:
+        logs.mkdir(mode=0o700, parents=True, exist_ok=True)
     if existing is None:
         plist.parent.mkdir(parents=True, exist_ok=True)
-        plist.write_bytes(plistlib.dumps(expected, sort_keys=True))
+        with plist.open("xb") as stream:
+            stream.write(plistlib.dumps(expected, sort_keys=True))
         os.chmod(plist, 0o644)
+    return label, plist
+
+
+def install_isolated_service(source_repo: Path) -> dict:
+    label, plist = _prepare_launch(source_repo, install=True)
     if not _service_loaded(label):
         _launchctl("bootstrap", _domain(), str(plist))
     return isolated_service_status(source_repo)
 
 
 def start_isolated_service(source_repo: Path) -> dict:
-    layout, config, label, plist = _service_layout(source_repo)
-    expected = _expected_plist(layout, label, str(Path(sys.executable).resolve()))
-    installed = _verified_plist(plist, label)
-    if installed is None:
-        raise OperatorError("isolated service not installed; enroll and install first")
-    if installed != expected:
-        raise OperatorError("installed isolated service no longer matches its approved definition")
+    label, plist = _prepare_launch(source_repo, install=False)
     status = isolated_service_status(source_repo)
     if status["process_running"]:
         return status

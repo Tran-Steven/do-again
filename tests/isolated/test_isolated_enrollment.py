@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -122,6 +123,114 @@ class IsolatedEnrollmentTests(unittest.TestCase):
         self.assertEqual(self.git("ls-remote", "origin", ref), other + "\t" + ref)
         self.assertFalse(layout["config_path"].exists())
         self.assertEqual(json.loads(layout["journal_path"].read_bytes())["state"], "reserved")
+
+    def test_competing_enrollment_cannot_replace_the_original_reservation(self):
+        layout = _private_layout(self.repo)
+        path = layout["journal_path"]
+
+        def interrupted(repo, *args):
+            before = path.read_bytes()
+            with self.assertRaisesRegex(OperatorError, "in progress"):
+                self.enroll(goal="different scope")
+            self.assertEqual(path.read_bytes(), before)
+            raise OperatorError("simulated interruption")
+
+        with patch("do_again.service.isolated_enrollment._remote_git", side_effect=interrupted):
+            with self.assertRaisesRegex(OperatorError, "simulated interruption"):
+                self.enroll()
+        original = path.read_bytes()
+        with self.assertRaisesRegex(OperatorError, "inconsistent"):
+            self.enroll(goal="different scope")
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.enroll()["state"], "configured")
+        restored = json.loads(path.read_bytes())
+        self.assertEqual(restored["recorded_at_utc"], json.loads(original)["recorded_at_utc"])
+
+    def test_interruption_between_config_and_confirmation_resumes_without_republication(self):
+        layout = _private_layout(self.repo)
+        with patch("do_again.service.isolated_enrollment.atomic_json", side_effect=OSError("interrupted")):
+            with self.assertRaises(OperatorError):
+                self.enroll()
+        config = layout["config_path"].read_bytes()
+        self.assertEqual(json.loads(layout["journal_path"].read_bytes())["state"], "reserved")
+        with self.assertRaises(OperatorError):
+            enrolled_config(self.repo)
+        with self.assertRaisesRegex(OperatorError, "differs"):
+            self.enroll(cycles=2)
+        with patch("do_again.service.isolated_enrollment._remote_git", wraps=_remote_git) as calls:
+            self.assertEqual(self.enroll()["state"], "configured")
+        self.assertFalse(any(c.args[1] == "push" for c in calls.call_args_list))
+        self.assertEqual(layout["config_path"].read_bytes(), config)
+
+    def test_changed_push_destination_blocks_before_publication_and_cannot_rebind(self):
+        layout = _private_layout(self.repo)
+        other = str(self.root / "different.git")
+
+        def move(repo, *args):
+            result = _remote_git(repo, *args)
+            if args[0] == "ls-remote":
+                self.git("config", "remote.origin.pushurl", other)
+            return result
+
+        with patch("do_again.service.isolated_enrollment._remote_git", side_effect=move) as calls:
+            with self.assertRaises(OperatorError):
+                self.enroll()
+        self.assertFalse(any(c.args[1] == "push" for c in calls.call_args_list))
+        reserved = layout["journal_path"].read_bytes()
+        self.assertNotIn(str(self.root / "origin.git").encode(), reserved)
+        self.git("remote", "set-url", "origin", other)
+        with patch("do_again.service.isolated_enrollment._remote_git") as remote:
+            with self.assertRaisesRegex(OperatorError, "inconsistent"):
+                self.enroll()
+            remote.assert_not_called()
+        self.assertEqual(layout["journal_path"].read_bytes(), reserved)
+
+    def test_independent_clone_with_identical_head_cannot_become_the_control_checkout(self):
+        layout = _private_layout(self.repo)
+        layout["root"].mkdir(mode=0o700, parents=True)
+        control = str(layout["control_worktree"])
+        self.git("clone", "--no-checkout", str(self.root / "origin.git"), control)
+        self.git("-C", control, "checkout", "--detach", self.head)
+        with patch("do_again.service.isolated_enrollment._remote_git") as remote:
+            with self.assertRaises(OperatorError):
+                self.enroll()
+            remote.assert_not_called()
+        self.assertFalse(layout["config_path"].exists())
+
+    def test_reuse_and_execution_require_a_detached_checkout_and_the_original_remote(self):
+        self.enroll()
+        layout, _ = enrolled_config(self.repo)
+        control = str(layout["control_worktree"])
+        self.git("-C", control, "switch", "-c", "other")
+        with patch("do_again.service.isolated_enrollment.run_isolated_auto") as execute:
+            with self.assertRaises(OperatorError):
+                self.enroll()
+            with self.assertRaisesRegex(OperatorError, "detached"):
+                run_enrolled_isolated(self.repo)
+            self.git("-C", control, "switch", "--detach")
+            self.git("remote", "set-url", "origin", str(self.root / "other.git"))
+            with self.assertRaisesRegex(OperatorError, "origin"):
+                run_enrolled_isolated(self.repo)
+            execute.assert_not_called()
+
+    def test_legacy_metadata_can_be_inspected_without_rebinding_or_running(self):
+        self.enroll()
+        layout, config = enrolled_config(self.repo)
+        journal = json.loads(layout["journal_path"].read_bytes())
+        del journal["origin_sha256"]
+        del config["origin_sha256"]
+        journal["config_sha256"] = hashlib.sha256(
+            json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        layout["config_path"].write_text(json.dumps(config))
+        layout["journal_path"].write_text(json.dumps(journal))
+        self.assertEqual(enrolled_config(self.repo)[1], config)
+        with self.assertRaises(OperatorError):
+            self.enroll()
+        with self.assertRaisesRegex(OperatorError, "origin"):
+            run_enrolled_isolated(self.repo)
+        self.assertEqual(json.loads(layout["journal_path"].read_bytes()), journal)
+        self.assertEqual(enrolled_config(self.repo)[1], config)
 
     def test_disposable_git_branch_enrollment_is_idempotent_and_preserves_main(self):
         result = self.enroll()
