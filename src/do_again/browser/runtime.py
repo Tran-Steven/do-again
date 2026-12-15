@@ -800,7 +800,10 @@ def send_message(
                 "delivery outcome must be reconciled before another submission"
             )
         if not wait_for_response:
-            return {"response": "submitted", "chat_url": actual, "dispatch": proof}
+            sent_record = {"response": "submitted", "chat_url": actual, "dispatch": proof}
+            if verify_reservation:
+                sent_record["user_id"] = sent["last_user_id"]
+            return sent_record
 
         deadline = time.monotonic() + timeout
         previous = None

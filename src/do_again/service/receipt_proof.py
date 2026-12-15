@@ -9,8 +9,9 @@ import re
 import time
 
 from ..browser import runtime
-from ..browser.dispatch import reply_turn, valid_turn_id, verified_chat_route
-from ..browser.errors import BrowserError, BrowserSubmissionUncertain
+from ..browser.dispatch import verified_dispatch
+from ..browser.exchange import stable_reply as observe_reply
+from ..browser.errors import BrowserSubmissionUncertain
 from ..browser.notifications import challenge, marker_for
 from ..core.schema import request_fingerprint
 
@@ -34,17 +35,8 @@ def reservation(repo: Path, receipts: list[dict], token: str, mode: str, chat_ur
                 proof: dict, first_seen: float) -> dict:
     branch, required = _binding(repo, chat_url)
     prompt, _ = challenge(receipts, branch, token, mode)
-    prior = proof.get("prior_user_turns")
-    assistants = proof.get("prior_assistant_turns")
     if (type(first_seen) not in (int, float) or not math.isfinite(first_seen) or first_seen <= 0
-            or type(prior) is not int or prior < 0 or type(assistants) is not int or assistants < 0
-            or not valid_turn_id(proof.get("target_id"))
-            or (prior > 0 and not valid_turn_id(proof.get("prior_user_id")))
-            or (prior == 0 and proof.get("prior_user_id") is not None)
-            or type(proof.get("prior_matches")) is not int or proof["prior_matches"] != 0
-            or proof.get("prompt_sha256") != _digest(prompt)
-            or proof.get("control_branch") != branch
-            or not verified_chat_route(proof, required)):
+            or not verified_dispatch(proof, required, _digest(prompt)) or proof.get("control_branch") != branch):
         raise BrowserSubmissionUncertain("unbound prompt, conversation turn, branch or Chat route")
     runtime.check_destination(chat_url, proof.get("chat_url", ""))
     ids = [receipt["request_id"] for receipt in receipts]
@@ -108,21 +100,7 @@ def validate_confirmation(repo: Path, receipts: list[dict], row: dict, mode: str
 
 
 def stable_turn(target, url: str, proof: dict, prompt: str, expected: str) -> tuple[str, str] | None:
-    if proof.get("prompt_sha256") != _digest(prompt):
+    reply = observe_reply(target, url, proof, prompt, pause=time.sleep)
+    if reply is None or reply.text != expected:
         return None
-    previous = None
-    users = proof["prior_user_turns"] + 1
-    for sample in range(2):
-        if sample:
-            time.sleep(1.0)
-        try:
-            answer = runtime._answer_state(target, prompt, users)
-            runtime.check_destination(url, answer.get("url", ""))
-            identity = reply_turn(answer, proof)
-        except BrowserError:
-            return None
-        if ((previous and previous != identity)
-                or runtime._normalize_assistant_text(answer.get("latest")) != expected):
-            return None
-        previous = identity
-    return previous
+    return reply.user_id, reply.assistant_id

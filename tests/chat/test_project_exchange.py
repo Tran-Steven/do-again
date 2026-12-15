@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from do_again.browser import exchange, runtime
+from do_again.browser.errors import BrowserError, BrowserSubmissionUncertain
+from receipt_fixture import PIN, ReceiptSurface
+
+
+class ProjectExchangeTests(unittest.TestCase):
+    def setUp(self):
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = parent / "turns"
+        self.ui = ReceiptSurface(self, parent)
+        self.prompt = "Inspect the two observations.\nIdentifier #8"
+        self.guard = Mock(return_value=True)
+        self.options = dict(key="run.1:observation-8", route=PIN, destination=self.ui.url, guard=self.guard)
+        self.enterContext(patch.object(exchange.time, "sleep"))
+        self.response = dict(url=self.ui.url, users=5, accepted=True, following=1, count=5, matching_users=1,
+                             user_id="question-5", assistant_id="reply-5", previous_user_id="question-4",
+                             busy=False, surfaces=["Chat"], controls=["GPT-6.2 High"], latest="check case B")
+        self.ui.answers.side_effect = None
+        self.ui.answers.return_value = self.response
+
+    def deliver(self, **changes):
+        return exchange.deliver(self.root, self.ui.target, self.prompt, **(self.options | changes))
+
+    def receive(self):
+        return exchange.receive(self.root, self.ui.target, self.prompt, **self.options)
+
+    def test_lost_dispatch_blocks_every_other_key_until_exact_reply_after_restart(self):
+        self.ui.lost = True
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver()
+        for changes in (dict(busy=True), dict(previous_user_id="other"), dict(matching_users=2),
+                        dict(controls=["GPT-6.2 Low"]), dict(assistant_id=None), dict(url=self.ui.url + "9")):
+            self.ui.answers.return_value = self.response | changes
+            with self.assertRaises(BrowserSubmissionUncertain):
+                self.deliver()
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver(key="new-attempt")
+        self.ui.answers.return_value = self.response
+        self.assertEqual(self.receive().text, "check case B")
+        self.assertEqual(self.deliver()["user_id"], "question-5")
+        self.ui.enter.assert_called_once()
+        self.assertFalse((self.root / "pending.json").exists())
+        journal = b"".join(p.read_bytes() for p in self.root.iterdir() if p.is_file())
+        self.assertNotIn(b"Inspect the two observations", journal)
+        self.assertNotIn(b"check case B", journal)
+
+    def test_reuse_rejects_changed_prompt_route_target_and_changed_reply(self):
+        accepted = self.deliver()
+        self.assertEqual(self.deliver(), accepted)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver(route=dict(PIN, effort="Low"))
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver(destination=self.ui.url + "-other")
+        with self.assertRaises(BrowserSubmissionUncertain):
+            exchange.deliver(self.root, self.ui.target, self.prompt + ".", **self.options)
+        self.ui.answers.side_effect = [self.response, self.response | dict(latest="changed")]
+        self.assertIsNone(self.receive())
+        self.ui.answers.side_effect = None
+        self.assertEqual(self.receive().assistant_id, "reply-5")
+        self.ui.answers.return_value = self.response | dict(latest="revised")
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.receive()
+        self.ui.enter.assert_called_once()
+
+    def test_reconciliation_alone_never_creates_a_dispatch(self):
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.receive()
+        self.assertFalse(self.root.exists())
+        self.ui.enter.assert_not_called()
+        self.ui.composer.assert_not_called()
+
+    def test_hold_survives_partial_record_and_rejects_forged_completion(self):
+        self.deliver()
+        path, = self.root.glob("*.json")
+        for content in (b"{", b"{}", b'{"request":1,"request":1}', b" " * 16385):
+            path.write_bytes(content)
+            with self.assertRaises(BrowserSubmissionUncertain):
+                self.deliver()
+            self.assertEqual(path.read_bytes(), content)
+        self.ui.enter.assert_called_once()
+
+    def test_crash_after_acceptance_recovers_original_and_cannot_reserve_twice(self):
+        with patch.object(Path, "unlink", autospec=True, side_effect=self.unlink_except_pending):
+            with self.assertRaises(OSError):
+                self.deliver()
+        self.assertTrue((self.root / "pending.json").exists())
+        self.assertEqual(self.deliver()["user_id"], "question-5")
+        self.ui.enter.assert_called_once()
+        self.assertFalse((self.root / "pending.json").exists())
+
+    @staticmethod
+    def unlink_except_pending(path, **kwargs):
+        if path.name == "pending.json":
+            raise OSError("interrupted")
+        import os
+        os.unlink(path)
+
+    def test_revocation_at_reservation_and_budget_rejection_never_send(self):
+        with self.assertRaises(BrowserError):
+            exchange.deliver(self.root, self.ui.target, "界" * 12000, **self.options)
+        with self.assertRaises(BrowserError):
+            self.deliver(route=None)
+        self.ui.composer.assert_not_called()
+        self.guard.side_effect = [True, False]
+        with self.assertRaises(BrowserError):
+            self.deliver()
+        self.ui.enter.assert_not_called()
+
+    def test_no_unreserved_dispatch_after_a_pending_owner_loses_power(self):
+        with patch.object(runtime.cdp, "press_enter", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.deliver()
+        self.ui.answers.return_value = self.response | dict(accepted=False)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver()
+        self.assertEqual(json.loads((self.root / "pending.json").read_text())["request"]["key"],
+                         self.options["key"])
+        self.ui.enter.assert_not_called()

@@ -62,6 +62,19 @@ def valid_turn_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch("[A-Za-z0-9_-]{1,160}", value) is not None
 
 
+def verified_dispatch(proof: dict, required: dict | None, prompt_sha256: str) -> bool:
+    if not verified_chat_route(proof, required):
+        return False
+    prior = proof.get("prior_user_turns")
+    assistants = proof.get("prior_assistant_turns")
+    predecessor = proof.get("prior_user_id")
+    return (type(prior) is int and prior >= 0 and type(assistants) is int and assistants >= 0
+            and valid_turn_id(proof.get("target_id"))
+            and (valid_turn_id(predecessor) if prior else predecessor is None)
+            and type(proof.get("prior_matches")) is int and proof["prior_matches"] == 0
+            and proof.get("prompt_sha256") == prompt_sha256)
+
+
 def reply_turn(answer: dict, proof: dict) -> tuple[str, str]:
     """Bind one complete answer to the exact user turn and its predecessor."""
     prior, assistants = proof.get("prior_user_turns"), proof.get("prior_assistant_turns")
