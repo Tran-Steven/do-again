@@ -5,9 +5,10 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from do_again.browser.errors import BrowserSubmissionUncertain
+from do_again.browser.errors import BrowserAuthRequired, BrowserError, BrowserSubmissionUncertain
 from do_again.service import daemon
 from receipt_fixture import PIN, ReceiptSurface, answer, terminal
 
@@ -27,6 +28,126 @@ class DurableBrowserUncertaintyTests(unittest.TestCase):
 
     def enqueue(self, rid):
         return daemon._queue_receipt(self.state, terminal(rid, self.state))
+
+    def scheduled(self):
+        agent = SimpleNamespace(stop_requested=False, branch="operator-control")
+        return daemon._drain_browser_outbox(self.repo, self.state, agent=agent)
+
+    def test_restarts_and_new_callbacks_cannot_spend_extra_launches_on_a_failed_head(self):
+        first = self.enqueue("blocked-0001")
+        retry = self.state / "browser_delivery_retry.json"
+        with (patch.object(daemon.browser_runtime, "ensure_browser_running", side_effect=BrowserError("offline")) as start,
+              patch.object(daemon.browser_runtime, "browser_status", return_value={"running": False}) as status):
+            with self.assertRaisesRegex(BrowserError, "offline"):
+                self.scheduled()
+            second = self.enqueue("another-0002")
+            self.clock.return_value = 1010
+            self.assertEqual(self.scheduled(), 0)
+            start.assert_called_once()
+            self.clock.return_value = 1015
+            with self.assertRaisesRegex(BrowserError, "offline"):
+                self.scheduled()
+            self.clock.return_value = 1045
+            with self.assertRaisesRegex(BrowserError, "owned browser"):
+                self.scheduled()
+            status.assert_called_once_with(verify_session=False)
+            self.assertEqual(start.call_count, 2)
+            self.assertEqual(json.loads(retry.read_text())["anchor"], first.stem)
+            self.surface.enter.assert_not_called()
+            status.return_value = {"running": True, "auth_required": False, "port": 9224}
+            self.clock.return_value = 1105
+            with self.assertRaises(BrowserSubmissionUncertain):
+                self.scheduled()
+            self.clock.return_value = 1225
+            self.assertEqual(self.scheduled(), 2)
+            self.assertEqual(start.call_count, 2)
+            self.surface.start.assert_not_called()
+            self.surface.enter.assert_called_once()
+        self.assertFalse(first.exists() or second.exists() or retry.exists())
+
+    def test_auth_failure_and_damaged_retry_window_cannot_trigger_new_launches(self):
+        path = self.enqueue("auth-0001")
+        with (patch.object(daemon.browser_runtime, "ensure_browser_running", side_effect=BrowserAuthRequired("expired")) as start,
+              patch.object(daemon.browser_runtime, "browser_status", return_value={"running": True, "auth_required": True})):
+            with self.assertRaises(BrowserAuthRequired):
+                self.scheduled()
+            self.clock.return_value = 1040
+            self.assertEqual(self.scheduled(), 0)
+            self.clock.return_value = 1060
+            with self.assertRaisesRegex(BrowserError, "owned browser"):
+                self.scheduled()
+            retry = self.state / "browser_delivery_retry.json"
+            value = json.loads(retry.read_text())
+            value["browser_retry"]["delay"] = False
+            daemon.atomic_json(retry, value)
+            self.clock.return_value = 1400
+            with self.assertRaisesRegex(BrowserError, "retry window"):
+                self.scheduled()
+            start.assert_called_once()
+        self.assertTrue(path.exists())
+        self.surface.enter.assert_not_called()
+
+    def test_failed_tab_open_is_shared_with_wakes_and_never_repeated(self):
+        self.enqueue("missing-0001")
+        self.surface.find.return_value = None
+        with patch.object(daemon.cdp, "create_target", side_effect=BrowserError("lost reply")) as create:
+            with self.assertRaisesRegex(BrowserError, "lost reply"):
+                self.drain()
+            with self.assertRaisesRegex(BrowserError, "previous target"):
+                daemon.wakes.reserve_target(self.state, str(self.repo.resolve()), "test", self.surface.url)
+            with self.assertRaisesRegex(BrowserError, "previous target"):
+                self.drain()
+            self.surface.find.return_value = self.surface.target
+            self.uncertain()
+            create.assert_called_once()
+        self.surface.enter.assert_called_once()
+
+    def test_epoch_change_after_reservation_prevents_enter_and_later_probe(self):
+        path = self.enqueue("paused-0001")
+        def observe(*args, **kwargs):
+            if self.pending():
+                self.surface.admission.return_value["epoch"] = 3
+            return self.surface.compose(*args, **kwargs)
+
+        self.surface.composer.side_effect = observe
+        with self.assertRaisesRegex(BrowserError, "authority changed"):
+            self.drain()
+        self.assertTrue(self.pending())
+        self.clock.return_value = 1400
+        self.uncertain()
+        self.surface.enter.assert_not_called()
+        self.assertTrue(path.exists())
+        self.assertNotIn("ack_probe_token", self.pending())
+
+    def test_goal_change_during_read_only_probe_prevents_its_enter(self):
+        self.enqueue("stale-probe")
+        self.uncertain()
+        self.clock.return_value = 1400
+        self.surface.reply = False
+        def observe(*args, **kwargs):
+            if self.pending().get("ack_probe"):
+                self.surface.admission.return_value["goal_revision"] = "replacement"
+            return self.surface.compose(*args, **kwargs)
+
+        self.surface.composer.side_effect = observe
+        self.uncertain()
+        self.assertIn("ack_probe", self.pending())
+        self.uncertain()
+        self.surface.enter.assert_called_once()
+
+    def test_interrupted_probe_preparation_stays_local(self):
+        self.enqueue("partial-probe")
+        self.uncertain()
+        self.clock.return_value = 1400
+        interrupted = self.pending() | {"ack_probe_token": "b" * 32, "ack_probe_phase": "uncertain"}
+        daemon.atomic_json(daemon._uncertain_delivery_path(self.state), interrupted)
+        self.surface.start.reset_mock()
+        self.surface.find.reset_mock()
+        self.uncertain()
+        self.assertEqual(self.pending(), interrupted)
+        self.surface.start.assert_not_called()
+        self.surface.find.assert_not_called()
+        self.surface.enter.assert_called_once()
 
     def test_changed_local_ledger_prevents_gesture_or_acceptance(self):
         path = self.enqueue("bound-ledger")

@@ -60,7 +60,7 @@ class RolloverControlTests(unittest.TestCase):
                      state_dir=state, remote="origin", stop_requested=False)
         agent.synced_control_head.return_value = None
         with (
-            patch.object(daemon.admission, "require_active"), patch.object(daemon, "activate_project"),
+            patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}), patch.object(daemon, "activate_project"),
             patch.object(daemon, "ensure_browser_running"),
             patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
@@ -107,7 +107,7 @@ class RolloverControlTests(unittest.TestCase):
 class HandoffRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(browser.handoff, "rollover_head", return_value="a"*40))
-        self.enterContext(patch.object(daemon.admission, "require_active"))
+        self.enterContext(patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

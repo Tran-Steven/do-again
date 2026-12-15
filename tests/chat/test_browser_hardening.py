@@ -487,7 +487,7 @@ class BrowserHardeningTests(unittest.TestCase):
     def test_missing_chat_does_not_drop_durable_receipt(self):
         state = self.root / "state"
         path = daemon._queue_receipt(state, terminal("req-missing", state))
-        with patch.object(daemon, "ensure_browser_running"), patch.object(daemon.admission, "require_active"):
+        with patch.object(daemon, "ensure_browser_running"), patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}):
             with self.assertRaises(browser.BrowserError):
                 daemon._drain_browser_outbox(self.repo, state)
         self.assertTrue(path.exists())

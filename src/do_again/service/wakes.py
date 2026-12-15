@@ -4,11 +4,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import math
+import time
 from pathlib import Path
 from typing import Callable, Iterator
 
 from ..browser import runtime
-from ..browser.dispatch import check_destination, verified_chat_route
+from ..browser.dispatch import check_destination, verified_dispatch as verified_turn
 from ..browser.errors import BrowserError
 from ..core.agent import Agent
 from ..core.control import (
@@ -18,6 +19,51 @@ from ..core.control import (
 from ..core.persistence import reserve_bytes
 from ..core.schema import OperatorError, REQUEST_ID_RE, atomic_json, canonical_json, request_fingerprint
 from ..supervisor.admission import require_active
+
+
+def deferred(value: dict, kind: str, key: str, now: float) -> bool:
+    pending = value.get(kind)
+    if kind not in value:
+        return False
+    if (not isinstance(pending, dict) or not isinstance(pending.get("key"), str)
+            or not isinstance(pending.get("state"), str) or type(pending.get("waiting")) is not bool
+            or any(type(pending.get(field)) not in (float, int) or not math.isfinite(pending[field])
+                   for field in ("checked_at", "deadline", "delay", "retry_at"))
+            or not 0 < pending["delay"] <= 300 or pending["retry_at"] < pending["checked_at"]):
+        raise BrowserError("unverified retry window")
+    if pending["key"] != key:
+        value.pop(kind)
+        return False
+    if pending["checked_at"] <= now < min(pending["retry_at"], pending["checked_at"] + 300):
+        value["state"] = pending["state"]
+        return True
+    return False
+
+
+def postpone(value: dict, kind: str, key: str, now: float, recovery: int, *, waiting=False, first=30) -> None:
+    """A retry window can delay work but never authorize it."""
+    last = value.get(kind, {})
+    if last.get("waiting") != waiting:
+        last = {}
+    deadline = last.get("deadline", now + recovery)
+    delay = min(120 if waiting else 300, 2 * last.get("delay", first / 2))
+    next_probe = now + delay
+    if waiting:
+        state = "waiting_for_ci"
+    elif now >= deadline or now < last.get("checked_at", now):
+        state = "stalled_browser" if kind == "browser_retry" else "stalled_ci_probe"
+    else:
+        state = "recovering" if kind == "browser_retry" else "blocked"
+        next_probe = min(next_probe, deadline)
+    value["state"] = state
+    value[kind] = dict(key=key, checked_at=now, deadline=deadline, delay=delay,
+                       retry_at=next_probe, waiting=waiting, state=state)
+
+
+def passive(value: dict, now: float, *, first=30) -> bool:
+    prior = value.get("browser_retry")
+    return bool(prior and (prior["delay"] > first or not prior["checked_at"] <= now < prior["deadline"]
+                           or value.get("browser_probe_error") == "BrowserAuthRequired"))
 
 
 def _reserved_at(row: dict) -> float:
@@ -106,19 +152,34 @@ def _revision(control: Path, state: Path) -> str | None:
     })
 
 
+def generation(status: dict) -> tuple[str, int]:
+    revision = status.get("goal_revision") if isinstance(status, dict) else None
+    if (not isinstance(revision, str) or not revision.strip()
+            or type(status.get("epoch")) is not int or status["epoch"] < 1):
+        raise BrowserError("missing accepted goal or operator epoch")
+    return revision, status["epoch"]
+
+
+def reserve_target(state: Path, project: str, revision: str, url: str) -> None:
+    key = request_fingerprint([project, revision, url])
+    try:
+        reserve_bytes(state / "target-open" / (key + ".json"),
+                      canonical_json({"opened_for": key, "reserved_at": time.time()}))
+    except FileExistsError:
+        raise BrowserError("reconcile the previous target opening") from None
+
+
 def authority(repo: Path) -> dict:
     status = require_active(repo, timeout=3.0)
-    revision = status.get("goal_revision")
-    if (not isinstance(revision, str) or not revision.strip()
-            or type(status.get("epoch")) is not int or status["epoch"] < 1
-            or status.get("unresolved_executions") != []):
+    revision, epoch = generation(status)
+    if status.get("unresolved_executions") != []:
         raise BrowserError("wake requires an accepted goal and settled execution authority")
     record = runtime.project_record(repo)
     chat = record.get("chat_url")
     if not isinstance(chat, str) or not runtime._chat_id(chat):
         raise BrowserError("wake requires a bound conversation")
     return {
-        "project": str(repo.resolve()), "goal_revision": revision, "epoch": status["epoch"],
+        "project": str(repo.resolve()), "goal_revision": revision, "epoch": epoch,
         "authority_sha256": request_fingerprint(status),
         "branch": record.get("control_branch", "operator-control"),
         "chat_url": chat, "route": runtime.project_route(repo),
@@ -163,10 +224,8 @@ def marker_for(identity: dict) -> str:
 
 def verified_dispatch(row: dict, proof: dict) -> bool:
     binding = row["binding"]
-    if (not verified_chat_route(proof, binding["route"])
-            or type(proof.get("prior_matches")) is not int or proof["prior_matches"] != 0
-            or not isinstance(row.get("prompt_sha256"), str) or len(row["prompt_sha256"]) != 64
-            or proof.get("prompt_sha256") != row["prompt_sha256"]
+    digest = row.get("prompt_sha256")
+    if (not isinstance(digest, str) or len(digest) != 64 or not verified_turn(proof, binding["route"], digest)
             or not isinstance(proof.get("chat_url"), str)):
         return False
     try:

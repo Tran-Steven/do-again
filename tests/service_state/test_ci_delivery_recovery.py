@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from do_again.service import liveness
+from receipt_fixture import planning_turn
 
 
 TERMINAL = {
@@ -280,6 +281,24 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         self.assertEqual(self.tick(), "ci_delivery_uncertain")
         send.assert_not_called()
 
+    def test_epoch_change_after_dispatch_proof_prevents_final_press(self):
+        send, _ = self.mocks()
+        gestures = []
+
+        def compose(target, text, *, before_dispatch, before_press, evidence, expected_chat_url, **kwargs):
+            evidence.update(planning_turn(expected_chat_url, text)["dispatch"])
+            before_dispatch()
+            self.admission.return_value["epoch"] += 1
+            if before_press() is True:
+                gestures.append(1)
+
+        send.side_effect = compose
+        with self.assertRaisesRegex(liveness.browser.BrowserError, "changed before wake"):
+            self.tick()
+        self.assertEqual(gestures, [])
+        self.assertEqual(self.tick(), "ci_delivery_uncertain")
+        send.assert_called_once()
+
     def test_pause_after_reservation_but_before_gesture(self):
         send, _ = self.mocks()
         gestures = []
@@ -311,10 +330,7 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         gestures = []
 
         def fake(target, text, *, before_dispatch, evidence, expected_chat_url, required_route, **kwargs):
-            import hashlib
-            evidence.update(chat_url=expected_chat_url, required_route=required_route, prior_matches=0,
-                            observed_route={"surface": "Chat", "model": "GPT-6.2", "effort": "High"},
-                            prompt_sha256=hashlib.sha256(text.encode()).hexdigest())
+            evidence.update(planning_turn(expected_chat_url, text, required=required_route)["dispatch"])
             before_dispatch()
             gestures.append(1)
             with self.assertRaisesRegex(liveness.browser.BrowserError, "repeated"):

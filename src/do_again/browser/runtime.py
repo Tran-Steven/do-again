@@ -1890,17 +1890,32 @@ def stop_if_unused() -> bool:
     return True
 
 
+def running_port() -> int | None:
+    """Observe the owned browser without starting, switching or closing it."""
+    status = browser_status(verify_session=False)
+    if status.get("running") is not True or status.get("auth_required") is not False:
+        return None
+    port = status.get("port")
+    if type(port) is not int or not 0 < port < 65536:
+        raise BrowserError("missing owned browser port")
+    return port
+
+
 @_project_operation
 def notify_receipts(
     repo: Path,
     receipts: list[dict[str, Any]],
     *,
     before_dispatch: Callable[[str], None] | None = None,
+    before_open: Callable[[str], None] | None = None,
+    before_press: Callable[[], bool] | None = None,
+    reuse_only: bool = False,
     evidence: dict | None = None,
     reservation_id: str | None = None,
     poll_head: handoff.PollHead | None = None,
 ) -> dict[str, Any]:
     return _notify(repo, receipts, single=False, before_dispatch=before_dispatch,
+                   before_open=before_open, before_press=before_press, reuse_only=reuse_only,
                    evidence=evidence, reservation_id=reservation_id, poll_head=poll_head)
 
 
@@ -1911,6 +1926,8 @@ def notify_receipt(repo: Path, receipt: dict[str, Any]) -> dict[str, Any]:
 
 def _notify(repo: Path, receipts: list[dict], *, single: bool,
             before_dispatch: Callable[[str], None] | None = None,
+            before_open: Callable[[str], None] | None = None, reuse_only: bool = False,
+            before_press: Callable[[], bool] | None = None,
             evidence: dict | None = None, reservation_id: str | None = None,
             poll_head: handoff.PollHead | None = None) -> dict:
     if not receipts:
@@ -1924,14 +1941,22 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
     if reservation_id is None:
         marker, message = compatibility(receipts, control_branch, single=single)
     else:
-        if before_dispatch is None or evidence is None:
+        if before_dispatch is None or before_press is None or evidence is None:
             raise BrowserSubmissionUncertain("missing durable receipt reservation")
         marker = marker_for([row["request_id"] for row in receipts])
         message, _ = challenge(receipts, control_branch, reservation_id, "notification")
-    status = ensure_browser_running(verify_auth=True)
-    port = int(status["port"])
+    port = running_port() if reuse_only else int(ensure_browser_running(verify_auth=True)["port"])
+    if port is None:
+        raise BrowserError("waiting for the owned browser to recover")
     target = _find_chatgpt_target(port, chat_url)
     if target is None:
+        if reuse_only:
+            raise BrowserError("waiting for the bound conversation")
+        if reservation_id is not None:
+            if before_open is None:
+                raise BrowserError("opening a receipt target needs a durable reservation")
+            check_project_target(repo, chat_url, route)
+            before_open(chat_url)
         target = cdp.create_target(port, chat_url, background=True)
     reserved = False
 
@@ -1953,7 +1978,7 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
         return send_message(
             target, message, timeout=180.0, wait_for_response=False,
             expected_chat_url=record["chat_url"], required_route=route,
-            before_dispatch=record_dispatch, evidence=evidence,
+            before_dispatch=record_dispatch, before_press=before_press, evidence=evidence,
             verify_reservation=reservation_id is not None,
         )
 

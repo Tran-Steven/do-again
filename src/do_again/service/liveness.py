@@ -417,54 +417,17 @@ def _idle_history(fence: wakes.Fence, value: dict, goal: dict, now: float) -> tu
     return reservation, prior
 
 
-def _deferred(value: dict, kind: str, key: str, now: float) -> bool:
-    pending = value.get(kind)
-    if not pending or pending["key"] != key:
-        value.pop(kind, None)
-        return False
-    if pending["checked_at"] <= now < min(pending["retry_at"], pending["checked_at"] + 300):
-        value["state"] = pending["state"]
-        return True
-    return False
-
-
-def _postpone(value: dict, kind: str, key: str, now: float, recovery: int, *, waiting=False) -> None:
-    """Back off read-only probes. A cached observation can delay work but never authorize it."""
-    last = value.get(kind, {})
-    if last.get("waiting") != waiting:
-        last = {}
-    deadline = last.get("deadline", now + recovery)
-    delay = min(120 if waiting else 300, 2 * last.get("delay", 15))
-    next_probe = now + delay
-    if waiting:
-        state = "waiting_for_ci"
-    elif now >= deadline or now < last.get("checked_at", now):
-        state = "stalled_browser" if kind == "browser_retry" else "stalled_ci_probe"
-    else:
-        state = "recovering" if kind == "browser_retry" else "blocked"
-        next_probe = min(next_probe, deadline)
-    value["state"] = state
-    value[kind] = dict(key=key, checked_at=now, deadline=deadline, delay=delay,
-                       retry_at=next_probe, waiting=waiting, state=state)
-
-
 def _target(fence: wakes.Fence, *, create: bool):
     if create:
-        status = browser.ensure_browser_running(verify_auth=True)
+        port = int(browser.ensure_browser_running(verify_auth=True)["port"])
     else:
-        status = browser.browser_status(verify_session=False)
-        if status.get("running") is not True or status.get("auth_required") is not False:
+        port = browser.running_port()
+        if port is None:
             return None
-    port = int(status["port"])
     url = fence.binding["chat_url"]
     target = browser._find_chatgpt_target(port, url)
     if target is None and create:
-        key = request_fingerprint([fence.binding["project"], fence.binding["goal_revision"], url])
-        path = fence.state / "target-open" / (key + ".json")
-        try:
-            fence.guard(lambda: reserve_bytes(path, canonical_json({"opened_for": key, "reserved_at": time.time()})))
-        except FileExistsError:
-            raise browser.BrowserError("reconcile the previous target opening") from None
+        fence.guard(lambda: wakes.reserve_target(fence.state, fence.binding["project"], fence.binding["goal_revision"], url))
         target = cdp.create_target(port, url, background=True)
         target, _ = browser.wait_for_authenticated(port, target=target, chat_url=url, timeout=30.0)
     return target
@@ -497,13 +460,11 @@ def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
     value.pop("full_conversation", None)
     value.pop("recheck_context_at", None)
     key = request_fingerprint([destination, fence.binding["goal_revision"], fence.binding["route"]])
-    if _deferred(value, "browser_retry", key, now):
+    if wakes.deferred(value, "browser_retry", key, now):
         return None
     fence.guard(lambda: None)
     try:
-        prior = value.get("browser_retry")
-        passive = bool(prior and (prior["delay"] > 30 or not prior["checked_at"] <= now < prior["deadline"]
-                                  or value.get("browser_probe_error") == "BrowserAuthRequired"))
+        passive = wakes.passive(value, now)
         target = _target(fence, create=not passive)
         if passive:
             probe = browser._prompt_probe(target) if target else {}
@@ -523,7 +484,7 @@ def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
         full = not snapshot["busy"] and browser._context_limit_warning(target)
     except (browser.BrowserError, TimeoutError, OSError) as exc:
         value["browser_probe_error"] = type(exc).__name__
-        _postpone(value, "browser_retry", key, time.time(), config["recovery_seconds"])
+        wakes.postpone(value, "browser_retry", key, time.time(), config["recovery_seconds"])
         return None
     value.pop("browser_probe_error", None)
     value.pop("browser_retry", None)
@@ -568,9 +529,17 @@ def _send(fence: wakes.Fence, value: dict, delivery: wakes.Reservation, target, 
         row = delivery.update(row, dispatch=dict(proof))
         atomic_json(path, value)
 
+    def before_press() -> bool:
+        def confirm() -> None:
+            if delivery.read() != row or row.get("dispatch") != proof or not wakes.verified_dispatch(row, proof):
+                raise browser.BrowserError("wake reservation changed before submission")
+
+        fence.guard(confirm)
+        return True
+
     try:
         browser.send_message(target, prompt, wait_for_response=False, expected_chat_url=fence.binding["chat_url"],
-                             required_route=fence.binding["route"], evidence=proof,
+                             required_route=fence.binding["route"], evidence=proof, before_press=before_press,
                              before_dispatch=lambda: fence.guard(record_dispatch), verify_reservation=True)
     except Exception as exc:
         value[error] = type(exc).__name__
@@ -613,7 +582,7 @@ def _ci_tick(fence: wakes.Fence, goal: dict, value: dict, config: dict) -> None:
         return
 
     probe_key = request_fingerprint([delivery.identity, ci["head_sha"]])
-    if prior is None and _deferred(value, "ci_retry", probe_key, time.time()):
+    if prior is None and wakes.deferred(value, "ci_retry", probe_key, time.time()):
         return
     probe = _github_actions_run(ci)
     now = time.time()
@@ -629,11 +598,11 @@ def _ci_tick(fence: wakes.Fence, goal: dict, value: dict, config: dict) -> None:
         _observe(fence, value, delivery, prior)
         return
     if probe.get("state") == "waiting":
-        _postpone(value, "ci_retry", probe_key, now, config["recovery_seconds"], waiting=True)
+        wakes.postpone(value, "ci_retry", probe_key, now, config["recovery_seconds"], waiting=True)
         return
     if probe.get("state") in ("unavailable", "invalid", "mismatch"):
         value["ci_error"] = probe.get("error") or "Unmatched CI result"
-        _postpone(value, "ci_retry", probe_key, now, config["recovery_seconds"])
+        wakes.postpone(value, "ci_retry", probe_key, now, config["recovery_seconds"])
         return
     value.pop("ci_retry", None)
     if (probe.get("state") != "terminal" or probe.get("status") != "completed"

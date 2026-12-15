@@ -20,7 +20,7 @@ from do_again.service.daemon import (
 
 class BrowserOutboxTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch("do_again.service.daemon.admission.require_active"))
+        self.enterContext(patch("do_again.service.daemon.admission.require_active", return_value={"goal_revision": "test", "epoch": 1}))
 
     def test_queue_receipt_is_durable_and_idempotent_by_request_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

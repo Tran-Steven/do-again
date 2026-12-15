@@ -93,7 +93,7 @@ class ControllerTimeoutTests(unittest.TestCase):
             repo.mkdir()
             queued = daemon._queue_receipt(state, terminal("uncertain-1", state))
             with (
-                patch.object(daemon.admission, "require_active"),
+                patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}),
                 patch.object(daemon, "activate_project"),
                 patch.object(daemon, "ensure_browser_running"),
                 patch.object(daemon, "notify_receipts", side_effect=BrowserSubmissionUncertain("uncertain")),
