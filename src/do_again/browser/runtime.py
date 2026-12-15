@@ -1179,7 +1179,13 @@ def queue_verified_archives(
     *,
     candidate_ids: list[str] | None = None,
     apply: bool = False,
+    predecessor_sha256: str | None = None,
 ) -> dict[str, Any]:
+    if predecessor_sha256 is not None and (
+        not isinstance(predecessor_sha256, str) or not re.fullmatch("[0-9a-f]{64}", predecessor_sha256)
+        or not candidate_ids or len(candidate_ids) != 1
+    ):
+        raise BrowserError("a predecessor fingerprint requires a single archive target")
     inventory = chat_cleanup_inventory(repo, candidate_ids=candidate_ids)
     eligible = [row for row in inventory["candidates"] if row.get("eligible")]
     queue = archive_queue_status(repo)
@@ -1192,6 +1198,10 @@ def queue_verified_archives(
             chat_id = str(row["chat_id"])
             prior = existing.get(chat_id)
             if prior and prior.get("state") not in {"blocked_active", "blocked_unowned"}:
+                if (predecessor_sha256 is not None and prior.get("state") in {"pending", "retry"}
+                        and "predecessor_sha256" not in prior):
+                    prior["predecessor_sha256"] = predecessor_sha256
+                    queued.append(chat_id)
                 continue
             item = {
                 "chat_id": chat_id,
@@ -1202,6 +1212,10 @@ def queue_verified_archives(
                 "queued_utc": _utc_now(),
                 "last_error": None,
             }
+            if prior and "predecessor_sha256" in prior:
+                item["predecessor_sha256"] = prior["predecessor_sha256"]
+            elif predecessor_sha256 is not None:
+                item["predecessor_sha256"] = predecessor_sha256
             if prior:
                 items[items.index(prior)] = item
             else:
@@ -1340,6 +1354,22 @@ def verify_candidate_chat(
     }
 
 
+class _PredecessorChanged(BrowserError):
+    pass
+
+
+def _verify_archive_activity(port: int, helper: cdp.Target, item: dict) -> None:
+    try:
+        tabs = [tab for tab in cdp.targets(port)
+                if tab.id != helper.id and _chat_id(tab.url) == item["chat_id"]]
+        if (len(tabs) == 1
+                and _predecessor_fingerprint(tabs[0], item["chat_url"]) == item["predecessor_sha256"]):
+            return
+    except Exception as exc:
+        raise _PredecessorChanged("cannot verify predecessor activity") from exc
+    raise _PredecessorChanged("predecessor tab or conversation changed")
+
+
 @_project_operation
 def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None) -> dict[str, Any]:
     repo = repo.resolve()
@@ -1378,11 +1408,13 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
               or row["archive_state"] != "active"):
             item.update(state="blocked_changed", last_error="archive target does not match active ownership")
         else:
-            def recheck():
+            def recheck(*, before_click=True):
                 _check_transitions(repo)
                 if (identity in _all_bound_chat_ids() or _transition_record(registry_path) != registry
                         or request_fingerprint(archive_queue_status(repo)) != saved):
                     raise BrowserError("archive binding or reservation changed")
+                if before_click and "predecessor_sha256" in item:
+                    _verify_archive_activity(port, live, item)
 
             target = None
             try:
@@ -1402,9 +1434,11 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
                 if _archive_chat_via_ui(live, recheck=recheck) != "archive_confirmed":
                     raise BrowserSubmissionUncertain("archive click was not independently confirmed")
                 try:
-                    recheck()
+                    recheck(before_click=False)
                 except BrowserError as exc:
                     raise BrowserSubmissionUncertain("archive evidence changed after the click") from exc
+            except _PredecessorChanged as exc:
+                item.update(state="blocked_changed", last_error=str(exc))
             except BrowserSubmissionUncertain:
                 item.update(state="archive_uncertain", last_error="inspect the original archive action before retrying")
             except BrowserError as exc:
@@ -1598,6 +1632,15 @@ def _check_predecessor(target, previous):
     check_destination(previous, state.get("url"))
     if state.get("busy") is not False or state.get("empty") is not True:
         raise BrowserError("rollover requires an idle predecessor with no draft")
+    return state
+
+
+def _predecessor_fingerprint(target, previous):
+    state = _check_predecessor(target, previous)
+    users, last = state.get("users"), state.get("last_user_id")
+    if type(users) is not int or users < 1 or not valid_turn_id(last) or not target.id:
+        raise BrowserError("predecessor turn identity unavailable")
+    return request_fingerprint(dict(tab=target.id, users=users, last_user_id=last, chat_id=_chat_id(previous)))
 
 
 def _retire_predecessor(repo, transaction, port, old_target, target):
@@ -1611,8 +1654,8 @@ def _retire_predecessor(repo, transaction, port, old_target, target):
         elif previous_id in _all_bound_chat_ids():
             transaction["archive_state"] = "blocked_active"
         elif old_target is not None and old_target.id != target.id:
-            _check_predecessor(old_target, previous)
-            queue_verified_archives(repo, candidate_ids=[previous_id], apply=True)
+            expected = _predecessor_fingerprint(old_target, previous)
+            queue_verified_archives(repo, candidate_ids=[previous_id], apply=True, predecessor_sha256=expected)
             items = process_archive_queue(repo, candidate_ids=[previous_id]).get("items", [])
             archived = next((row for row in items if row.get("chat_id") == previous_id), {})
             transaction["archive_state"] = archived.get("state") or "pending"
@@ -1620,7 +1663,8 @@ def _retire_predecessor(repo, transaction, port, old_target, target):
                 transaction["archive_error"] = archived["last_error"]
             if transaction["archive_state"] == "archived" and previous_id not in _all_bound_chat_ids():
                 try:
-                    _check_predecessor(old_target, previous)
+                    if _predecessor_fingerprint(old_target, previous) != expected:
+                        raise BrowserError("predecessor changed after archiving")
                 except BrowserError:
                     transaction["archive_error"] = "preserved the original tab after an activity or destination change"
                 else:

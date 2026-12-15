@@ -617,22 +617,26 @@ class BrowserHardeningTests(unittest.TestCase):
         record = self.bind()
         browser._record_owned_chat(self.repo, self.target.url, created_reason="bootstrap")
         new = cdp.Target("new", browser.CHATGPT_URL, "", "ws://127.0.0.1/new")
+        helper = cdp.Target("helper", self.target.url, "", "offline")
+        idle = dict(url=self.target.url, busy=False, empty=True, users=3, last_user_id="prior-user")
         checkpoint = {
             "handoff_token": "fixedtoken", "project": "repo", "completed_request_ids": [],
             "pending_request_ids": [], "receipts": {}, "next_action": "continue"
         }
         with patch.object(browser, "_build_rollover_checkpoint", return_value=checkpoint), patch.object(
             browser.secrets, "token_hex", return_value="fixedtoken"
-        ), patch.object(cdp, "create_target", return_value=new), patch.object(
-            browser, "wait_for_authenticated", return_value=(new, {})
+        ), patch.object(cdp, "create_target", side_effect=[new, helper]), patch.object(
+            browser, "wait_for_authenticated", side_effect=[(new, {}), (helper, {})]
         ), patch.object(
             browser, "send_message",
             side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixedtoken")
         ), patch.object(
-            browser, "_composer_state", return_value=dict(url=self.target.url, busy=False, empty=True)
+            browser, "_composer_state", return_value=idle
         ), patch.object(
-            browser, "process_archive_queue", return_value={"items": [{"chat_id": "project", "state": "archived"}]}
-        ) as process, patch.object(cdp, "close_target") as close:
+            browser, "ensure_browser_running", return_value={"port": 9223}
+        ), patch.object(cdp, "targets", return_value=[self.target, helper]), patch.object(
+            cdp, "evaluate", side_effect=["opened_menu", "archive_confirmed"]
+        ) as actions, patch.object(browser.archive, "time"), patch.object(cdp, "close_target") as close:
             _, updated = browser._rollover_project_chat(
                 self.repo, record, port=9223, old_target=self.target
             )
@@ -640,8 +644,11 @@ class BrowserHardeningTests(unittest.TestCase):
         tx = browser._read_json(browser._rollover_transaction_path(self.repo))
         self.assertEqual(tx["state"], "bound")
         self.assertEqual(tx["archive_state"], "archived")
-        process.assert_called_once_with(self.repo, candidate_ids=["project"])
-        close.assert_called_once_with(9223, "project")
+        self.assertEqual([call.args[0] for call in actions.call_args_list], [helper, helper])
+        item, = browser.archive_queue_status(self.repo)["items"]
+        self.assertRegex(item["predecessor_sha256"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("prior-user", json.dumps(item))
+        self.assertEqual([call.args for call in close.call_args_list], [(9223, "helper"), (9223, "project")])
         registry = browser._read_json(browser._owned_chat_registry_path(self.repo))
         successor = next(row for row in registry["chats"] if row["chat_id"] == "new")
         self.assertEqual(successor["handoff_token"], "fixedtoken")
@@ -762,7 +769,9 @@ class BrowserHardeningTests(unittest.TestCase):
             browser, "send_message",
             side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixedtoken")
         ), patch.object(
-            browser, "_composer_state", return_value=dict(url=self.target.url, busy=False, empty=True)
+            browser, "_composer_state", return_value=dict(
+                url=self.target.url, busy=False, empty=True, users=3, last_user_id="prior-user"
+            )
         ), patch.object(browser, "queue_verified_archives"), patch.object(
             browser, "process_archive_queue", side_effect=browser.BrowserError("archive ui changed")
         ), patch.object(cdp, "close_target"):
@@ -998,6 +1007,51 @@ class BrowserHardeningTests(unittest.TestCase):
         url = "https://chatgpt.com/c/" + identity
         browser._record_owned_chat(self.repo, url, created_reason="rollover")
         return cdp.Target(identity, url, "", "offline")
+
+    def test_queued_rollover_rechecks_predecessor_at_click_and_holds_drift_across_retry(self):
+        self.bind()
+        for change in ("draft", "busy", "turn", "missing", "replacement", "duplicate"):
+            old = self.archive_tab(change)
+            helper = cdp.Target("helper", old.url, "", "offline")
+            extra = cdp.Target("other", old.url, "", "offline")
+            tabs = [old, helper]
+            idle = dict(url=old.url, busy=False, empty=True, users=3, last_user_id="prior-user")
+
+            def after_menu_opens(delay):
+                if change == "missing":
+                    tabs.remove(old)
+                elif change == "replacement":
+                    tabs[0] = extra
+                elif change == "duplicate":
+                    tabs.append(extra)
+                else:
+                    idle.update({"draft": {"empty": False}, "busy": {"busy": True},
+                                 "turn": {"last_user_id": "different-user"}}[change])
+
+            with (
+                self.subTest(change=change),
+                patch.object(browser, "_composer_state", return_value=idle),
+                patch.object(browser, "ensure_browser_running", return_value={"port": 9223}),
+                patch.object(cdp, "create_target", return_value=helper),
+                patch.object(browser, "wait_for_authenticated", return_value=(helper, {})),
+                patch.object(cdp, "targets", return_value=tabs),
+                patch.object(browser.archive, "time") as clock,
+                patch.object(cdp, "evaluate", side_effect=["opened_menu", "archive_confirmed"]) as actions,
+                patch.object(cdp, "close_target") as close,
+            ):
+                clock.sleep.side_effect = after_menu_opens
+                scope = {"candidate_ids": [old.id]}
+                browser.queue_verified_archives(self.repo, apply=True, **scope)
+                browser.queue_verified_archives(
+                    self.repo, apply=True, predecessor_sha256=browser._predecessor_fingerprint(old, old.url), **scope
+                )
+                for _ in range(2):
+                    browser.queue_verified_archives(self.repo, apply=True, **scope)
+                    item = browser.process_archive_queue(self.repo, **scope)["items"][-1]
+                    self.assertEqual(item["state"], "blocked_changed")
+                actions.assert_called_once()
+                self.assertIn(browser.archive._OPEN, actions.call_args.args[1])
+                close.assert_called_once_with(9223, helper.id)
 
     def test_scoped_archive_skips_all_other_chats_and_holds_a_lost_click(self):
         self.bind()
