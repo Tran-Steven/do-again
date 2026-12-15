@@ -660,6 +660,8 @@ def main(argv: list[str] | None = None) -> int:
         return canary.run(args, layout)
     if canary.reserved(state_dir) or (isinstance(layout.state_dir, Path) and canary.reserved(layout.state_dir)):
         return 2
+    if layout.embedded_chat:
+        raise OperatorError("embedded Chat projects cannot run an ordinary daemon")
     if not layout.browser_enabled:
         return _serve(args, layout, state_dir)
     if (Path(args.control_worktree).resolve() != layout.control_worktree or state_dir != layout.state_dir

@@ -270,6 +270,8 @@ def verify_project(path: str = ".", *, timeout_seconds: float = 90.0) -> int:
     try:
         repo = find_repo(path)
         layout = runtime_layout(repo)
+        if layout.embedded_chat:
+            raise ServiceError("embedded Chat cannot send an ordinary verification")
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ServiceError("verification timeout must be finite and positive")
         root = layout.state_dir / "verification"
@@ -543,6 +545,8 @@ def retry_request(request_id: str, path: str = ".") -> int:
         if not REQUEST_ID_RE.fullmatch(request_id):
             raise ServiceError("invalid request id")
         layout = runtime_layout(find_repo(path))
+        if layout.embedded_chat:
+            raise ServiceError("embedded Chat cannot publish an ordinary retry")
         address = _operator_address(layout)
         head, request, receipt = _retry_parent(layout, request_id, address)
         new_id = "retry-" + request_fingerprint({"retry_parent": request_id})[:32]

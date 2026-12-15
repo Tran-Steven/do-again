@@ -51,6 +51,7 @@ from .service.runtime import (
     browser_lease_pid,
     find_repo,
     install_service,
+    require_ordinary_project,
     run_foreground,
     runtime_layout,
     service_status,
@@ -80,7 +81,13 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
         checks["repo"] = False
         actions.append(f"project: {exc}")
 
-    if layout is not None:
+    if layout is not None and layout.embedded_chat:
+        print("delivery_role=embedded_chat")
+        print("embedded_admission=not_checked")
+        if fix:
+            checks["ordinary_repairs"] = False
+            actions.append("Ordinary service repairs are disabled for embedded Chat projects.")
+    elif layout is not None:
         service: dict[str, object] = {}
         try:
             service = service_status(repo)
@@ -219,6 +226,9 @@ def status(path: str = ".") -> int:
         return 1
 
     _print_service_status(value)
+    if layout.embedded_chat:
+        print("delivery_role=embedded_chat")
+        print("embedded_admission=not_checked")
     print(f"browser_enabled={layout.browser_enabled}")
     if layout.browser_enabled:
         shared = browser_status(verify_session=False)
@@ -272,6 +282,11 @@ def status(path: str = ".") -> int:
 
 def init_project(path: str) -> int:
     target = Path(path).expanduser().resolve()
+    try:
+        require_ordinary_project(target)
+    except OperatorError as exc:
+        print(f"do-again: init blocked: {exc}", file=sys.stderr)
+        return 1
     target.mkdir(parents=True, exist_ok=True)
     config = target / "do-again.toml"
     policy = target / "do-again-policy.json"
@@ -295,6 +310,7 @@ def init_project(path: str) -> int:
 
 
 def _set_browser_enabled(repo: Path, enabled: bool) -> None:
+    require_ordinary_project(repo)
     config = repo / "do-again.toml"
     text = config.read_text(encoding="utf-8")
     value = "true" if enabled else "false"
@@ -328,7 +344,8 @@ def setup_project(
             # intentionally disabled. This is a readiness check, not a
             # fallback to the unsafe legacy runner.
             admission.reject_legacy_runtime(repo)
-        init_project(str(repo))
+        if init_project(str(repo)):
+            return 1
         _set_browser_enabled(repo, browser)
         layout = runtime_layout(repo)
         remote_url = _control_address(layout)
@@ -568,7 +585,7 @@ def _service_action(action: str, path: str) -> int:
             raise ServiceError(f"unsupported service action: {action}")
         try:
             layout = runtime_layout(repo)
-            if action == "stop":
+            if action == "stop" and not layout.embedded_chat:
                 report_since = session_start(layout)
         except (ServiceError, OperatorError, ValueError, OSError) as exc:
             print(f"do-again: optional project details unavailable: {exc}", file=sys.stderr)
@@ -589,6 +606,7 @@ def _service_action(action: str, path: str) -> int:
         try:
             data = build_summary(layout, since=report_since)
             content = render_summary(data)
+            require_ordinary_project(repo)
             saved = save_summary(layout, data, content)
             print("\n" + content + f"Saved recap: {saved}")
         except (OSError, ValueError, OperatorError, ServiceError) as exc:

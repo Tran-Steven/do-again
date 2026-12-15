@@ -49,6 +49,7 @@ class RuntimeLayout:
     metadata_path: Path
     stdout_log: Path
     stderr_log: Path
+    embedded_chat: bool = False
 
 
 def _run(
@@ -118,6 +119,11 @@ def _config_policy_source(repo: Path, section: dict) -> Path | None:
     return source
 
 
+def require_ordinary_project(repo: Path) -> None:
+    if project_settings(repo).get("embedded_chat") is True:
+        raise OperatorError("ordinary project setup and automation are disabled for embedded Chat")
+
+
 def runtime_layout(repo: Path) -> RuntimeLayout:
     repo = repo.resolve()
     try:
@@ -128,11 +134,11 @@ def runtime_layout(repo: Path) -> RuntimeLayout:
     remote = section["remote"]
     policy_source = _config_policy_source(repo, section)
     return _service_identity(repo, branch=branch, remote=remote, policy_source=policy_source,
-                             browser_enabled=section["browser"])
+                             browser_enabled=section["browser"], embedded_chat=section.get("embedded_chat") is True)
 
 
 def _service_identity(repo: Path, *, branch: str = "", remote: str = "", policy_source: Path | None = None,
-                      browser_enabled: bool = False) -> RuntimeLayout:
+                      browser_enabled: bool = False, embedded_chat: bool = False) -> RuntimeLayout:
     """A missing or invalid mutable policy cannot prevent an operator stop."""
     repo = repo.resolve()
     key = hashlib.sha256(str(repo).encode("utf-8")).hexdigest()[:12]
@@ -145,6 +151,7 @@ def _service_identity(repo: Path, *, branch: str = "", remote: str = "", policy_
         remote=remote,
         policy_source=policy_source,
         browser_enabled=browser_enabled,
+        embedded_chat=embedded_chat,
         key=key,
         label=label,
         root=root,
@@ -205,6 +212,8 @@ def _control_address(layout: RuntimeLayout) -> str:
 
 def _ensure_remote_control_branch(layout: RuntimeLayout, *, create: bool = True,
                                   address: str | None = None) -> str:
+    if layout.embedded_chat:
+        raise ServiceError("embedded Chat has no ordinary control branch")
     git = ["git", "-C", str(layout.repo)]
     address = address or _control_address(layout)
     ref = f"refs/heads/{layout.branch}"
@@ -230,6 +239,8 @@ def _ensure_remote_control_branch(layout: RuntimeLayout, *, create: bool = True,
 
 
 def _ensure_control_worktree(layout: RuntimeLayout, *, head: str | None = None) -> None:
+    if layout.embedded_chat:
+        raise ServiceError("embedded Chat has no ordinary control checkout")
     control = layout.control_worktree
     created = not os.path.lexists(control)
     if created:

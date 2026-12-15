@@ -83,6 +83,55 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertIn("legacy execution disabled", errors.getvalue())
             self.assertNotIn("SETUP_CONFIGURED", output.getvalue())
 
+    def test_embedded_project_maintenance_never_materializes_a_legacy_runtime(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "private")}))
+        repo = self.make_repo(root)
+        config = repo / "do-again.toml"
+        original = b"[do_again]\nbrowser=false\nembedded_chat=true\n"
+        config.write_bytes(original)
+        layout = runtime_layout(repo)
+        status = {"installed": False, "running": False, "stopped": True}
+        output = io.StringIO()
+        with (patch.object(cli, "stop_service", return_value=status) as stop,
+              patch.object(cli, "service_status", return_value=status),
+              patch.object(cli, "setup_browser") as setup, patch.object(cli, "save_summary") as save,
+              patch.object(cli, "_ensure_remote_control_branch") as branch,
+              patch.object(commands, "_operator_address") as address, patch.object(commands, "send_message") as send,
+              redirect_stdout(output), redirect_stderr(output)):
+            self.assertEqual(cli.init_project(str(repo)), 1)
+            for browser_enabled in (False, True):
+                self.assertEqual(setup_project(str(repo), browser=browser_enabled, install_background=False), 1)
+            self.assertEqual(doctor(str(repo), fix=True), 1)
+            self.assertEqual(doctor(str(repo)), 0)
+            self.assertEqual(cli.status(str(repo)), 0)
+            self.assertEqual(verify_project(str(repo)), 1)
+            self.assertEqual(retry_request("ordinary-attempt", str(repo)), 1)
+            self.assertEqual(cli._service_action("stop", str(repo)), 0)
+            stop.assert_called_once_with(repo.resolve())
+            for operation in (branch, address, setup, save, send):
+                operation.assert_not_called()
+        self.assertIn("embedded_admission=not_checked", output.getvalue())
+        self.assertNotIn("SETUP_CONFIGURED", output.getvalue())
+        self.assertFalse(layout.root.exists())
+        self.assertFalse((repo / "do-again-policy.json").exists())
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_embedded_role_keeps_isolated_inspection_and_stop_without_another_sender(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = self.make_repo(root)
+        (repo / "do-again.toml").write_text("[do_again]\nbrowser=false\nembedded_chat=true\n")
+        with (patch("do_again.service.isolated_enrollment.run_enrolled_isolated") as run,
+              patch("do_again.service.isolated_launchd.stop_isolated_service", return_value={}) as stop,
+              patch("do_again.service.isolated_launchd.isolated_service_status", return_value={}) as status,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            for command, expected in (("isolated-run-enrolled", 1), ("isolated-stop", 0),
+                                      ("isolated-service-status", 0)):
+                self.assertEqual(cli.run_isolated(SimpleNamespace(command=command, source=repo)), expected)
+            run.assert_not_called()
+            stop.assert_called_once_with(repo)
+            status.assert_called_once_with(repo)
+
     def test_setup_no_service_is_one_command_bootstrap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self.make_repo(Path(tmp))
@@ -571,6 +620,7 @@ class CliOnboardingTests(unittest.TestCase):
             repo = self.make_repo(Path(tmp))
 
             class Layout:
+                embedded_chat = False
                 browser_enabled = False
                 state_dir = Path(tmp) / "state"
 

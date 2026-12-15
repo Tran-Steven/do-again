@@ -233,6 +233,24 @@ class ServiceRuntimeTests(unittest.TestCase):
             release.assert_called_once()
             stop.assert_called_once()
 
+    def test_embedded_role_cannot_start_a_headless_ordinary_worker_or_create_control_state(self):
+        layout, _ = self._control_setup()
+        (layout.repo / "do-again.toml").write_text("[do_again]\nbrowser=false\nembedded_chat=true\n")
+        layout = runtime_layout(layout.repo)
+        args = runtime._agent_argv(layout)[3:]
+        with (patch.object(daemon.admission, "require_active"), patch.object(daemon, "Agent") as create,
+              patch.object(runtime, "_control_address") as remote):
+            for suffix in ([], ["--once"]):
+                with self.assertRaisesRegex(OperatorError, "ordinary daemon"):
+                    daemon.main(args + suffix)
+            with self.assertRaises(ServiceError):
+                runtime._ensure_remote_control_branch(layout)
+            with self.assertRaises(ServiceError):
+                runtime._ensure_control_worktree(layout, head="a" * 40)
+            create.assert_not_called()
+            remote.assert_not_called()
+            self.assertFalse(layout.root.exists())
+
     def test_browser_monitor_rejects_alternate_control_and_state_before_starting(self):
         layout, _ = self._control_setup()
         (layout.repo / "do-again.toml").write_text("[do_again]\nbrowser=true\ncontinuous=true\n")

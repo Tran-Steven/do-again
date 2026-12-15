@@ -29,7 +29,7 @@ class LocalSessionRecapTests(unittest.TestCase):
         self.state = root / "state"
         self.state.mkdir()
         self.layout = SimpleNamespace(repo=self.repo, control_worktree=self.control,
-                                      state_dir=self.state, browser_enabled=False)
+                                      state_dir=self.state, browser_enabled=False, embedded_chat=False)
         self.now = datetime(2026, 10, 8, 5, 0, tzinfo=timezone.utc)
         self.since = self.now - timedelta(hours=2)
         self.requests = self.control / "automation/do_again/requests"
