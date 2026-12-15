@@ -292,7 +292,11 @@ class LocalSessionRecapTests(unittest.TestCase):
         self.write_request("done-local-request-01", state="succeeded")
         output = io.StringIO()
         self.layout.browser_enabled = False
-        with patch.object(cli, "find_repo", return_value=self.repo),              patch.object(cli, "runtime_layout", return_value=self.layout),              patch.object(cli, "stop_service", return_value={"running":False, "repo":str(self.repo)}) as stop,              redirect_stdout(output):
+        stopped = {"running": False, "stopped": True, "pid": None, "repo": str(self.repo)}
+        with (patch.object(cli, "find_repo", return_value=self.repo),
+              patch.object(cli, "runtime_layout", return_value=self.layout),
+              patch.object(cli, "stop_service", return_value=stopped) as stop,
+              redirect_stdout(output)):
             result = cli._service_action("stop", str(self.repo))
         self.assertEqual(result, 0)
         self.assertIn("Saved recap:", output.getvalue())
