@@ -805,6 +805,39 @@ class HandoffRecoveryTests(unittest.TestCase):
     def test_rollover_persistence_error_after_handoff_ack_preserves_uncertainty(self):
         self.assert_rollover_result_is_not_replayed("acknowledged", OSError("handoff state write failed"))
 
+    def test_recovery_requires_a_durable_binding_after_the_replace_succeeded(self):
+        record = self.bind(self.old)
+        binding = browser._project_record_path(self.repo)
+        transaction = browser._rollover_transaction_path(self.repo)
+        sync = browser.persistence.sync_directory
+        failed = []
+
+        def interrupt(directory):
+            if directory == binding.parent and browser.project_record(self.repo).get("chat_url") == self.new.url:
+                failed.append(directory)
+                raise OSError("interrupted binding directory sync")
+            sync(directory)
+
+        with patch.object(browser.persistence, "sync_directory", side_effect=interrupt):
+            with self.assertRaises(BrowserSubmissionUncertain):
+                self.simulate_rollover(record)
+            published = binding.read_bytes()
+            acknowledged = transaction.read_bytes()
+            self.assertEqual(json.loads(acknowledged)["state"], "acknowledged")
+            with self.assertRaises(BrowserSubmissionUncertain):
+                browser._check_transitions(self.repo, recover=True)
+            self.assertEqual(transaction.read_bytes(), acknowledged)
+            self.assertEqual(failed, [binding.parent, binding.parent])
+        with patch.object(browser, "send_message") as send, patch.object(cdp, "create_target") as create:
+            restored, _ = browser._check_transitions(self.repo, recover=True)
+            self.assertEqual(restored["chat_url"], self.new.url)
+            self.assertEqual(binding.read_bytes(), published)
+            settled = browser._read_json(transaction)
+            self.assertEqual((settled["state"], settled["recovered_binding"]), ("bound", True))
+            self.assertEqual(browser._check_transitions(self.repo)[0], restored)
+            send.assert_not_called()
+            create.assert_not_called()
+
 
 class DeliveryFinalizationTests(unittest.TestCase):
     def setUp(self):

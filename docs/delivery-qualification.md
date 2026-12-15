@@ -87,6 +87,8 @@ The [browser state store](../src/do_again/browser/storage.py) serializes competi
 
 Release retires the verified owner directory by rename, checks the owner again and removes only that owner's record. Transient access denials retry for up to one second during release. A terminal release error withholds verification success. Preserve any earlier submission uncertainty and reconcile its original journal before another send. The [two-worker tests](../tests/chat/test_browser_hardening.py) require one simulated Enter, matching reply observations and an empty queue even when both delivery and outbox retirement initially fail. A [separate process test](../tests/chat/test_browser_lock.py) covers contention and abrupt exit. These disconnected tests leave live browser and service behavior unqualified.
 
+If a handoff was acknowledged and the new binding was replaced but its directory sync failed, preserve the acknowledgment. [Recovery](../tests/chat/test_handoff_recovery.py) requires the same binding, transition, route and ownership proof plus a successful sync before settlement. A missing binding or changed proof stays unresolved. This path never opens a tab or sends a message.
+
 ### Archive recovery
 
 [Discovery](../src/do_again/browser/archive.py) indexes local receipt candidates in one pass. A substring or historical URL cannot authorize an archive. Verification of a historical conversation requires its original bootstrap or handoff and matching acknowledgment. A selected cleanup never widens to other owned conversations. An empty explicit selection means none.

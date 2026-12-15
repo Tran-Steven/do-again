@@ -16,6 +16,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
+from ..core import persistence
 from ..core.control import control_stat, project_settings
 from ..core.schema import OperatorError, request_fingerprint
 from ..platforms import pid_alive
@@ -1077,6 +1078,14 @@ def _check_transitions(repo: Path, *, recover: bool = False) -> tuple[dict, dict
         if phase == "acknowledged":
             if not recover:
                 raise BrowserSubmissionUncertain("pending Chat transition recovery")
+            binding = _project_record_path(repo)
+            try:
+                persistence.sync_directory(binding.parent)
+            except OSError as exc:
+                raise BrowserSubmissionUncertain("Chat binding durability remains unconfirmed") from exc
+            if (request_fingerprint(_transition_record(binding)) != request_fingerprint(record)
+                    or request_fingerprint(_transition_record(path)) != request_fingerprint(tx)):
+                raise BrowserSubmissionUncertain("Chat transition changed during recovery")
             tx.update(state="bound", recovered_binding=True, updated_utc=_utc_now(),
                       archive_state="pending" if kind == "rollover" else "not_applicable")
             _atomic_json(path, tx)
@@ -1515,7 +1524,7 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
                   checkpoint_sha256=_sha256_file(_checkpoint_path(repo, token)))
 
     stored = _transition_record(path)
-    opening = reserved = False
+    opening = reserved = binding_started = False
 
     def verify_storage():
         if request_fingerprint(_transition_record(path)) != request_fingerprint(stored):
@@ -1619,12 +1628,15 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
                            last_rollover_utc=_utc_now(), last_checkpoint_path=tx["checkpoint_path"])
         _verify_current_binding(repo, updated, tx, _bound_route(repo, updated))
         verify_storage()
+        binding_started = True
         _atomic_json(_project_record_path(repo), updated)
         if project_record(repo) != updated:
             raise BrowserSubmissionUncertain("Chat transition binding did not persist")
         persist("bound", archive_state="pending" if previous else "not_applicable")
         return replace(target, url=url), updated, tx
     except Exception as exc:
+        if binding_started:
+            raise BrowserSubmissionUncertain("verify the acknowledged Chat binding before retrying") from exc
         uncertain = isinstance(exc, BrowserSubmissionUncertain) or (reserved and tx["state"] != "failed")
         if tx["state"] not in {"failed", "bound"} and (uncertain or stored.get("state") != "bound"):
             persist("submission_uncertain" if uncertain else "failed", error_type=type(exc).__name__)
