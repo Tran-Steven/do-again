@@ -303,8 +303,10 @@ class IsolatedPlannerTests(unittest.TestCase):
         args = dict(call_id="fixture", head=self.head, source=source, command=self.task["test_command"])
         with self.assertRaisesRegex(OperatorError, "one JSON object"):
             _validate_plan('{"call_id":"fixture","status":"unknown","status":"goal_complete"}', **args)
+        original = (self.repo / "app.py").read_bytes().decode("utf-8")
+        self.assertEqual(hashlib.sha256(original.encode()).hexdigest(), self.before)
         manifest = dict(expected_head=self.head, test_command=self.task["test_command"],
-                        changes=[dict(source[0], content=(self.repo / "app.py").read_text())])
+                        changes=[dict(source[0], content=original)])
         with self.assertRaisesRegex(OperatorError, "unapproved"):
             _validate_plan(json.dumps({"call_id": "fixture", "manifest": manifest}), **args)
 
