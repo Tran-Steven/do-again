@@ -48,6 +48,16 @@ class DispatchEvidenceTests(unittest.TestCase):
         with patch.object(cdp, "targets", return_value=[self.tab]):
             self.assertEqual(runtime._find_chatgpt_target(1, self.url+"?foo=1"), self.tab)
 
+    def test_duplicate_bound_tabs_and_project_redirects_are_ambiguous(self):
+        other = cdp.Target("second-tab", self.url + "?x=1", "", "offline")
+        with patch.object(cdp, "targets", return_value=[self.tab, other]), self.assertRaises(BrowserError):
+            runtime._find_chatgpt_target(1, self.url)
+        for redirected in ("https://chatgpt.com/g/example/c/new", "https://chatgpt.com/g/../c/new",
+                           "https://chatgpt.com/c/a\nb", "https://[invalid"):
+            with self.subTest(redirected=redirected), self.assertRaises(BrowserError):
+                runtime.check_destination(runtime.CHATGPT_URL, redirected, after=True)
+        runtime.check_destination(runtime.CHATGPT_URL, "https://chatgpt.com/c/new", after=True)
+
     def test_no_typed_prompt_on_redirect_draft_or_unverified_route(self):
         for delta in [
             dict(url=self.url+"-other"), dict(empty=False), dict(surfaces=[]),
@@ -147,7 +157,7 @@ class DispatchEvidenceTests(unittest.TestCase):
         self.enter.assert_called_once()
 
     def test_guarded_unpinned_send_requires_unambiguous_controls_and_raw_idle_evidence(self):
-        before = dict(self.before, busy=False, matching_users=0)
+        before = dict(self.before, busy=False, matching_users=0, last_user_id="prior")
         ready = dict(before, empty=False, matches=True)
         callbacks = []
 
@@ -156,7 +166,7 @@ class DispatchEvidenceTests(unittest.TestCase):
             return runtime.send_message(self.tab, "test", wait_for_response=False, evidence={},
                                         before_dispatch=lambda: callbacks.append(1), verify_reservation=True)
 
-        for delta in (dict(controls=[], surfaces=[]), dict(busy=0), dict(matching_users=1),
+        for delta in (dict(controls=[], surfaces=[]), dict(busy=0), dict(matching_users=1), dict(last_user_id=None),
                       dict(matching_users=False), dict(controls=["GPT-6.2 High", "Auto"]),
                       dict(controls=["GPT-6.2 High", "Latest"]),
                       dict(controls=["GPT-6.2 High", "Model: GPT-6.3 Enterprise"])):
@@ -168,6 +178,31 @@ class DispatchEvidenceTests(unittest.TestCase):
             run(before, ready, dict(ready, busy=0))
         self.assertEqual(callbacks, [1])
         self.enter.assert_not_called()
+
+    def test_guarded_reply_requires_same_predecessor_user_and_assistant_across_samples(self):
+        before = dict(self.before, busy=False, matching_users=0, last_user_id="prior")
+        ready = dict(before, empty=False, matches=True)
+        accepted = dict(self.post, matching_users=1, last_user_id="user")
+        answer = dict(accepted, count=4, following=1, busy=False, latest="unchanged response",
+                      user_id="user", assistant_id="assistant", previous_user_id="prior")
+
+        def submit(**delta):
+            self.proof.clear()
+            self.enter.reset_mock()
+            self.evaluate.side_effect = [before, ready, ready, accepted, answer, dict(answer, **delta)]
+            return runtime.send_message(self.tab, "test", expected_chat_url=self.url, required_route=self.pin,
+                                        evidence=self.proof, before_dispatch=lambda: None, verify_reservation=True)
+
+        for delta in (dict(user_id="swapped"), dict(assistant_id="swapped"), dict(previous_user_id="other"),
+                      dict(assistant_id="user"), dict(user_id="prior"), dict(matching_users=2),
+                      dict(matching_users=True), dict(assistant_id=None)):
+            with self.subTest(delta=delta), self.assertRaises(BrowserSubmissionUncertain):
+                submit(**delta)
+            self.enter.assert_called_once()
+            self.assertNotIn("reply_sha256", self.proof)
+        self.assertEqual(submit()["response"], "unchanged response")
+        self.enter.assert_called_once()
+        self.assertIn("reply_sha256", self.proof)
 
     def test_first_activation_checks_route_bytes_against_head_without_a_prior_record(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}):

@@ -9,7 +9,7 @@ import re
 import time
 
 from ..browser import runtime
-from ..browser.dispatch import verified_chat_route
+from ..browser.dispatch import reply_turn, valid_turn_id, verified_chat_route
 from ..browser.errors import BrowserError, BrowserSubmissionUncertain
 from ..browser.notifications import challenge, marker_for
 from ..core.schema import request_fingerprint
@@ -17,10 +17,6 @@ from ..core.schema import request_fingerprint
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
-
-
-def _id(value: object) -> bool:
-    return isinstance(value, str) and re.fullmatch("[A-Za-z0-9_-]{1,160}", value) is not None
 
 
 def _binding(repo: Path, chat_url: str) -> tuple[str, dict | None]:
@@ -42,8 +38,8 @@ def reservation(repo: Path, receipts: list[dict], token: str, mode: str, chat_ur
     assistants = proof.get("prior_assistant_turns")
     if (type(first_seen) not in (int, float) or not math.isfinite(first_seen) or first_seen <= 0
             or type(prior) is not int or prior < 0 or type(assistants) is not int or assistants < 0
-            or not _id(proof.get("target_id"))
-            or (prior > 0 and not _id(proof.get("prior_user_id")))
+            or not valid_turn_id(proof.get("target_id"))
+            or (prior > 0 and not valid_turn_id(proof.get("prior_user_id")))
             or (prior == 0 and proof.get("prior_user_id") is not None)
             or type(proof.get("prior_matches")) is not int or proof["prior_matches"] != 0
             or proof.get("prompt_sha256") != _digest(prompt)
@@ -122,17 +118,10 @@ def stable_turn(target, url: str, proof: dict, prompt: str, expected: str) -> tu
         try:
             answer = runtime._answer_state(target, prompt, users)
             runtime.check_destination(url, answer.get("url", ""))
-            observed = runtime.observe_route(answer, proof["required_route"])
+            identity = reply_turn(answer, proof)
         except BrowserError:
             return None
-        identity = (answer.get("user_id"), answer.get("assistant_id"))
-        if (answer.get("busy") is not False or answer.get("accepted") is not True
-                or type(answer.get("matching_users")) is not int or answer["matching_users"] != 1
-                or answer.get("users") != users or answer.get("count") != proof["prior_assistant_turns"] + 1
-                or answer.get("following") != 1 or observed != proof["observed_route"]
-                or answer.get("previous_user_id") != proof.get("prior_user_id")
-                or not all(_id(item) for item in identity) or len(set(identity)) != 2
-                or proof.get("prior_user_id") in identity or (previous and previous != identity)
+        if ((previous and previous != identity)
                 or runtime._normalize_assistant_text(answer.get("latest")) != expected):
             return None
         previous = identity

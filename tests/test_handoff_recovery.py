@@ -70,7 +70,8 @@ class HandoffRecoveryTests(unittest.TestCase):
         ))
         contains = stack.enter_context(patch.object(browser, "_page_contains", return_value=False))
         stack.enter_context(patch.object(cdp, "evaluate", side_effect=lambda tab, js, **kw: dict(
-            url=tab.url, users=0, focused=True, empty=kw["user_gesture"], matches=not kw["user_gesture"],
+            url=tab.url, users=0, focused=True, empty=kw["user_gesture"] or tab == self.old,
+            matches=not kw["user_gesture"],
             surfaces=["Chat"], controls=["GPT-6.2 High"], matching_users=0, busy=False,
         )))
         insert = stack.enter_context(patch.object(cdp, "insert_text"))
@@ -451,7 +452,7 @@ class HandoffRecoveryTests(unittest.TestCase):
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
             patch.object(browser, "_page_contains", return_value=False),
-            patch.object(browser, "_assistant_snapshot", return_value={"busy": False}),
+            patch.object(browser, "_composer_state", return_value=dict(url=self.old.url, busy=False, empty=True)),
             patch.object(browser, "_build_rollover_checkpoint", return_value=checkpoint),
             patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
             patch.object(cdp, "create_target", return_value=self.new) as create,
@@ -508,7 +509,7 @@ class HandoffRecoveryTests(unittest.TestCase):
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
             patch.object(browser, "_page_contains", return_value=False),
-            patch.object(browser, "_assistant_snapshot", return_value={"busy": False}),
+            patch.object(browser, "_composer_state", return_value=dict(url=self.old.url, busy=False, empty=True)),
             patch.object(browser, "_build_rollover_checkpoint", return_value=checkpoint),
             patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
             patch.object(cdp, "create_target", return_value=self.new) as create,

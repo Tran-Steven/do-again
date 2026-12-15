@@ -201,16 +201,9 @@ class BrowserHardeningTests(unittest.TestCase):
                 browser.setup_browser()
         launch.assert_not_called()
 
-    def test_assistant_snapshot_strips_chatgpt_presentation_prefix(self):
-        payload = {
-            "count": 1,
-            "latest": "ChatGPT said:\n\nDO_AGAIN_BROWSER_OK",
-            "busy": False,
-            "url": self.target.url,
-        }
-        with patch.object(cdp, "evaluate", return_value=payload):
-            snapshot = browser._assistant_snapshot(self.target)
-        self.assertEqual(snapshot["latest"], "DO_AGAIN_BROWSER_OK")
+    def test_assistant_text_strips_chatgpt_presentation_prefix(self):
+        self.assertEqual(browser._normalize_assistant_text("ChatGPT said:\n\nDO_AGAIN_BROWSER_OK"),
+                         "DO_AGAIN_BROWSER_OK")
 
     def test_assistant_text_does_not_strip_inline_chatgpt_said_content(self):
         value = "ChatGPT said: this is actual content"
@@ -342,8 +335,9 @@ class BrowserHardeningTests(unittest.TestCase):
         before = dict(url=home.url, users=0, empty=True, focused=True, busy=False,
                       matching_users=0, surfaces=["Chat"], controls=["GPT-6.2 High"])
         ready = dict(before, empty=False, matches=True)
-        accepted = dict(before, users=1, accepted=True, url=url, matching_users=1)
-        reply = dict(accepted, following=1, count=1, latest="DO_AGAIN_PROJECT_READY")
+        accepted = dict(before, users=1, accepted=True, url=url, matching_users=1, last_user_id="user-1")
+        reply = dict(accepted, following=1, count=1, latest="DO_AGAIN_PROJECT_READY",
+                     user_id="user-1", assistant_id="response-1")
         tx_path = browser._bootstrap_transaction_path(self.repo)
         record_path = browser._project_record_path(self.repo)
 
@@ -562,15 +556,40 @@ class BrowserHardeningTests(unittest.TestCase):
         state = json.loads((self.root / "state/browser_status.json").read_text())
         self.assertEqual(state["state"], "auth_required")
 
-    def test_context_limit_after_submission_rolls_over_once(self):
+    def test_context_limit_before_dispatch_rolls_over_once(self):
         self.bind()
-        new = cdp.Target("new", "https://chatgpt.com/c/new", "", "ws://127.0.0.1/new")
-        with patch.object(browser, "ensure_browser_running", return_value={"port": 9223}), patch.object(browser, "_find_chatgpt_target", return_value=self.target), patch.object(browser, "wait_for_authenticated", return_value=(self.target, {})), patch.object(browser, "_page_contains", return_value=False), patch.object(browser, "_assistant_snapshot", return_value={"busy": False}), patch.object(browser, "_context_limit_warning", side_effect=["", "maximum length"]), patch.object(browser, "_rollover_project_chat", return_value=(new, {"chat_url": new.url})) as rollover, patch.object(browser, "send_message", side_effect=[browser.BrowserError("limit"), {"response": "continued"}]) as send:
+        new = cdp.Target("new", "https://chatgpt.com/c/new", "", "offline")
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 9223}),
+            patch.object(browser, "_find_chatgpt_target", return_value=self.target),
+            patch.object(browser, "wait_for_authenticated", return_value=(self.target, {})),
+            patch.object(browser, "_page_contains", return_value=False),
+            patch.object(browser, "_composer_state", return_value=dict(url=self.target.url, busy=False, empty=True)),
+            patch.object(browser, "_context_limit_warning", side_effect=["", "maximum length"]),
+            patch.object(browser, "_rollover_project_chat", return_value=(new, {"chat_url": new.url})) as rollover,
+            patch.object(browser, "send_message", side_effect=[browser.BrowserError("limit"), {"response": "continued"}]) as send,
+        ):
             self.assertEqual(browser.notify_receipt(self.repo, {"request_id": "req-after"})["response"], "continued")
         rollover.assert_called_once()
         self.assertEqual(send.call_count, 2)
         self.assertEqual(send.call_args.args[0], new)
 
+    def test_rollover_preserves_draft_and_refuses_unknown_busy_or_changed_destination(self):
+        self.bind()
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 9223}),
+            patch.object(browser, "_find_chatgpt_target", return_value=self.target),
+            patch.object(browser, "_context_limit_warning", return_value="maximum length"),
+            patch.object(browser, "_composer_state") as observe,
+            patch.object(browser, "_rollover_project_chat") as rollover,
+            patch.object(browser, "send_message") as send,
+        ):
+            for delta in (dict(busy=None), dict(busy=True), dict(empty=False), dict(url=self.target.url + "-other")):
+                observe.return_value = dict(url=self.target.url, busy=False, empty=True) | delta
+                with self.subTest(delta=delta), self.assertRaises(browser.BrowserError):
+                    browser.notify_receipt(self.repo, {"request_id": "waiting"})
+        send.assert_not_called()
+        rollover.assert_not_called()
 
     def test_rollover_failed_ack_preserves_binding_and_persists_failed_transaction(self):
         record = self.bind()
@@ -609,14 +628,20 @@ class BrowserHardeningTests(unittest.TestCase):
         ), patch.object(
             browser, "send_message",
             side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixedtoken")
-        ), patch.object(browser, "process_archive_queue", return_value={"items": []}), patch.object(cdp, "close_target"):
+        ), patch.object(
+            browser, "_composer_state", return_value=dict(url=self.target.url, busy=False, empty=True)
+        ), patch.object(
+            browser, "process_archive_queue", return_value={"items": [{"chat_id": "project", "state": "archived"}]}
+        ) as process, patch.object(cdp, "close_target") as close:
             _, updated = browser._rollover_project_chat(
                 self.repo, record, port=9223, old_target=self.target
             )
         self.assertEqual(updated["chat_url"], "https://chatgpt.com/c/new")
         tx = browser._read_json(browser._rollover_transaction_path(self.repo))
         self.assertEqual(tx["state"], "bound")
-        self.assertEqual(tx["archive_state"], "pending")
+        self.assertEqual(tx["archive_state"], "archived")
+        process.assert_called_once_with(self.repo, candidate_ids=["project"])
+        close.assert_called_once_with(9223, "project")
         registry = browser._read_json(browser._owned_chat_registry_path(self.repo))
         successor = next(row for row in registry["chats"] if row["chat_id"] == "new")
         self.assertEqual(successor["handoff_token"], "fixedtoken")
@@ -736,6 +761,8 @@ class BrowserHardeningTests(unittest.TestCase):
         ), patch.object(
             browser, "send_message",
             side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixedtoken")
+        ), patch.object(
+            browser, "_composer_state", return_value=dict(url=self.target.url, busy=False, empty=True)
         ), patch.object(browser, "queue_verified_archives"), patch.object(
             browser, "process_archive_queue", side_effect=browser.BrowserError("archive ui changed")
         ), patch.object(cdp, "close_target"):
@@ -760,30 +787,15 @@ class BrowserHardeningTests(unittest.TestCase):
         self.assertEqual(row["verified_from"], "bootstrap_markers_and_receipts")
         self.assertTrue(row["verified_utc"])
 
-    def test_historical_rollover_bootstrap_markers_count_as_project_ownership(self):
+    def test_historical_ownership_requires_one_paired_project_header_and_reply(self):
         record = self.bind()
-        fragments = [
-            "Do Again automation workspace bootstrap.",
-            f"Project: {self.repo.name}",
-            f"Repository: {record['remote_url']}",
-            "Control branch: operator-control",
-            "DO_AGAIN_HANDOFF_READY abcdef",
-        ]
-        with patch.object(browser, "_page_contains", side_effect=lambda target, marker: any(marker in fragment for fragment in fragments)):
-            self.assertTrue(browser._chat_has_bootstrap_markers(
-                self.target,
-                repo=self.repo,
-                remote_url=record["remote_url"],
-                control_branch="operator-control",
-            ))
-        fragments[2] = "Repository: https://github.com/another/repo.git"
-        with patch.object(browser, "_page_contains", side_effect=lambda target, marker: any(marker in fragment for fragment in fragments)):
-            self.assertFalse(browser._chat_has_bootstrap_markers(
-                self.target,
-                repo=self.repo,
-                remote_url=record["remote_url"],
-                control_branch="operator-control",
-            ))
+        header = (f"Do Again automation workspace bootstrap.\n\nProject: {self.repo.name}\n"
+                  f"Repository: {record['remote_url']}\nControl branch: operator-control")
+        args = dict(repo=self.repo, remote_url=record["remote_url"], control_branch="operator-control")
+        with patch.object(browser, "_bootstrap_acknowledged", side_effect=[True, False]) as proof:
+            self.assertTrue(browser._chat_has_bootstrap_markers(self.target, **args))
+            proof.assert_called_once_with(self.target, header)
+            self.assertFalse(browser._chat_has_bootstrap_markers(self.target, **args))
 
     def test_dedicated_browser_history_candidates_require_live_content_verification(self):
         self.bind()
@@ -981,6 +993,112 @@ class BrowserHardeningTests(unittest.TestCase):
         self.assertEqual(states["stranger"], "blocked_unowned")
         create.assert_not_called()
 
+    def archive_tab(self, identity="old"):
+        url = "https://chatgpt.com/c/" + identity
+        browser._record_owned_chat(self.repo, url, created_reason="rollover")
+        return cdp.Target(identity, url, "", "offline")
+
+    def test_scoped_archive_skips_all_other_chats_and_holds_a_lost_click(self):
+        self.bind()
+        first, second = self.archive_tab(), self.archive_tab("earlier")
+        with patch.object(browser, "_historical_chat_evidence") as scan:
+            for candidate in (second, first):
+                result = browser.queue_verified_archives(self.repo, candidate_ids=[candidate.id], apply=True)
+                self.assertEqual(result["eligible_chat_ids"], [candidate.id])
+                self.assertEqual(result["queued_chat_ids"], [candidate.id])
+        scan.assert_not_called()
+
+        def interrupt(target, *, recheck):
+            recheck()
+            self.assertEqual(browser.archive_queue_status(self.repo)["items"][1]["state"], "dispatching")
+            raise browser.BrowserSubmissionUncertain("lost click response")
+
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 9223}),
+            patch.object(cdp, "create_target", return_value=first) as create,
+            patch.object(browser, "wait_for_authenticated", return_value=(first, {})),
+            patch.object(browser, "_archive_chat_via_ui", side_effect=interrupt) as archive,
+            patch.object(cdp, "close_target"),
+        ):
+            for attempt in range(2):
+                queue = browser.process_archive_queue(self.repo, candidate_ids=[first.id])
+                self.assertEqual([item["state"] for item in queue["items"]], ["pending", "archive_uncertain"])
+                self.assertEqual(browser.queue_verified_archives(
+                    self.repo, candidate_ids=[first.id], apply=True)["queued_chat_ids"], [])
+        archive.assert_called_once()
+        create.assert_called_once_with(9223, first.url, background=True)
+
+    def test_archive_crash_cannot_repeat_an_interrupted_click(self):
+        tab = self.archive_tab()
+        browser.queue_verified_archives(self.repo, apply=True)
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+            patch.object(cdp, "create_target", return_value=tab),
+            patch.object(browser, "wait_for_authenticated", return_value=(tab, {})),
+            patch.object(browser, "_archive_chat_via_ui", side_effect=SystemExit("crash")) as archive,
+            patch.object(cdp, "close_target"),
+        ):
+            with self.assertRaises(SystemExit):
+                browser.process_archive_queue(self.repo)
+            browser.queue_verified_archives(self.repo, apply=True)
+            self.assertEqual(browser.process_archive_queue(self.repo)["items"][0]["state"], "dispatching")
+        archive.assert_called_once()
+
+    def test_archive_refuses_changed_queue_url_and_redirected_live_tab(self):
+        self.bind()
+        first, second = self.archive_tab(), self.archive_tab("earlier")
+        queue = browser.queue_verified_archives(self.repo, apply=True)["queue"]
+        queue["items"][0]["chat_url"] = self.target.url
+        browser._atomic_json(browser._archive_queue_path(self.repo), queue)
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+            patch.object(cdp, "create_target", return_value=second) as create,
+            patch.object(browser, "wait_for_authenticated", return_value=(self.target, {})),
+            patch.object(browser, "_archive_chat_via_ui") as archive,
+            patch.object(cdp, "close_target") as close,
+        ):
+            queue = browser.process_archive_queue(self.repo)
+        self.assertEqual({row["chat_id"]: row["state"] for row in queue["items"]},
+                         {first.id: "blocked_changed", second.id: "retry"})
+        create.assert_called_once_with(1, second.url, background=True)
+        close.assert_not_called()
+        archive.assert_not_called()
+
+    def test_corrupt_other_project_binding_cannot_be_treated_as_inactive(self):
+        self.bind()
+        self.archive_tab()
+        browser.queue_verified_archives(self.repo, apply=True)
+        (browser.browser_paths().projects / "other.json").write_text("not json")
+        with patch.object(browser, "ensure_browser_running") as start, self.assertRaises(browser.BrowserError):
+            browser.process_archive_queue(self.repo)
+        start.assert_not_called()
+        self.assertEqual(browser.archive_queue_status(self.repo)["items"][0]["state"], "pending")
+
+    def test_discovery_reads_each_receipt_once_and_excludes_id_substrings(self):
+        directory = browser._control_worktree_for_repo(self.repo) / "automation/do_again/receipts"
+        directory.mkdir(parents=True)
+        raw = b'{"chat_url":"https://chatgpt.com/c/old-one","previous":"old-two"}'
+        path = directory / "first.json"
+        path.write_bytes(raw)
+        read = Path.open
+        with patch.object(Path, "open", autospec=True, side_effect=read) as opened:
+            rows = browser.chat_cleanup_inventory(self.repo, candidate_ids=["old-one", "old-two", "old"])["candidates"]
+        self.assertEqual(sum(args[0] == path for args, kwargs in opened.call_args_list), 1)
+        self.assertEqual([len(row["evidence"]) for row in rows], [1, 1, 0])
+        self.assertEqual(rows[0]["evidence"][0]["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertTrue(all(not row["eligible"] for row in rows))
+
+    def test_empty_selection_does_not_expand_or_let_oversize_evidence_authorize_a_candidate(self):
+        self.archive_tab()
+        with patch.object(browser, "_historical_chat_evidence") as scan:
+            report = browser.queue_verified_archives(self.repo, candidate_ids=[], apply=True)
+        self.assertEqual(report["queued_chat_ids"], [])
+        scan.assert_not_called()
+        directory = browser._control_worktree_for_repo(self.repo) / "automation/do_again/receipts"
+        directory.mkdir(parents=True)
+        (directory / "oversize.json").write_bytes(b'{"previous":"missing"}' + b' ' * browser.archive.CONTROL_RECORD_BYTES)
+        self.assertEqual(browser._candidate_receipt_evidence(self.repo, "missing"), [])
+
     def test_archive_failure_is_retryable_and_duplicate_archived_is_idempotent(self):
         self.bind()
         old_url = "https://chatgpt.com/c/old-owned"
@@ -995,11 +1113,12 @@ class BrowserHardeningTests(unittest.TestCase):
             failed = browser.process_archive_queue(self.repo)
         self.assertEqual(failed["items"][0]["state"], "retry")
         self.assertEqual(failed["items"][0]["attempts"], 1)
+        self.assertEqual(browser.queue_verified_archives(self.repo, apply=True)["queue"], failed)
 
         with patch.object(browser, "ensure_browser_running", return_value={"port": 9223}), patch.object(
             cdp, "create_target", return_value=target
         ), patch.object(browser, "wait_for_authenticated", return_value=(target, {})), patch.object(
-            browser, "_archive_chat_via_ui", return_value="clicked_archive"
+            browser, "_archive_chat_via_ui", return_value="archive_confirmed"
         ) as archive, patch.object(cdp, "close_target"):
             succeeded = browser.process_archive_queue(self.repo)
         self.assertEqual(succeeded["items"][0]["state"], "archived")

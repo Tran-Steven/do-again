@@ -15,24 +15,29 @@ from .errors import BrowserError
 
 
 def chat_id(url: str) -> str:
+    if not isinstance(url, str) or not url.startswith("https://chatgpt.com/") or re.search(r"[\s\x00-\x1f]", url):
+        return ""
     parts = urlsplit(url)
     if (parts.scheme, parts.netloc) != ("https", "chatgpt.com"):
         return ""
-    match = re.fullmatch(r"/(?:g/[^/]+/)?c/([A-Za-z0-9_-]+)/?", parts.path)
+    match = re.fullmatch(r"/(?:g/[A-Za-z0-9_-]+/)?c/([A-Za-z0-9_-]+)/?", parts.path)
     return match[1] if match and not match[1].startswith("local-") else ""
 
 
 def check_destination(expected: str, observed: str, *, after: bool = False) -> None:
     """New-chat navigation is valid only after the dispatch gesture."""
-    if not expected or not observed:
+    if not all(isinstance(value, str) and value for value in (expected, observed)):
         raise BrowserError("missing browser destination evidence")
-    before, live = urlsplit(expected), urlsplit(observed)
+    try:
+        before, live = urlsplit(expected), urlsplit(observed)
+    except ValueError as exc:
+        raise BrowserError("malformed browser destination evidence") from exc
     if (before.scheme, before.netloc) == ("https", "chatgpt.com"):
         if chat_id(expected):
             if chat_id(expected) == chat_id(observed) and before.path.rstrip("/") == live.path.rstrip("/"):
                 return
         elif before.path in {"", "/"}:
-            if (after and chat_id(observed)) or (not after and observed == expected):
+            if (after and chat_id(observed) and live.path.startswith("/c/")) or (not after and observed == expected):
                 return
     elif before.scheme == "http" and before.hostname == "127.0.0.1" and expected == observed:
         return  # The existing offline browser smoke fixture has no ChatGPT navigation.
@@ -51,6 +56,30 @@ def verified_chat_route(proof: dict, required: dict | None) -> bool:
     return (isinstance(proof, dict) and "required_route" in proof and proof["required_route"] == required
             and _qualified_route(proof.get("observed_route"))
             and (required is None or proof["observed_route"] == required))
+
+
+def valid_turn_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch("[A-Za-z0-9_-]{1,160}", value) is not None
+
+
+def reply_turn(answer: dict, proof: dict) -> tuple[str, str]:
+    """Bind one complete answer to the exact user turn and its predecessor."""
+    prior, assistants = proof.get("prior_user_turns"), proof.get("prior_assistant_turns")
+    predecessor = proof.get("prior_user_id")
+    user, assistant = answer.get("user_id"), answer.get("assistant_id")
+    required = proof.get("required_route")
+    if (type(prior) is not int or prior < 0 or type(assistants) is not int or assistants < 0
+            or (not valid_turn_id(predecessor) if prior else predecessor is not None)
+            or type(proof.get("prior_matches")) is not int or proof["prior_matches"] != 0
+            or not verified_chat_route(proof, required) or observe_route(answer, required) != proof["observed_route"]
+            or answer.get("busy") is not False or answer.get("accepted") is not True
+            or any(type(answer.get(key)) is not int for key in ("users", "count", "matching_users", "following"))
+            or answer["users"] != prior + 1 or answer["count"] != assistants + 1
+            or answer["matching_users"] != 1 or answer["following"] != 1
+            or answer.get("previous_user_id") != predecessor or not valid_turn_id(user)
+            or not valid_turn_id(assistant) or user == assistant or predecessor in (user, assistant)):
+        raise BrowserError("unverified Chat reply lineage")
+    return user, assistant
 
 
 def _committed_pin(path: Path) -> str | None:
@@ -156,25 +185,3 @@ def observe_route(state: dict, required: dict | None) -> dict:
     if required is not None and observed != required:
         raise BrowserError("required Chat surface, model and effort were not uniquely verified")
     return observed
-
-
-# Inspect selected controls outside message history. No text from assistant turns
-# or user messages is searched for route settings. Never change the picker.
-COMPOSER_JS = r"""
-const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
-const scoped = selector => Array.from(document.querySelectorAll(selector)).filter(el =>
-  visible(el) && !el.closest('[data-message-author-role],[data-testid^="conversation-turn-"],article,#messages'));
-const preferred = scoped('#prompt-textarea,[data-testid="prompt-textarea"]');
-const editors = preferred.length ? preferred :
-  scoped('textarea[placeholder],div[contenteditable="true"][role="textbox"]');
-const el = editors.length === 1 ? editors[0] : null;
-const value = el ? ('value' in el ? el.value : el.innerText) : null;
-const selected = scoped('[aria-selected="true"],[aria-pressed="true"],[aria-checked="true"]');
-const labels = el => [el.getAttribute('aria-label'), el.innerText].filter(Boolean).map(s => s.trim());
-const surfaces = selected.flatMap(labels).filter(s => /^(Chat|Work|Codex)$/.test(s));
-const controls = scoped('[data-testid="model-switcher-dropdown-button"],button[aria-label*="model" i],button[aria-label*="effort" i],form button[aria-haspopup="menu"],[data-testid="composer"] button[aria-haspopup="menu"]').flatMap(labels);
-const users = messageNodes('user');
-const lastUser = users[users.length-1];
-const latest = lastUser ? (lastUser.innerText || lastUser.textContent || '').replace(/^You said:\s*\n/, '') : '';
-const stop = document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop response"]');
-"""

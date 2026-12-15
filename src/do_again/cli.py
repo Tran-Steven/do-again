@@ -40,10 +40,11 @@ from .browser.runtime import send_message, use_background_fallback, _find_chatgp
 from .core import read_canary
 from .core.persistence import reserve_bytes, sync_directory
 from .core.control import (
-    CANCELLATION_BYTES, cancellation_status, control_stat, read_record, single_path_commit, valid_cancellation,
+    CANCELLATION_BYTES, CONTROL_RECORD_BYTES, CONTROL_STATUS, cancellation_status, clean_control_head,
+    control_git, control_records_at, control_stat, read_record, single_path_commit, valid_cancellation,
 )
 from .core.progress import STOP_STATES, queue_snapshot, receipt_status
-from .core.schema import OperatorError, REQUEST_ID_RE, canonical_json, parse_utc, request_fingerprint, unique_object, validate_request
+from .core.schema import OperatorError, REQUEST_ID_RE, canonical_json, parse_utc, request_fingerprint, validate_request
 from .service import wakes
 from .supervisor import admission
 from .service.isolated_cycle import FIXED_TEST_SUITES
@@ -425,9 +426,7 @@ def setup_project(
 
 
 def _verification_git(layout, *args, timeout=10.0):
-    return subprocess.run(["git", "-C", str(layout.control_worktree), *args], capture_output=True,
-                          timeout=timeout, env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
-                                                    GIT_TERMINAL_PROMPT="0"))
+    return control_git(layout.control_worktree, *args, timeout=timeout)
 
 
 def _verification_binding(layout) -> dict:
@@ -566,23 +565,10 @@ def _verification_records(layout, rid: str, remaining: float, *, kinds=("request
 
 
 def _control_records_at(layout, head: str, rid: str, kinds) -> dict:
-    paths = {f"automation/do_again/{kind}/{rid}.json": kind for kind in kinds}
-    listed = _verification_git(layout, "ls-tree", "-lz", head, "--", *paths)
-    if listed.returncode:
-        raise ServiceError("verification could not inspect the fetched control commit")
-    records = {}
-    for entry in listed.stdout.split(b"\0")[:-1]:
-        meta, filename = entry.split(b"\t", 1)
-        mode, kind, oid, size = meta.split()
-        key = paths.get(filename.decode())
-        limit = CANCELLATION_BYTES if key == "cancellations" else 1_048_576
-        if (mode != b"100644" or kind != b"blob" or not key or key in records or int(size) > limit):
-            raise ServiceError("verification requires bounded ordinary Git records")
-        obj = _verification_git(layout, "cat-file", "blob", oid.decode())
-        if obj.returncode or len(obj.stdout) != int(size):
-            raise ServiceError("verification could not read the exact control record")
-        records[key] = json.loads(obj.stdout, object_pairs_hook=unique_object)
-    return records
+    try:
+        return control_records_at(lambda *args: _verification_git(layout, *args), head, rid, kinds)
+    except OperatorError as exc:
+        raise ServiceError(str(exc)) from exc
 
 
 def _verification_receipt(layout, request: dict, timeout: float) -> tuple[str, dict]:
@@ -839,16 +825,13 @@ def show_logs(
 
 
 def _control_guard(layout, head: str | None = None) -> None:
-    branch = _verification_git(layout, "branch", "--show-current")
-    if branch.returncode or branch.stdout.strip().decode() not in {"", layout.branch}:
-        raise ServiceError("control checkout switched to another branch")
-    status = _verification_git(layout, "status", "--porcelain")
-    if status.returncode or status.stdout:
-        raise ServiceError("control checkout changed or contains local work")
-    if head is not None:
-        check = _verification_git(layout, "rev-parse", "--verify", "HEAD")
-        if check.returncode or check.stdout.strip().decode() != head:
-            raise ServiceError("control checkout changed during publication")
+    status = _verification_git(layout, *CONTROL_STATUS)
+    if status.returncode:
+        raise ServiceError("control checkout unavailable")
+    try:
+        clean_control_head(status.stdout.decode(), layout.branch, head)
+    except OperatorError as exc:
+        raise ServiceError(str(exc)) from exc
 
 
 def _operator_snapshot(layout, rid: str) -> tuple[str, dict]:
@@ -876,7 +859,7 @@ def _advance_control(layout, head: str, request: dict) -> None:
 
 def _publish_operator_record(layout, head: str, relative: Path, value: dict, message: str, check) -> None:
     raw = canonical_json(value)
-    if len(raw) > 1_048_576:
+    if len(raw) > CONTROL_RECORD_BYTES:
         raise ServiceError("control record is too large to verify")
     commit = single_path_commit(layout.control_worktree, head, relative, raw, message, immutable=True)
     _control_guard(layout, head)
@@ -1039,7 +1022,7 @@ def _check_retry_history(layout, request: dict) -> None:
         if not re.fullmatch("retry-[0-9a-f]{16}", path.stem):
             continue
         info = control_stat(control, path)
-        if info is None or not path.is_file() or info.st_size > 1_048_576:
+        if info is None or not path.is_file() or info.st_size > CONTROL_RECORD_BYTES:
             raise ServiceError("cannot verify previous retry history")
         prior = read_record(path)
         progress = prior.get("continuation") or {}
@@ -1255,13 +1238,13 @@ def _chat_cleanup_action(
     try:
         repo = find_repo(path)
         if action == "discover":
-            value = chat_cleanup_inventory(repo, candidate_ids=candidates or [])
+            value = chat_cleanup_inventory(repo, candidate_ids=candidates)
         elif action == "status":
             value = archive_queue_status(repo)
         elif action == "cleanup":
             value = queue_verified_archives(
                 repo,
-                candidate_ids=candidates or [],
+                candidate_ids=candidates,
                 apply=apply,
             )
         elif action == "verify":
@@ -1271,10 +1254,15 @@ def _chat_cleanup_action(
             ]
             value = {"repo": str(repo), "results": rows}
         elif action == "run":
-            value = process_archive_queue(repo)
+            value = process_archive_queue(repo, candidate_ids=candidates)
         else:
             raise BrowserError(f"unsupported chats action: {action}")
         print(json.dumps(value, indent=2, sort_keys=True))
+        if action == "run":
+            outcomes = {item["chat_id"]: item["state"] for item in value["items"]}
+            selected = outcomes if candidates is None else candidates
+            if any(outcomes.get(identity) != "archived" for identity in selected):
+                return 2
         return 0
     except (BrowserError, ServiceError) as exc:
         print(f"do-again: chats: {exc}", file=sys.stderr)
@@ -1597,7 +1585,7 @@ def main() -> int:
         help="Dry-run chat ownership/provenance inventory",
     )
     chats_discover.add_argument("path", nargs="?", default=".")
-    chats_discover.add_argument("--candidate", action="append", default=[])
+    chats_discover.add_argument("--candidate", action="append")
     chats_status = chats_sub.add_parser(
         "status",
         help="Show persisted archive queue status",
@@ -1614,12 +1602,13 @@ def main() -> int:
         help="Process the persisted archive queue for verified-owned inactive chats",
     )
     chats_run.add_argument("path", nargs="?", default=".")
+    chats_run.add_argument("--candidate", action="append", help="Limit processing to this queued conversation")
     chats_cleanup = chats_sub.add_parser(
         "cleanup",
         help="Queue verified-owned inactive chats; dry-run unless --apply is used",
     )
     chats_cleanup.add_argument("path", nargs="?", default=".")
-    chats_cleanup.add_argument("--candidate", action="append", default=[])
+    chats_cleanup.add_argument("--candidate", action="append")
     chats_cleanup.add_argument("--apply", action="store_true")
 
     run_parser = sub.add_parser("run")
@@ -1708,7 +1697,7 @@ def main() -> int:
         return _chat_cleanup_action(
             args.chats_command,
             args.path,
-            candidates=getattr(args, "candidate", []),
+            candidates=getattr(args, "candidate", None),
             apply=bool(getattr(args, "apply", False)),
         )
     if args.command == "run":

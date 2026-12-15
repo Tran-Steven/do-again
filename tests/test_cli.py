@@ -923,8 +923,22 @@ class CliOnboardingTests(unittest.TestCase):
             cleanup.assert_called_once()
             called_repo = cleanup.call_args.args[0]
             self.assertEqual(called_repo.resolve(), repo.resolve())
-            self.assertEqual(cleanup.call_args.kwargs, {"candidate_ids": [], "apply": False})
+            self.assertEqual(cleanup.call_args.kwargs, {"candidate_ids": None, "apply": False})
             self.assertIn('"dry_run": true', output.getvalue())
+
+    def test_chat_run_scopes_effects_and_reports_unresolved_or_absent_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            queue = {"items": [{"chat_id": "one", "state": "archived"},
+                               {"chat_id": "two", "state": "archive_uncertain"}]}
+            for candidate, expected in (("one", 0), ("two", 2), ("missing", 2), (None, 2)):
+                argv = ["do-again", "chats", "run", str(repo)]
+                if candidate:
+                    argv.extend(["--candidate", candidate])
+                with (self.subTest(candidate=candidate), patch("sys.argv", argv),
+                      patch.object(cli, "process_archive_queue", return_value=queue) as run, redirect_stdout(io.StringIO())):
+                    self.assertEqual(main(), expected)
+                    self.assertEqual(run.call_args.kwargs["candidate_ids"], [candidate] if candidate else None)
 
 
 

@@ -393,7 +393,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                 self.assertTrue(stop_if_unused())
                 stop_mock.assert_called_once_with(force=True)
 
-    def test_rollover_persists_new_chat_and_closes_old_target(self) -> None:
+    def test_rollover_persists_new_chat_and_preserves_unowned_old_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
@@ -435,7 +435,7 @@ class BrowserRuntimeTests(unittest.TestCase):
             self.assertEqual(updated["chat_url"], "https://chatgpt.com/c/new")
             self.assertEqual(saved["previous_chat_url"], "https://chatgpt.com/c/old")
             self.assertEqual(saved["rollover_count"], 1)
-            close_mock.assert_called_once_with(9223, "old")
+            close_mock.assert_not_called()
 
     def test_runtime_headless_failure_falls_back_to_background(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -637,7 +637,8 @@ class BrowserRuntimeTests(unittest.TestCase):
                     patch("do_again.browser.runtime._page_contains", return_value=False),
                     patch("do_again.browser.runtime._assistant_snapshot", return_value={"busy": False}),
                     patch("do_again.browser.runtime._context_limit_warning", return_value="maximum length"),
-                    patch("do_again.browser.runtime._assistant_snapshot", return_value={"busy": False}),
+                    patch("do_again.browser.runtime._composer_state",
+                          return_value={"url": old_target.url, "busy": False, "empty": True}),
                     patch(
                         "do_again.browser.runtime._rollover_project_chat",
                         return_value=(new_target, new_record),

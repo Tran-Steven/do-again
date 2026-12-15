@@ -19,20 +19,23 @@ from typing import Any, Callable
 
 from ..core.schema import request_fingerprint
 from ..platforms.process import pid_alive
-from . import cdp, handoff
+from . import archive, cdp, handoff
+from .archive import archive_chat_via_ui as _archive_chat_via_ui
 from .handoff import CHATGPT_URL, transfer_view as _checkpoint_transfer_view
 from .dispatch import (
-    COMPOSER_JS, chat_id as _chat_id, check_destination, observe_route,
-    project_route as _route_file, verified_chat_route,
+    chat_id as _chat_id, check_destination, observe_route, project_route as _route_file,
+    reply_turn, valid_turn_id, verified_chat_route,
 )
 from .errors import BrowserAuthRequired, BrowserError, BrowserSubmissionUncertain
 from .notifications import challenge, compatibility, marker_for
+from .observations import (
+    _answer_state, _assistant_snapshot, _bootstrap_acknowledged, _composer_state, _context_limit_warning,
+    _conversation_pressure_chars, _normalize_assistant_text, _page_contains,
+)
 from .storage import (
     atomic_json as _atomic_json, file_lock as _file_lock,
     read_json as _read_json, utc_now as _utc_now,
 )
-
-
 
 
 @dataclass(frozen=True)
@@ -393,14 +396,17 @@ def _find_chatgpt_target(port: int, chat_url: str | None = None) -> cdp.Target |
     rows = [item for item in cdp.targets(port) if item.url.startswith("https://chatgpt.com/")]
     if chat_url:
         chat_id = _chat_id(chat_url)
+        matched = None
         for item in rows:
             if item.url == chat_url or (chat_id and _chat_id(item.url) == chat_id):
                 try:
                     check_destination(chat_url, item.url)
                 except BrowserError:
                     continue
-                return item
-        return None
+                if matched is not None and chat_id:
+                    raise BrowserError("more than one tab matches the bound Chat conversation")
+                matched = item
+        return matched
     return rows[0] if rows else None
 
 
@@ -691,104 +697,11 @@ def setup_browser(
     return status
 
 
-_MESSAGE_NODES_JS = r"""
-const messageNodes = role => {
-  const selector = role
-    ? `[data-message-author-role="${role}"],[data-conversation-role="${role}"]`
-    : '[data-message-author-role],[data-conversation-role]';
-  const nodes = Array.from(new Set(Array.from(document.querySelectorAll(selector)).map(el =>
-    el.hasAttribute('data-conversation-role') ? el.parentElement : el
-  )));
-  for (const heading of document.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
-    const label = (heading.innerText || heading.textContent || '').trim();
-    const headingRole = label === 'You said:' ? 'user' : label === 'ChatGPT said:' ? 'assistant' : '';
-    if (!headingRole || (role && headingRole !== role)) continue;
-    const unit = heading.closest('[data-testid^="conversation-turn-"]') || heading.parentElement;
-    if (!unit || unit.querySelector('[data-message-author-role],[data-conversation-role]')) continue;
-    if (heading.closest('[data-message-author-role],[data-conversation-role]')) continue;
-    nodes.push(unit);
-  }
-  return Array.from(new Set(nodes));
-};
-const turnId = node => node && (node.getAttribute('data-message-id') ||
-    node.querySelector('[data-message-id]')?.getAttribute('data-message-id')) || null;
-const exactTurns = (nodes, text) => nodes.filter(node =>
-    (node.innerText || node.textContent || '').replace(/^You said:\s*\n/, '') === text).length;
-"""
-
-
-def _normalize_assistant_text(value: Any) -> str:
-    text = str(value or "").strip()
-    prefix = "ChatGPT said:"
-    if text.startswith(prefix):
-        remainder = text[len(prefix):]
-        if remainder.startswith("\n") or remainder.startswith("\r"):
-            return remainder.lstrip("\r\n").strip()
-    return text
-
-
-def _assistant_snapshot(target: cdp.Target) -> dict[str, Any]:
-    expression = r"""(() => {""" + _MESSAGE_NODES_JS + r"""
-const assistant = messageNodes('assistant');
-const latest = assistant.length ? (assistant[assistant.length-1].innerText || assistant[assistant.length-1].textContent || '').trim() : '';
-const stop = document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="Stop response"],button[aria-label="Stop"]');
-return {count: assistant.length, latest, busy: !!(stop && !stop.disabled), url: location.href};
-})()"""
-    value = cdp.evaluate(target, expression, timeout=15.0)
-    if not isinstance(value, dict):
-        return {}
-    result = dict(value)
-    result["latest"] = _normalize_assistant_text(result.get("latest"))
-    return result
-
-
-def _composer_state(target, text: str, *, focus: bool = False) -> dict:
-    # Compare in the tab. Neither the prior draft nor other messages are returned.
-    expression = ("(() => {" + _MESSAGE_NODES_JS + COMPOSER_JS
-                  + "const expected = " + json.dumps(text) + ";"
-                  + ("if (el && value === '') el.focus({preventScroll:true});" if focus else "")
-                  + r"""
-return {url:location.href, surfaces, controls, users:users.length,
-        last_user_id:turnId(lastUser), matching_users:exactTurns(users, expected),
-        busy:!!(stop && !stop.disabled), focused:!!el && document.activeElement === el,
-        empty:value === '', matches:value === expected,
-        accepted:latest === expected};
-})()""")
-    state = cdp.evaluate(target, expression, timeout=10, user_gesture=focus)
-    if not isinstance(state, dict) or type(state.get("users")) is not int:
-        raise BrowserError("ChatGPT composer observation unavailable")
-    return state
-
-
-def _answer_state(target, text: str, expected_users: int) -> dict:
-    # Observe the user, following answer and selected route in one DOM read.
-    # Never return another turn's answer to a caller waiting on this request.
-    expression = ("(() => {" + _MESSAGE_NODES_JS + COMPOSER_JS
-                  + "const expected = " + json.dumps(text) + ";"
-                  + "const expectedUsers = " + str(expected_users) + ";"
-                  + r"""
-const accepted = !!lastUser && users.length === expectedUsers && latest === expected;
-const assistants = messageNodes('assistant');
-const following = accepted ? assistants.filter(node =>
-    lastUser.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) : [];
-const answer = following.length === 1 ? following[0] : null;
-return {url:location.href, surfaces, controls, users:users.length, accepted,
-        user_id:turnId(lastUser), previous_user_id:turnId(users[users.length-2]),
-        assistant_id:turnId(answer), matching_users:exactTurns(users, expected),
-        busy:!!(stop && !stop.disabled), count:assistants.length, following:following.length,
-        latest:answer ? (answer.innerText || answer.textContent || '').trim() : ''};
-})()""")
-    state = cdp.evaluate(target, expression, timeout=15.0)
-    if (not isinstance(state, dict) or state.get("accepted") is not True
-            or any(type(state.get(k)) is not int for k in ("count", "users", "following"))
-            or state["users"] != expected_users or state["following"] > 1):
-        raise BrowserError("assistant reply is not bound to the accepted user turn")
-    return state
-
-
 def _guarded_composer(state: dict, route: dict, required: dict | None) -> None:
+    previous = state.get("last_user_id")
     if (state.get("busy") is not False or type(state.get("matching_users")) is not int
             or state["matching_users"] != 0 or state.get("focused") is not True
+            or state["users"] < 0 or (not valid_turn_id(previous) if state["users"] else previous is not None)
             or not verified_chat_route(dict(observed_route=route, required_route=required), required)):
         raise BrowserError("guarded Chat dispatch needs a clear composer and exact visible route")
 
@@ -826,7 +739,8 @@ def send_message(
         raise BrowserError("ChatGPT idle status is unavailable")
     if _context_limit_warning(target):
         raise BrowserError("ChatGPT conversation reached its context limit")
-    if wait_for_response and (type(baseline.get("count")) is not int or baseline["count"] < 0):
+    if (wait_for_response or verify_reservation) and (
+            type(baseline.get("count")) is not int or baseline["count"] < 0):
         raise BrowserError("assistant history is unavailable before submission")
     expected = target.url if expected_chat_url is None else expected_chat_url
     if expected_chat_url is not None and expected != CHATGPT_URL and not _chat_id(expected):
@@ -836,7 +750,7 @@ def send_message(
     check_destination(expected, before.get("url", ""))
     route = observe_route(before, required_route)
     if verify_reservation:
-        if before_dispatch is None or evidence is None:
+        if before_dispatch is None or evidence is None or not valid_turn_id(getattr(target, "id", None)):
             raise BrowserError("guarded dispatch requires a reservation and evidence")
         _guarded_composer(before, route, required_route)
     if not before.get("empty") or not before.get("focused") or before.get("busy"):
@@ -869,12 +783,16 @@ def send_message(
             if expected == CHATGPT_URL and (actual == expected or actual.startswith(CHATGPT_URL + "c/local-")):
                 continue
             check_destination(expected, actual, after=True)
-            if sent.get("empty") and sent.get("accepted") and sent["users"] == before["users"] + 1:
+            if sent.get("empty") is True and sent.get("accepted") is True and sent["users"] == before["users"] + 1:
                 if observe_route(sent, required_route) != route:
                     raise BrowserError("composer route changed at acceptance")
                 if (ready.get("matching_users") is not None
-                        and sent.get("matching_users") != ready["matching_users"] + 1):
+                        and (type(sent.get("matching_users")) is not int
+                             or sent["matching_users"] != ready["matching_users"] + 1)):
                     raise BrowserError("user turn identity changed at acceptance")
+                if verify_reservation and (not valid_turn_id(sent.get("last_user_id"))
+                                           or sent["last_user_id"] == proof["prior_user_id"]):
+                    raise BrowserError("missing new Chat user turn identity")
                 break
         else:
             raise BrowserSubmissionUncertain(
@@ -886,6 +804,7 @@ def send_message(
 
         deadline = time.monotonic() + timeout
         previous = None
+        identity = None
         while time.monotonic() < deadline:
             time.sleep(1.0)
             current = _answer_state(target, text, before["users"] + 1)
@@ -899,7 +818,12 @@ def send_message(
                     or current.get("busy") is not False or not answer):
                 previous = None
                 continue
-            if observe_route(current, required_route) != route:
+            if verify_reservation:
+                observed = reply_turn(current, proof)
+                if observed[0] != sent["last_user_id"] or (identity and observed != identity):
+                    raise BrowserError("Chat turn identity changed while waiting for the reply")
+                identity = observed
+            elif observe_route(current, required_route) != route:
                 raise BrowserError("composer route changed while waiting for the reply")
             if answer == previous:
                 proof.update(accepted_user_turns=current["users"],
@@ -924,6 +848,7 @@ def send_message(
             raise BrowserError("ChatGPT composer preparation failed before submission") from exc
         raise
 
+
 def browser_self_test(*, target: cdp.Target | None = None) -> dict[str, Any]:
     status = ensure_browser_running(verify_auth=True)
     port = int(status["port"])
@@ -935,77 +860,6 @@ def browser_self_test(*, target: cdp.Target | None = None) -> dict[str, Any]:
         "Reply with exactly DO_AGAIN_BROWSER_OK and nothing else.",
         timeout=120.0,
     )
-
-
-
-def _page_contains(target: cdp.Target, text: str) -> bool:
-    needle = json.dumps(text)
-    expected_url = json.dumps(target.url)
-    expression = (
-        "(() => {" + _MESSAGE_NODES_JS + r"""
-const needle = """ + needle + r""";
-const expected = new URL(""" + expected_url + r""");
-if (location.origin !== expected.origin || location.pathname !== expected.pathname) return false;
-const conversation = document.querySelector('[aria-label="Conversation"]') || document.body;
-const users = messageNodes('user').filter(el => conversation.contains(el));
-return users.some(el => {
-  const content = (el.innerText || el.textContent || '').trim().replace(/^You said:\s*\n/, '');
-  if (needle.startsWith('DO_AGAIN_RECEIPTS_READY request_ids=')) {
-    return content === needle || content.startsWith(needle + '. ');
-  }
-  if (needle.startsWith('DO_AGAIN_CI_GATE_COMPLETE token=') ||
-      needle.startsWith('DO_AGAIN_LIVENESS_CONTINUE token=')) return content.startsWith(needle + ': ');
-  if (needle.startsWith('DO_AGAIN_RECEIPT_READY request_id=')) return content.startsWith(needle);
-  return content.includes(needle);
-});
-})()"""
-    )
-    return bool(cdp.evaluate(target, expression, timeout=10.0))
-
-
-def _context_limit_warning(target: cdp.Target) -> str:
-    expression = r"""(() => {""" + _MESSAGE_NODES_JS + r"""
-const phrases = [
-  "you've reached the maximum length for this conversation",
-  "you’ve reached the maximum length for this conversation",
-  "maximum length for this conversation",
-  "maximum conversation length",
-  "conversation is too long",
-  "keep talking by starting a new chat",
-  "start a new chat to continue"
-];
-const norm = value => String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
-const matches = value => {
-  const text = norm(value);
-  return phrases.some(p => text.includes(p));
-};
-if (!matches(document.body ? document.body.innerText : '')) return '';
-const visible = el => {
-  if (!el || !(el instanceof Element)) return false;
-  const r = el.getBoundingClientRect();
-  const st = getComputedStyle(el);
-  return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
-};
-const candidates = Array.from(document.querySelectorAll('body *'));
-const units = messageNodes();
-const hits = [];
-for (const el of candidates) {
-  if (!visible(el)) continue;
-  if (el.closest('#prompt-textarea,[data-testid="prompt-textarea"],textarea,[contenteditable="true"],pre,code')) continue;
-  const systemAlert = el.matches('[role="alert"],[data-testid*="error"]');
-  if (!systemAlert && units.some(unit => unit.contains(el) || el.contains(unit))) continue;
-  const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-  if (!text || text.length > 900 || !matches(text)) continue;
-  const turn = el.closest('[data-testid^="conversation-turn-"]');
-  if (turn && turn.querySelector('[data-message-author-role],[data-conversation-role]') && !systemAlert) continue;
-  hits.push(text);
-}
-hits.sort((a,b) => a.length - b.length);
-return hits[0] || '';
-})()"""
-    value = cdp.evaluate(target, expression, timeout=10.0)
-    return str(value or "").strip()
-
 
 
 def _project_browser_dir(repo: Path) -> Path:
@@ -1137,14 +991,13 @@ def _record_owned_chat(
     created_reason: str,
     handoff_token: str | None = None,
 ) -> dict[str, Any]:
-    registry = _read_json(_owned_chat_registry_path(repo))
-    chats = registry.get("chats")
-    if not isinstance(chats, list):
-        chats = []
+    registry = _transition_record(_owned_chat_registry_path(repo))
+    owned = archive.owned(registry, repo, _project_key(repo))
+    chats = list(owned.values())
     chat_id = _chat_id(chat_url)
     if not chat_id:
         raise BrowserError("cannot register owned chat without a conversation id")
-    existing = next((row for row in chats if row.get("chat_id") == chat_id), None)
+    existing = owned.get(chat_id)
     if existing is None:
         existing = {
             "chat_id": chat_id,
@@ -1170,46 +1023,30 @@ def _archive_queue_path(repo: Path) -> Path:
 def _all_bound_chat_ids() -> set[str]:
     bound: set[str] = set()
     projects = browser_paths().projects
-    if not projects.is_dir():
+    if projects.is_symlink():
+        raise BrowserError("indirect Chat project directory")
+    try:
+        paths = list(projects.iterdir())
+    except FileNotFoundError:
         return bound
-    for path in projects.glob("*.json"):
-        try:
-            record = _read_json(path)
-        except BrowserError:
+    except OSError as exc:
+        raise BrowserError("Chat bindings are unavailable") from exc
+    for path in paths:
+        if path.suffix != ".json":
             continue
-        chat_id = _chat_id(str(record.get("chat_url") or ""))
-        if chat_id:
-            bound.add(chat_id)
+        record = _transition_record(path)
+        url = record.get("chat_url")
+        if url is not None:
+            identity = _chat_id(url)
+            if not identity:
+                raise BrowserError("unavailable project conversation binding")
+            bound.add(identity)
     return bound
 
 
 def _candidate_receipt_evidence(repo: Path, chat_id: str) -> list[dict[str, Any]]:
-    control = _control_worktree_for_repo(repo)
-    receipts_dir = control / "automation/do_again/receipts"
-    evidence: list[dict[str, Any]] = []
-    if not receipts_dir.is_dir():
-        return evidence
-    for path in sorted(receipts_dir.glob("*.json")):
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        if chat_id not in raw:
-            continue
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        evidence.append(
-            {
-                "receipt": path.name,
-                "request_id": payload.get("request_id"),
-                "state": payload.get("state"),
-                "operation": payload.get("operation"),
-                "sha256": _sha256_file(path),
-            }
-        )
-    return evidence
+    receipts = _control_worktree_for_repo(repo) / "automation/do_again/receipts"
+    return archive.receipt_index(receipts, {chat_id}).get(chat_id, [])
 
 
 def _dedicated_browser_history_chat_ids() -> list[str]:
@@ -1261,45 +1098,28 @@ def chat_cleanup_inventory(
     candidate_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     repo = repo.resolve()
-    registry = _read_json(_owned_chat_registry_path(repo))
-    rows: list[dict[str, Any]] = []
+    selected = archive.candidates(candidate_ids)
+    registry = _transition_record(_owned_chat_registry_path(repo))
+    owned = archive.owned(registry, repo, _project_key(repo))
     bound = _all_bound_chat_ids()
-    seen: set[str] = set()
-    historical = _historical_chat_evidence(repo)
-
-    chats = registry.get("chats")
-    if isinstance(chats, list):
-        for chat in chats:
-            chat_id = str(chat.get("chat_id") or "")
-            if not chat_id:
-                continue
-            seen.add(chat_id)
-            active = chat_id in bound
-            archive_state = str(chat.get("archive_state") or "active")
-            rows.append(
-                {
-                    "chat_id": chat_id,
-                    "chat_url": chat.get("chat_url"),
-                    "provenance": "owned_registry",
-                    "ownership_verified": True,
-                    "active_bound": active,
-                    "archive_state": archive_state,
-                    "eligible": (not active and archive_state != "archived"),
-                    "reason": (
-                        "currently_bound"
-                        if active
-                        else "already_archived"
-                        if archive_state == "archived"
-                        else "verified_owned_inactive"
-                    ),
-                }
-            )
-
-    for chat_id in dict.fromkeys([*historical, *(candidate_ids or [])]):
-        chat_id = str(chat_id).strip()
-        if not chat_id or chat_id in seen:
-            continue
-        evidence = _candidate_receipt_evidence(repo, chat_id)
+    rows = []
+    for chat_id, chat in owned.items():
+        active = chat_id in bound
+        archived = chat["archive_state"] == "archived"
+        rows.append({
+            "chat_id": chat_id, "chat_url": chat["chat_url"], "provenance": "owned_registry",
+            "ownership_verified": True, "active_bound": active, "archive_state": chat["archive_state"],
+            "eligible": not active and not archived and (candidate_ids is None or chat_id in selected),
+            "reason": ("currently_bound" if active else "already_archived" if archived else
+                       "outside_selection" if candidate_ids is not None and chat_id not in selected else "verified_owned_inactive"),
+        })
+    historical = {} if candidate_ids is not None and selected <= owned.keys() else _historical_chat_evidence(repo)
+    ids = historical if candidate_ids is None else candidate_ids
+    unknown = [identity for identity in dict.fromkeys(ids) if identity not in owned]
+    directory = _control_worktree_for_repo(repo) / "automation/do_again/receipts"
+    index = archive.receipt_index(directory, set(unknown))
+    for chat_id in unknown:
+        evidence = index.get(chat_id, [])
         history = historical.get(chat_id, [])
         active = chat_id in bound
         rows.append(
@@ -1332,10 +1152,12 @@ def chat_cleanup_inventory(
 
 
 def archive_queue_status(repo: Path) -> dict[str, Any]:
-    value = _read_json(_archive_queue_path(repo))
-    items = value.get("items")
-    if not isinstance(items, list):
-        items = []
+    value = _transition_record(_archive_queue_path(repo))
+    items = value.get("items", [])
+    if (not isinstance(items, list) or any(not isinstance(item, dict)
+            or type(item.get("attempts", 0)) is not int or item.get("attempts", 0) < 0 for item in items)
+            or len(archive.candidates([item.get("chat_id") for item in items])) != len(items)):
+        raise BrowserError("invalid or duplicate archive queue entries")
     return {
         "schema_version": 1,
         "repo": str(repo.resolve()),
@@ -1344,6 +1166,7 @@ def archive_queue_status(repo: Path) -> dict[str, Any]:
     }
 
 
+@_project_operation
 def queue_verified_archives(
     repo: Path,
     *,
@@ -1361,14 +1184,14 @@ def queue_verified_archives(
         for row in eligible:
             chat_id = str(row["chat_id"])
             prior = existing.get(chat_id)
-            if prior and prior.get("state") in {"pending", "archived"}:
+            if prior and prior.get("state") not in {"blocked_active", "blocked_unowned"}:
                 continue
             item = {
                 "chat_id": chat_id,
                 "chat_url": row.get("chat_url"),
                 "project_key": _project_key(repo),
                 "state": "pending",
-                "attempts": 0,
+                "attempts": prior.get("attempts", 0) if prior else 0,
                 "queued_utc": _utc_now(),
                 "last_error": None,
             }
@@ -1378,10 +1201,11 @@ def queue_verified_archives(
                 items.append(item)
             existing[chat_id] = item
             queued.append(chat_id)
-        _atomic_json(
-            _archive_queue_path(repo),
-            {"schema_version": 1, "items": items, "updated_utc": _utc_now()},
-        )
+        if queued:
+            _atomic_json(
+                _archive_queue_path(repo),
+                {"schema_version": 1, "items": items, "updated_utc": _utc_now()},
+            )
 
     return {
         "dry_run": not apply,
@@ -1391,6 +1215,7 @@ def queue_verified_archives(
         "queue": archive_queue_status(repo),
     }
 
+
 def _chat_has_bootstrap_markers(
     target: cdp.Target,
     *,
@@ -1398,20 +1223,9 @@ def _chat_has_bootstrap_markers(
     remote_url: str,
     control_branch: str,
 ) -> bool:
-    repository = handoff.repository_marker(remote_url)
-    if not repository:
+    if not handoff.repository_marker(remote_url):
         return False
-    required = [
-        "Do Again automation workspace bootstrap.",
-        f"Project: {repo.name}",
-        f"Repository: {repository}",
-        f"Control branch: {control_branch}",
-    ]
-    if not all(_page_contains(target, marker) for marker in required):
-        return False
-    return _page_contains(target, "DO_AGAIN_PROJECT_READY") or _page_contains(
-        target, "DO_AGAIN_HANDOFF_READY"
-    )
+    return _bootstrap_acknowledged(target, _bootstrap_header(repo, remote_url, control_branch))
 
 
 def _verify_historical_chat_ownership(
@@ -1431,11 +1245,14 @@ def _verify_historical_chat_ownership(
         target = cdp.create_target(port, chat_url, background=True)
         created = True
     try:
-        target, _ = wait_for_authenticated(
+        live, _ = wait_for_authenticated(
             port, chat_url=chat_url, timeout=30.0, target=target
         )
+        check_destination(chat_url, live.url)
+        if live.id != target.id:
+            raise BrowserError("historical Chat tab changed")
         owned = _chat_has_bootstrap_markers(
-            target,
+            live,
             repo=repo,
             remote_url=remote_url,
             control_branch=control_branch,
@@ -1450,14 +1267,13 @@ def _verify_historical_chat_ownership(
             cdp.close_target(port, target.id)
 
 
+@_project_operation
 def verify_candidate_chat(
     repo: Path,
     chat_id: str,
 ) -> dict[str, Any]:
     repo = repo.resolve()
-    chat_id = str(chat_id).strip()
-    if not chat_id:
-        raise BrowserError("chat id is required")
+    archive.candidates([chat_id])
     if chat_id in _all_bound_chat_ids():
         return {
             "chat_id": chat_id,
@@ -1516,117 +1332,87 @@ def verify_candidate_chat(
     }
 
 
-_ARCHIVE_CHAT_JS = r"""(() => {
-const visible = el => {
-  if (!el) return false;
-  const r = el.getBoundingClientRect();
-  const s = getComputedStyle(el);
-  return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-};
-const text = el => String(el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
-
-const archiveButtons = Array.from(document.querySelectorAll('button,[role="menuitem"]'))
-  .filter(visible)
-  .filter(el => /^archive( chat| conversation)?$/i.test(text(el)));
-if (archiveButtons.length === 1) {
-  archiveButtons[0].click();
-  return 'clicked_archive';
-}
-if (archiveButtons.length > 1) return 'ambiguous_archive';
-
-const menuButtons = Array.from(document.querySelectorAll('button'))
-  .filter(visible)
-  .filter(el => {
-    const label = text(el);
-    return /^(more|more options|conversation options)$/i.test(label) ||
-      /more options|conversation options/i.test(el.getAttribute('aria-label') || '');
-  });
-if (menuButtons.length !== 1) return menuButtons.length ? 'ambiguous_menu' : 'no_menu';
-menuButtons[0].click();
-return 'opened_menu';
-})()"""
-
-
-def _archive_chat_via_ui(target: cdp.Target) -> str:
-    first = str(cdp.evaluate(target, _ARCHIVE_CHAT_JS, timeout=10.0, user_gesture=True) or "")
-    if first == "clicked_archive":
-        return first
-    if first != "opened_menu":
-        raise BrowserError(f"archive control unavailable: {first or 'unknown'}")
-    time.sleep(0.2)
-    second = str(cdp.evaluate(target, _ARCHIVE_CHAT_JS, timeout=10.0, user_gesture=True) or "")
-    if second != "clicked_archive":
-        raise BrowserError(f"archive action unavailable after opening menu: {second or 'unknown'}")
-    return second
-
-
-def process_archive_queue(repo: Path) -> dict[str, Any]:
+@_project_operation
+def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None) -> dict[str, Any]:
     repo = repo.resolve()
+    selected = archive.candidates(candidate_ids)
+    path = _archive_queue_path(repo)
     queue = archive_queue_status(repo)
-    items = list(queue["items"])
-    if not items:
+    pending = [row for row in queue["items"] if row.get("state") in ("pending", "retry")
+               and (candidate_ids is None or row["chat_id"] in selected)]
+    if not pending:
         return queue
 
-    browser = ensure_browser_running(verify_auth=True)
-    port = int(browser["port"])
-    bound = _all_bound_chat_ids()
-    registry = _read_json(_owned_chat_registry_path(repo))
-    chats = registry.get("chats") if isinstance(registry.get("chats"), list) else []
-    owned = {str(row.get("chat_id") or ""): row for row in chats}
+    key = _project_key(repo)
+    registry_path = _owned_chat_registry_path(repo)
+    registry = _transition_record(registry_path)
+    owned = archive.owned(registry, repo, key)
+    saved = request_fingerprint(queue)
+    port = None
 
-    for item in items:
-        if item.get("state") == "archived":
-            continue
-        chat_id = str(item.get("chat_id") or "")
-        row = owned.get(chat_id)
+    def persist():
+        nonlocal saved
+        if request_fingerprint(archive_queue_status(repo)) != saved:
+            raise BrowserSubmissionUncertain("archive queue changed during processing")
+        queue["updated_utc"] = _utc_now()
+        _atomic_json(path, {k: queue[k] for k in ("schema_version", "items", "updated_utc")})
+        saved = request_fingerprint(queue)
+
+    for item in pending:
+        identity = item["chat_id"]
+        row = owned.get(identity)
         if not row:
-            item["state"] = "blocked_unowned"
-            item["last_error"] = "chat is not in the verified owned-chat registry"
-            continue
-        if chat_id in bound:
-            item["state"] = "blocked_active"
-            item["last_error"] = "chat is currently bound to an active project"
-            continue
+            item.update(state="blocked_unowned", last_error="missing verified Chat ownership")
+        elif identity in _all_bound_chat_ids():
+            item.update(state="blocked_active", last_error="chat is currently bound to a project")
+        elif (item.get("project_key") != key or item.get("chat_url") != row["chat_url"]
+              or row["archive_state"] != "active"):
+            item.update(state="blocked_changed", last_error="archive target does not match active ownership")
+        else:
+            def recheck():
+                if (identity in _all_bound_chat_ids() or _transition_record(registry_path) != registry
+                        or request_fingerprint(archive_queue_status(repo)) != saved):
+                    raise BrowserError("archive binding or reservation changed")
 
-        target = None
-        try:
-            item["attempts"] = int(item.get("attempts") or 0) + 1
-            target = cdp.create_target(
-                port,
-                str(item.get("chat_url") or row.get("chat_url") or ""),
-                background=True,
-            )
-            target, _ = wait_for_authenticated(
-                port, chat_url=target.url, timeout=30.0, target=target
-            )
-            if chat_id in _all_bound_chat_ids():
-                raise BrowserError("chat became active before archive")
-            outcome = _archive_chat_via_ui(target)
-            if outcome != "clicked_archive":
-                raise BrowserError(f"archive did not complete: {outcome}")
-            item["state"] = "archived"
-            item["archived_utc"] = _utc_now()
-            item["last_error"] = None
-            row["archive_state"] = "archived"
-            row["archived_utc"] = item["archived_utc"]
-        except Exception as exc:
-            if item.get("state") not in {"blocked_active", "blocked_unowned"}:
-                item["state"] = "retry"
-                item["last_error"] = f"{type(exc).__name__}: {exc}"
-        finally:
-            if target is not None:
-                cdp.close_target(port, target.id)
-
-    _atomic_json(
-        _archive_queue_path(repo),
-        {"schema_version": 1, "items": items, "updated_utc": _utc_now()},
-    )
-    registry["chats"] = chats
-    registry["updated_utc"] = _utc_now()
-    _atomic_json(_owned_chat_registry_path(repo), registry)
+            target = None
+            try:
+                item["attempts"] = int(item.get("attempts") or 0) + 1
+                if port is None:
+                    port = int(ensure_browser_running(verify_auth=True)["port"])
+                url = row["chat_url"]
+                created = cdp.create_target(port, url, background=True)
+                live, _ = wait_for_authenticated(port, chat_url=url, timeout=30.0, target=created)
+                check_destination(url, live.url)
+                if live.id != created.id:
+                    raise BrowserError("archive target tab changed")
+                target = live
+                recheck()
+                item.update(state="dispatching", last_error=None)
+                persist()
+                if _archive_chat_via_ui(live, recheck=recheck) != "archive_confirmed":
+                    raise BrowserSubmissionUncertain("archive click was not independently confirmed")
+                try:
+                    recheck()
+                except BrowserError as exc:
+                    raise BrowserSubmissionUncertain("archive evidence changed after the click") from exc
+            except BrowserSubmissionUncertain:
+                item.update(state="archive_uncertain", last_error="inspect the original archive action before retrying")
+            except BrowserError as exc:
+                item.update(state="retry", last_error=str(exc)[:512])
+            except Exception as exc:
+                state = "archive_uncertain" if item.get("state") == "dispatching" else "retry"
+                item.update(state=state, last_error=type(exc).__name__)
+            else:
+                when = _utc_now()
+                item.update(state="archived", archived_utc=when, last_error=None)
+                row.update(archive_state="archived", archived_utc=when)
+                registry["updated_utc"] = when
+                _atomic_json(registry_path, registry)
+            finally:
+                if target is not None and item.get("state") not in {"dispatching", "archive_uncertain"}:
+                    cdp.close_target(port, target.id)
+        persist()
     return archive_queue_status(repo)
-
-
 
 
 def _control_worktree_for_repo(repo: Path) -> Path:
@@ -1652,23 +1438,6 @@ def _build_rollover_checkpoint(
     objective: str = "Continue the existing Do Again automation goal from Git and receipts.",
 ) -> dict[str, Any]:
     return handoff.checkpoint(repo.resolve(), _control_worktree_for_repo(repo), record, token, objective, _utc_now())
-
-
-def _conversation_pressure_chars(target: cdp.Target) -> int:
-    expression = "(() => {" + _MESSAGE_NODES_JS + r"""
-const nodes = messageNodes();
-return nodes.reduce((sum, el) => sum + String(el.innerText || el.textContent || '').length, 0);
-})()"""
-    try:
-        value = cdp.evaluate(target, expression, timeout=10.0)
-    except Exception:
-        # Proactive rollover is best-effort. A transient metrics read must not
-        # block receipt delivery; the context-limit warning remains the hard fallback.
-        return 0
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
 
 
 def _rollover_needed(target: cdp.Target) -> bool:
@@ -1732,9 +1501,11 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
     check_binding()
     if stored.get("state") != "bound":
         persist("prepared")
-    target = cdp.create_target(port, CHATGPT_URL, background=True)
+    created = cdp.create_target(port, CHATGPT_URL, background=True)
     try:
-        target, _ = wait_for_authenticated(port, chat_url=target.url, timeout=30.0, target=target)
+        target, _ = wait_for_authenticated(port, chat_url=CHATGPT_URL, timeout=30.0, target=created)
+        if target.id != created.id:
+            raise BrowserError("successor Chat tab changed before dispatch")
         dispatch = {}
 
         def reserve():
@@ -1763,7 +1534,8 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
             persist("failed", rejection="unexpected_reply", successor_chat_url=url or None)
             raise BrowserError("successor chat did not acknowledge the exact handoff token"
                                if checkpoint is not None else "ChatGPT bootstrap did not return the exact readiness marker")
-        if not _chat_id(url) or _chat_id(url) == _chat_id(previous) or _chat_id(url) in _all_bound_chat_ids():
+        check_destination(CHATGPT_URL, url, after=True)
+        if _chat_id(url) == _chat_id(previous) or _chat_id(url) in _all_bound_chat_ids():
             raise BrowserError("successor chat did not bind a distinct conversation URL")
         reply = hashlib.sha256(answer.encode()).hexdigest()
         accepted = dict(tx["dispatch"], accepted_chat_url=url, reply_sha256=reply, accepted_user_turns=1)
@@ -1798,7 +1570,7 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
                     _atomic_json(_project_record_path(repo), dict(current, pending_handoff_token=token))
             persist("submission_uncertain" if uncertain else "failed", error_type=type(exc).__name__)
         if not uncertain:
-            cdp.close_target(port, target.id)
+            cdp.close_target(port, created.id)
             raise
         if isinstance(exc, BrowserSubmissionUncertain):
             raise
@@ -1807,22 +1579,39 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
         ) from exc
 
 
+def _check_predecessor(target, previous):
+    check_destination(previous, target.url)
+    state = _composer_state(target, "")
+    check_destination(previous, state.get("url"))
+    if state.get("busy") is not False or state.get("empty") is not True:
+        raise BrowserError("rollover requires an idle predecessor with no draft")
+
+
 def _retire_predecessor(repo, transaction, port, old_target, target):
     previous = transaction["predecessor_chat_url"]
     try:
-        registry = _read_json(_owned_chat_registry_path(repo))
+        registry = _transition_record(_owned_chat_registry_path(repo))
         previous_id = _chat_id(previous)
-        if any(row.get("chat_id") == previous_id for row in registry.get("chats", [])):
+        owned = archive.owned(registry, repo, _project_key(repo))
+        if previous_id not in owned or owned[previous_id]["chat_url"] != previous:
+            transaction["archive_state"] = "blocked_unowned"
+        elif previous_id in _all_bound_chat_ids():
+            transaction["archive_state"] = "blocked_active"
+        elif old_target is not None and old_target.id != target.id:
+            _check_predecessor(old_target, previous)
             queue_verified_archives(repo, candidate_ids=[previous_id], apply=True)
-            items = process_archive_queue(repo).get("items", [])
+            items = process_archive_queue(repo, candidate_ids=[previous_id]).get("items", [])
             archived = next((row for row in items if row.get("chat_id") == previous_id), {})
             transaction["archive_state"] = archived.get("state") or "pending"
             if archived.get("last_error"):
                 transaction["archive_error"] = archived["last_error"]
-        else:
-            transaction["archive_state"] = "blocked_unowned"
-        if old_target is not None and old_target.id != target.id:
-            cdp.close_target(port, old_target.id)
+            if transaction["archive_state"] == "archived" and previous_id not in _all_bound_chat_ids():
+                try:
+                    _check_predecessor(old_target, previous)
+                except BrowserError:
+                    transaction["archive_error"] = "preserved the original tab after an activity or destination change"
+                else:
+                    cdp.close_target(port, old_target.id)
     except Exception as exc:
         transaction.update(archive_state="retry", archive_error=f"{type(exc).__name__}: {exc}"[:512])
     path = _rollover_transaction_path(repo)
@@ -1911,6 +1700,14 @@ def register_project(
     return value
 
 
+def _bootstrap_header(repo: Path, remote_url: str, control_branch: str) -> str:
+    return f"""Do Again automation workspace bootstrap.
+
+Project: {repo.name}
+Repository: {handoff.repository_marker(remote_url) or '[remote withheld]'}
+Control branch: {control_branch}"""
+
+
 def _bootstrap_prompt(
     repo: Path,
     remote_url: str,
@@ -1918,11 +1715,7 @@ def _bootstrap_prompt(
     *,
     readiness_marker: str | None = "DO_AGAIN_PROJECT_READY",
 ) -> str:
-    prompt = f"""Do Again automation workspace bootstrap.
-
-Project: {repo.name}
-Repository: {handoff.repository_marker(remote_url) or '[remote withheld]'}
-Control branch: {control_branch}
+    prompt = _bootstrap_header(repo, remote_url, control_branch) + """
 
 When development work is requested in this conversation, use the Do Again request/receipt loop for local execution. Submit scoped request JSON files under automation/do_again/requests on the control branch, read matching receipts under automation/do_again/receipts, inspect failures, and iterate until the goal is actually complete. Do not claim a local action succeeded without a receipt."""
     if readiness_marker:
@@ -2075,8 +1868,6 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
         check_destination(record["chat_url"], target.url)
         if _page_contains(target, marker):
             return {"response": "marker_visible", "chat_url": target.url}
-        if _assistant_snapshot(target).get("busy"):
-            raise BrowserError("ChatGPT is still generating; retry delivery later")
         return send_message(
             target, message, timeout=180.0, wait_for_response=False,
             expected_chat_url=record["chat_url"], required_route=route,
@@ -2086,8 +1877,7 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
 
     rollover = _context_limit_warning(target) if single else _rollover_needed(target)
     if rollover:
-        if _assistant_snapshot(target).get("busy"):
-            raise BrowserError("rollover needed while ChatGPT is still busy; retrying later")
+        _check_predecessor(target, chat_url)
         if _page_contains(target, marker):
             return {"response": "marker_visible", "chat_url": target.url}
         target, record = _rollover_project_chat(repo, record, port=port, old_target=target)
@@ -2097,7 +1887,10 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
     except BrowserSubmissionUncertain:
         raise
     except BrowserError:
-        if rollover or reserved or not _context_limit_warning(target) or _assistant_snapshot(target).get("busy"):
+        if rollover or reserved or not _context_limit_warning(target):
             raise
+        _check_predecessor(target, chat_url)
+        if _page_contains(target, marker):
+            return {"response": "marker_visible", "chat_url": target.url}
         target, record = _rollover_project_chat(repo, project_record(repo), port=port, old_target=target)
         return submit()
