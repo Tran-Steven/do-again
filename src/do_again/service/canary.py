@@ -117,19 +117,31 @@ def _deliver(agent: CanaryAgent, binding: dict, receipt: dict) -> None:
         token = secrets.token_hex(16)
         prompt, _ = challenge([receipt], agent.branch, token, "canary")
         proof = {"control_branch": agent.branch}
+        reserved = None
 
-        def reserve() -> None:
+        def check_binding() -> None:
             if _context(agent) != binding or agent.terminal() != receipt:
                 raise OperatorError("canary context changed before dispatch")
             read_canary.validate(agent.request, *agent.scope)
+
+        def reserve() -> None:
+            nonlocal reserved
+            check_binding()
             row = receipt_proof.reservation(agent.repo, [receipt], token, "canary", url, proof, time.time())
             reserve_bytes(path, canonical_json(row) + b"\n")
             if "fixture" in agent.executor.status:
                 agent.executor.reserve_notice(row["reservation_sha256"])
+            reserved = row
+
+        def before_press() -> bool:
+            if reserved is None or ordinary_file(path) != canonical_json(reserved) + b"\n":
+                return False
+            check_binding()
+            return True
 
         browser.send_message(target, prompt, wait_for_response=False, expected_chat_url=url,
                              required_route=read_canary.ROUTE, before_dispatch=reserve, evidence=proof,
-                             verify_reservation=True)
+                             before_press=before_press, verify_reservation=True)
     row = json.loads(ordinary_file(path))
     _, expected = receipt_proof.validate(agent.repo, [receipt], row, "canary")
     result = {"request_fingerprint": agent.scope[1], "receipt_fingerprint": request_fingerprint(receipt),

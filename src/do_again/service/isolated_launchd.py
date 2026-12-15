@@ -3,12 +3,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import plistlib
-import re
 import subprocess
 import sys
 import time
+from xml.parsers.expat import ExpatError
 
-from ..core.control import read_journal
+from ..core.control import read_journal, read_record_bytes
+from ..platforms.macos import launchd_state, service_definition_path
 from .runtime import ensure_packaged_runtime
 from ..core.schema import OperatorError, atomic_json, utc_now
 from .isolated_enrollment import (
@@ -16,17 +17,14 @@ from .isolated_enrollment import (
 )
 
 
-def _service_layout(source_repo: Path) -> tuple[dict, dict, str, Path]:
-    layout, config = enrolled_config(source_repo)
+def _service_layout(source_repo: Path, *, activating: bool = False) -> tuple[dict, dict, str, Path]:
+    layout, config = enrolled_config(source_repo) if activating else (_private_layout(source_repo), {})
     if sys.platform != "darwin" or not hasattr(os, "getuid"):
         raise OperatorError("isolated background installation currently requires macOS")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         raise OperatorError("isolated background service must not run as root")
     label = "io.github.tran-steven.do-again.isolated." + layout["key"]
-    plist = Path.home() / "Library" / "LaunchAgents" / (label + ".plist")
-    if plist.is_symlink():
-        raise OperatorError("isolated service plist must not be a symlink")
-    return layout, config, label, plist
+    return layout, config, label, service_definition_path(label)
 
 
 def _launchctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -44,8 +42,11 @@ def _domain() -> str:
     return "gui/" + str(os.getuid())
 
 
-def _service_loaded(label: str) -> bool:
-    return _launchctl("print", _domain() + "/" + label, check=False).returncode == 0
+def _probe(label: str) -> tuple[bool, bool | None, int | None]:
+    try:
+        return launchd_state(label, _launchctl("print", _domain() + "/" + label, check=False))
+    except ValueError as exc:
+        raise OperatorError(str(exc)) from exc
 
 
 def _runtime_dir(layout: dict) -> Path:
@@ -60,13 +61,15 @@ def _runtime_status(layout: dict) -> dict:
 
 
 def _verified_plist(path: Path, label: str) -> dict | None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise OperatorError("isolated launchd configuration is unsafe")
     if not path.exists():
         return None
-    if path.is_symlink() or not path.is_file():
+    if not path.is_file() or path.stat().st_nlink != 1:
         raise OperatorError("isolated launchd configuration is unsafe")
     try:
-        value = plistlib.loads(path.read_bytes())
-    except (OSError, ValueError) as exc:
+        value = plistlib.loads(read_record_bytes(path))
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as exc:
         raise OperatorError("isolated launchd configuration is unreadable") from exc
     if not isinstance(value, dict) or value.get("Label") != label:
         raise OperatorError("existing launchd service is not owned by this isolated project")
@@ -100,8 +103,8 @@ def _expected_plist(layout: dict, label: str, python: str) -> dict:
     }
 
 
-def _prepare_launch(source_repo: Path, *, install: bool) -> tuple[str, Path]:
-    layout, config, label, plist = _service_layout(source_repo)
+def _prepare_launch(source_repo: Path, *, install: bool):
+    layout, config, label, plist = _service_layout(source_repo, activating=True)
     require_enrollment_binding(layout, config)
     python = str(Path(sys.executable).resolve())
     if not Path(python).is_file():
@@ -123,50 +126,59 @@ def _prepare_launch(source_repo: Path, *, install: bool) -> tuple[str, Path]:
         with plist.open("xb") as stream:
             stream.write(plistlib.dumps(expected, sort_keys=True))
         os.chmod(plist, 0o644)
-    return label, plist
+    def guard() -> None:
+        current = _service_layout(source_repo, activating=True)
+        if current != (layout, config, label, plist) or _verified_plist(plist, label) != expected:
+            raise OperatorError("isolated launch authorization changed during preparation")
+        require_enrollment_binding(layout, config)
+
+    return label, plist, guard
+
+
+def _activate(source_repo: Path, *, install: bool) -> dict:
+    label, plist, guard = _prepare_launch(source_repo, install=install)
+    loaded, running, _ = _probe(label)
+    if running is None:
+        raise OperatorError("isolated service activity is unknown, refusing activation")
+    if not loaded or not install and not running:
+        guard()
+        if loaded:
+            _launchctl("kickstart", _domain() + "/" + label)
+        else:
+            _launchctl("bootstrap", _domain(), str(plist))
+    status = isolated_service_status(source_repo)
+    if not status["launchd_loaded"]:
+        raise OperatorError("isolated service registration was not confirmed")
+    return status
 
 
 def install_isolated_service(source_repo: Path) -> dict:
-    label, plist = _prepare_launch(source_repo, install=True)
-    if not _service_loaded(label):
-        _launchctl("bootstrap", _domain(), str(plist))
-    return isolated_service_status(source_repo)
+    return _activate(source_repo, install=True)
 
 
 def start_isolated_service(source_repo: Path) -> dict:
-    label, plist = _prepare_launch(source_repo, install=False)
-    status = isolated_service_status(source_repo)
-    if status["process_running"]:
-        return status
-    if status["launchd_loaded"]:
-        _launchctl("kickstart", _domain() + "/" + label)
-    else:
-        _launchctl("bootstrap", _domain(), str(plist))
-    return isolated_service_status(source_repo)
+    return _activate(source_repo, install=False)
 
 
 def stop_isolated_service(source_repo: Path) -> dict:
-    layout, config, label, plist = _service_layout(source_repo)
-    if _service_loaded(label):
+    _, _, label, _ = _service_layout(source_repo)
+    if _probe(label)[0]:
         _launchctl("bootout", _domain() + "/" + label)
-    return isolated_service_status(source_repo)
+    status = isolated_service_status(source_repo)
+    if status["launchd_loaded"] or status["process_running"] is not False:
+        raise OperatorError("isolated service stop was not confirmed")
+    return status
 
 
 def isolated_service_status(source_repo: Path) -> dict:
-    layout, config, label, plist = _service_layout(source_repo)
-    loaded = _service_loaded(label)
-    pid = None
-    if loaded:
-        details = _launchctl("print", _domain() + "/" + label, check=False)
-        found = re.search(r"\bpid\s*=\s*(\d+)", details.stdout)
-        if found:
-            pid = int(found.group(1))
+    layout, _, label, plist = _service_layout(source_repo)
+    loaded, running, pid = _probe(label)
     return {
         "state": "installed" if _verified_plist(plist, label) is not None else "not_installed",
         "label": label,
         "installed": plist.exists(),
         "launchd_loaded": loaded,
-        "process_running": pid is not None,
+        "process_running": running,
         "pid": pid,
         "source_repo": str(layout["source_repo"]),
         "run": _runtime_status(layout),

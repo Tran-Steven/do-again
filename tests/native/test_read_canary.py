@@ -186,6 +186,25 @@ class ReadCanaryTests(unittest.TestCase):
         self.assertFalse(self.ui.messages)
         self.ui.enter.assert_called_once()
 
+    def test_epoch_change_after_notice_reservation_prevents_enter_and_preserves_original_claim(self):
+        original = self.ui.admission.side_effect
+
+        def changed(repo, **kwargs):
+            status = original(repo, **kwargs)
+            if (self.history / "gesture.json").exists():
+                return status | {"epoch": status["epoch"] + 2}
+            return status
+
+        self.ui.admission.side_effect = changed
+        self.invoke(2)
+        saved = (self.history / "gesture.json").read_bytes()
+        self.ui.admission.side_effect = original
+        self.ui.draft = ""
+        self.invoke(2)
+        self.assertEqual((self.history / "gesture.json").read_bytes(), saved)
+        self.ui.enter.assert_not_called()
+        self.issue.assert_called_once()
+
     def test_route_drift_during_persistence_stops_before_enter_and_preserves_uncertainty(self):
         def composer(target, text, **kwargs):
             snapshot = self.ui.compose(target, text, **kwargs)

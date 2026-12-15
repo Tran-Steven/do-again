@@ -23,7 +23,7 @@ from ..core.schema import OperatorError
 from ..supervisor.admission import reject_legacy_runtime
 from ..platforms.detect import detect_platform
 from ..platforms.linux import service_definition_path as linux_service_definition_path
-from ..platforms.macos import service_definition_path as macos_service_definition_path
+from ..platforms.macos import launchd_state, service_definition_path as macos_service_definition_path
 from ..platforms.windows import service_name as windows_service_name
 
 
@@ -323,16 +323,12 @@ def _launchctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[st
 def _macos_status(layout: RuntimeLayout) -> dict:
     result = _base_status(layout.repo, layout)
     result["installed"] = macos_service_definition_path(layout.label).is_file()
-    proc = _launchctl("print", f"{_domain()}/{layout.label}", check=False)
-    if proc.returncode:
-        output = (proc.stderr or proc.stdout).lower()
-        if not re.search(rf'could not find service\s+"{re.escape(layout.label)}"', output):
-            raise ServiceError("launchd could not verify the project service")
-        return dict(result, stopped=True)
-    owner = re.search(r"(?m)^\s*pid\s*=\s*([1-9]\d*)\s*$", proc.stdout)
-    pid = int(owner[1]) if owner else None
-    active = re.search(r"(?m)^\s*state\s*=\s*running\s*$", proc.stdout)
-    return dict(result, running=bool(active and pid), pid=pid, stopped=False)
+    probe = _launchctl("print", f"{_domain()}/{layout.label}", check=False)
+    try:
+        loaded, running, pid = launchd_state(layout.label, probe)
+    except ValueError as exc:
+        raise ServiceError(str(exc)) from exc
+    return dict(result, running=running, pid=pid, stopped=not loaded)
 
 
 def _linux_unit_name(layout: RuntimeLayout) -> str:
