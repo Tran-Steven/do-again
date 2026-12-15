@@ -781,51 +781,51 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertIn("FIXED created missing runtime directories", output.getvalue())
 
     def test_doctor_fix_does_not_touch_dirty_existing_control_worktree(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp):
             repo = self.make_repo(Path(tmp))
             layout = runtime_layout(repo)
-            layout.control_worktree.mkdir(parents=True)
+            git(repo, "worktree", "add", "--detach", str(layout.control_worktree), "HEAD")
+            dirty = layout.control_worktree / "README.md"
+            dirty.write_text("local edits")
             output = io.StringIO()
-            real_run = subprocess.run
-            def doctor_git(argv, *args, **kwargs):
-                if argv[:4] == ["git", "-C", str(layout.control_worktree), "rev-parse"]:
-                    return subprocess.CompletedProcess(argv, 0, str(layout.control_worktree), "")
-                if argv[:4] == ["git", "-C", str(layout.control_worktree), "status"]:
-                    return subprocess.CompletedProcess(argv, 0, " M unsafe\n", "")
-                return real_run(argv, *args, **kwargs)
             with (
+                patch.dict(os.environ, GIT_DIR=str(repo / ".git"), GIT_WORK_TREE=str(repo)),
                 patch("do_again.cli.runtime_layout", return_value=layout),
                 patch("do_again.cli.service_status", return_value={"installed": True, "running": True}),
-                patch("do_again.cli.subprocess.run", side_effect=doctor_git),
                 patch("do_again.cli._ensure_control_worktree") as ensure_control,
                 redirect_stdout(output),
             ):
                 rc = doctor(str(repo), fix=True)
             self.assertEqual(rc, 1)
             ensure_control.assert_not_called()
+            self.assertEqual(dirty.read_text(), "local edits")
             self.assertIn("ACTION control_worktree: existing control worktree is dirty or unhealthy", output.getvalue())
 
+    def test_doctor_rejects_a_clean_subdirectory_of_the_linked_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp):
+            repo = self.make_repo(Path(tmp))
+            layout = runtime_layout(repo)
+            git(repo, "worktree", "add", "--detach", str(layout.root), "HEAD")
+            layout.control_worktree.mkdir()
+            output = io.StringIO()
+            with patch("do_again.cli.service_status", return_value={}), redirect_stdout(output):
+                self.assertEqual(doctor(str(repo)), 1)
+            self.assertIn("FAIL control_worktree", output.getvalue())
+            self.assertFalse(layout.state_dir.exists())
+
     def test_doctor_reports_browser_auth_as_manual_action(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp):
             repo = self.make_repo(Path(tmp))
             (repo / "do-again.toml").write_text(
                 '[do_again]\ncontrol_branch = "operator-control"\nbrowser = true\n',
                 encoding="utf-8",
             )
             layout = runtime_layout(repo)
-            layout.control_worktree.mkdir(parents=True)
+            git(repo, "worktree", "add", "--detach", str(layout.control_worktree), "HEAD")
             output = io.StringIO()
-            real_run = subprocess.run
-            def doctor_git(argv, *args, **kwargs):
-                if argv[:4] == ["git", "-C", str(layout.control_worktree), "rev-parse"]:
-                    return subprocess.CompletedProcess(argv, 0, str(layout.control_worktree), "")
-                if argv[:4] == ["git", "-C", str(layout.control_worktree), "status"]:
-                    return subprocess.CompletedProcess(argv, 0, "", "")
-                return real_run(argv, *args, **kwargs)
             with (
                 patch("do_again.cli.runtime_layout", return_value=layout),
                 patch("do_again.cli.service_status", return_value={"installed": True, "running": True}),
-                patch("do_again.cli.subprocess.run", side_effect=doctor_git),
                 patch("do_again.cli.discover_browser", return_value=Path("/Applications/Chrome.app")),
                 patch("do_again.cli.browser_status", side_effect=[
                     {"running": True},
@@ -837,6 +837,7 @@ class CliOnboardingTests(unittest.TestCase):
                 rc = doctor(str(repo), fix=True)
             self.assertEqual(rc, 1)
             setup_browser_mock.assert_not_called()
+            self.assertIn("OK control_worktree", output.getvalue())
             self.assertIn("ACTION browser_auth: run do-again browser login", output.getvalue())
 
     def _cancel_fixture(self, *, args=None):

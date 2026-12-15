@@ -44,6 +44,7 @@ from .service.rollout import staged_upgrade
 from .service.session_summary import build_summary, render_summary, save_summary, session_start
 from .service.runtime import (
     ServiceError,
+    _check_control_worktree,
     _control_address,
     _default_policy,
     _ensure_control_worktree,
@@ -110,24 +111,16 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
             checks["runtime_dirs"] = True
 
         control_ok = False
-        if layout.control_worktree.exists():
-            probe = subprocess.run(
-                ["git", "-C", str(layout.control_worktree), "rev-parse", "--show-toplevel"],
-                text=True,
-                capture_output=True,
-            )
-            if probe.returncode == 0:
-                dirty = subprocess.run(
-                    ["git", "-C", str(layout.control_worktree), "status", "--porcelain"],
-                    text=True,
-                    capture_output=True,
-                )
-                control_ok = dirty.returncode == 0 and not dirty.stdout.strip()
-                if not control_ok:
-                    actions.append("control_worktree: existing control worktree is dirty or unhealthy")
+        present = os.path.lexists(layout.control_worktree)
+        if present:
+            try:
+                _check_control_worktree(layout)
+                control_ok = True
+            except (ServiceError, OSError):
+                actions.append("control_worktree: existing control worktree is dirty or unhealthy")
         checks["control_worktree"] = control_ok
 
-        if fix and not control_ok and not layout.control_worktree.exists():
+        if fix and not present:
             try:
                 head = _ensure_remote_control_branch(layout, create=False)
                 _ensure_control_worktree(layout, head=head)
@@ -135,7 +128,7 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
                 checks["control_worktree"] = True
             except ServiceError as exc:
                 actions.append(f"control_worktree: {exc}")
-        elif not control_ok and not layout.control_worktree.exists():
+        elif not present:
             actions.append("control_worktree: run do-again doctor --fix to create it")
 
         if service:

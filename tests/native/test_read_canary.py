@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -109,6 +110,20 @@ class ReadCanaryTests(unittest.TestCase):
             rc = daemon.main(args)
         self.assertEqual(rc, expected, output.getvalue())
         return output.getvalue()
+
+    def test_clean_alternate_checkout_cannot_hide_a_dirty_read_fixture(self):
+        other = self.root / "other"
+        other.mkdir()
+        self.init_git(other, "main")
+        (other / read_canary.NAME).write_bytes(read_canary.DATA)
+        git(other, "add", read_canary.NAME)
+        git(other, "commit", "-qm", "other")
+        self.assertEqual(canary_agent.fixture_head(self.repo), self.head)
+        (self.repo / "unexpected").write_text("local edits")
+        with patch.dict(os.environ, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other)):
+            with self.assertRaisesRegex(OperatorError, "exact clean"):
+                canary_agent.fixture_head(self.repo)
+        self.issue.assert_not_called()
 
     def test_exact_remote_claim_terminal_ack_and_reopen_have_one_gesture_total(self):
         self.invoke(0)

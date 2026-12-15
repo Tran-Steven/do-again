@@ -1,14 +1,13 @@
 """Only the reviewed request may be claimed. A disconnected or divergent tip is unresolved."""
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
-import subprocess
 
 from ..core import read_canary
 from ..core.agent import Agent
 from ..core.broker_executor import BrokerExecutor
+from ..core.control import _git_lines
 from ..core.persistence import reserve_bytes
 from ..core.schema import OperatorError, canonical_json, request_fingerprint
 from ..supervisor import admission
@@ -34,18 +33,15 @@ def exact_json(path: Path, row: dict) -> None:
 
 
 def fixture_head(repo: Path) -> str:
-    def git(*args):
-        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
-                              timeout=10, check=True).stdout.decode().strip()
-
-    head = git("rev-parse", "HEAD")
-    data = ordinary_file(repo / read_canary.NAME, 53)
-    read_canary.expected_result(data)
-    blob = hashlib.sha1(b"blob 53\0" + data).hexdigest()
-    if (git("branch", "--show-current") != "main" or git("status", "--porcelain")
-            or git("ls-tree", "-r", head) != f"100644 blob {blob}\t{read_canary.NAME}"):
+    read_canary.expected_result(ordinary_file(repo / read_canary.NAME, len(read_canary.DATA)))
+    rows = _git_lines(repo, "rev-parse", "--show-toplevel", "HEAD")
+    if (len(rows) != 2 or Path(rows[0]).resolve() != repo.resolve()
+            or _git_lines(repo, "rev-parse", f"{rows[1]}^{{tree}}") != [read_canary.TREE]
+            or _git_lines(repo, "branch", "--show-current") != ["main"]
+            or _git_lines(repo, "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
+                          "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")):
         raise OperatorError("canary requires the exact clean one-file main tree")
-    return head
+    return rows[1]
 
 
 class CanaryExecutor(BrokerExecutor):

@@ -248,9 +248,14 @@ def _ensure_control_worktree(layout: RuntimeLayout, *, head: str | None = None) 
         control.parent.mkdir(parents=True, exist_ok=True)
         head = head or _ensure_remote_control_branch(layout, create=False)
         _run(["git", "-C", str(layout.repo), "worktree", "add", "--detach", str(control), f"{head}^{{commit}}"])
+    _check_control_worktree(layout, expected=head if created else None)
+
+
+def _check_control_worktree(layout: RuntimeLayout, *, expected: str | None = None) -> None:
+    control = layout.control_worktree
     try:
-        verified_control_address(layout.repo, control, layout.remote, detached=created)
-        clean_control_head(control, layout.branch, head if created else None)
+        verified_control_address(layout.repo, control, layout.remote, detached=expected is not None)
+        clean_control_head(control, layout.branch, expected)
     except OperatorError as exc:
         raise ServiceError(f"control worktree is dirty or unrelated: {exc}") from exc
 
