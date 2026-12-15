@@ -22,7 +22,7 @@ from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
 from .control import (
     CONTROL_RECORD_BYTES, CONTROL_STATUS, cancellation_status, clean_control_head, control_git,
-    control_records_at, control_stat, single_path_commit,
+    control_records_at, control_stat, push_control, single_path_commit,
 )
 from .progress import receipt_status
 from .schema import (
@@ -195,28 +195,27 @@ class Agent:
             raise OperatorError(f"control branch {self.branch!r} is missing from remote {self.remote!r}")
         return head
 
-    def _push_commit(self, commit: str) -> None:
-        """The remote readback determines success, including when the push response is lost."""
-        try:
-            self.git("push", "--no-follow-tags", self.remote, f"{commit}:refs/heads/{self.branch}", timeout=90)
-        except subprocess.TimeoutExpired:
-            pass
-
-    def _prior_receipt_commit(self, local: str, remote: str) -> bool:
+    def _prior_receipt_commit(self, local: str, remote: str) -> tuple[Path, bytes] | None:
         """Recognize the previous publisher's one pending terminal receipt, never arbitrary local work."""
         if self.require_git("rev-list", "--parents", "-1", local).split() != [local, remote]:
-            return False
+            return None
         message = self.require_git("show", "-s", "--format=%B", local).rstrip("\n")
         match = re.fullmatch(r"Do Again receipt ([A-Za-z0-9._-]{8,160}): ([a-z_]+)", message)
         if not match:
-            return False
+            return None
         rid, state = match.groups()
+        relative = self.receipt_relative(rid)
         paths = self.require_git("diff", "--no-renames", "--ignore-submodules=none", "--name-status",
                                  remote, local).splitlines()
-        if paths != ["A\t" + self.receipt_relative(rid).as_posix()]:
-            return False
+        if paths != ["A\t" + relative.as_posix()]:
+            return None
         request, receipt = self._receipt_pair(local, rid)
-        return receipt["state"] == state and self.matching_receipt_ledger(request, receipt) is not None
+        ledger = self.matching_receipt_ledger(request, receipt)
+        if (receipt["state"] != state or ledger is None
+                or "receipt_notification" in ledger and not self._pending_notification(ledger)):
+            return None
+        blob = control_git(self.control_worktree, "cat-file", "blob", f"{local}:{relative.as_posix()}")
+        return None if blob.returncode else (relative, blob.stdout)
 
     def _sync_control(self, *, fast_forward_only: bool, recover_receipt: bool = False) -> str | None:
         local_head = self.require_git("rev-parse", "HEAD").strip()
@@ -227,12 +226,14 @@ class Agent:
                 raise OperatorError("control changed during synchronization")
             if ((not fast_forward_only or recover_receipt)
                     and self.git("merge-base", "--is-ancestor", remote, local_head).returncode == 0):
-                if fast_forward_only and not self._prior_receipt_commit(local_head, remote):
+                record = self._prior_receipt_commit(local_head, remote) if fast_forward_only else None
+                if fast_forward_only and record is None:
                     raise OperatorError("control contains local-only commits; reconcile before publishing")
                 self._require_clean_head(local_head)
                 if self.require_git("branch", "--show-current").strip() != self.branch:
                     raise OperatorError("cannot publish detached local control work")
-                self._push_commit(local_head)
+                push_control(self.control_worktree, self.remote, self.branch, remote, local_head,
+                             record=record, git=self.git, timeout=90)
                 if self._remote_tip() != local_head:
                     raise OperatorError("publication is uncertain; inspect the remote control branch")
             else:
@@ -386,7 +387,8 @@ class Agent:
         self._check_publication(base, relative, value)
         if target.parent == self.claims_dir and not self._claimable(target.stem, value["request_fingerprint"]):
             return False
-        self._push_commit(commit)
+        push_control(self.control_worktree, self.remote, self.branch, base, commit,
+                     record=(relative, raw), git=self.git, timeout=90)
         observed = self._observe_publication(base, commit, relative)
         if observed == commit:
             return True
@@ -901,6 +903,12 @@ class Agent:
             f"Do Again receipt {request_id}: {receipt['state']}",
         )
 
+    @staticmethod
+    def _pending_notification(ledger: dict) -> bool:
+        return ledger.get("receipt_notification") == {
+            "state": "pending", "request_fingerprint": ledger.get("request_fingerprint")
+        }
+
     def notify_receipt(self, receipt: dict[str, Any]) -> None:
         if self.receipt_callback is None:
             return
@@ -912,12 +920,7 @@ class Agent:
             or request_fingerprint(ledger.get("receipt")) != request_fingerprint(receipt)
         ):
             return
-        notification = ledger.get("receipt_notification")
-        if (
-            not isinstance(notification, dict)
-            or notification.get("state") != "pending"
-            or notification.get("request_fingerprint") != ledger.get("request_fingerprint")
-        ):
+        if not self._pending_notification(ledger):
             return
         request, saved = self._receipt_pair(self._pinned_head(), request_id)
         if (request_fingerprint(saved) != request_fingerprint(receipt)
@@ -930,7 +933,7 @@ class Agent:
                 {
                     **ledger,
                     "receipt_notification": {
-                        **notification,
+                        **ledger["receipt_notification"],
                         "state": "accepted",
                         "accepted_at_utc": utc_now().isoformat(),
                     },
@@ -1039,12 +1042,15 @@ class Agent:
                 ledger_state = ledger.get("state")
                 stored_receipt = ledger.get("receipt")
                 if ledger_state == "terminal" and isinstance(stored_receipt, dict):
-                    if self.matching_receipt_ledger(raw, stored_receipt) is None:
+                    matched = self.matching_receipt_ledger(raw, stored_receipt)
+                    if matched is None:
                         return self.publish_conflict(
                             request=raw,
                             reason="request_id conflicts with stored terminal receipt content",
                             existing_fingerprint=str(stored_receipt.get("request_fingerprint") or "") or None,
                         )
+                    if matched != ledger or "receipt_notification" in ledger and not self._pending_notification(ledger):
+                        raise OperatorError("missing published receipt requires reconciliation")
                     if self.receipt_callback is not None and "receipt_notification" not in ledger:
                         self.write_ledger(request_id, ledger)
                     self.publish_receipt(stored_receipt)

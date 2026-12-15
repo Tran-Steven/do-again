@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import hashlib
 import json
 import math
@@ -19,7 +20,7 @@ from ..core import read_canary
 from ..core.persistence import reserve_bytes, sync_directory
 from ..core.control import (
     CANCELLATION_BYTES, CONTROL_RECORD_BYTES, CONTROL_STATUS, cancellation_status, clean_control_head,
-    control_git, control_records_at, control_stat, read_record, single_path_commit, valid_cancellation,
+    control_git, control_records_at, control_stat, push_control, read_record, single_path_commit, valid_cancellation,
 )
 from ..core.progress import STOP_STATES, queue_snapshot, receipt_status
 from ..core.schema import OperatorError, REQUEST_ID_RE, canonical_json, parse_utc, request_fingerprint, validate_request
@@ -301,11 +302,8 @@ def _publish_operator_record(layout, head: str, relative: Path, value: dict, mes
     commit = single_path_commit(layout.control_worktree, head, relative, raw, message, immutable=True)
     _control_guard(layout, head)
     check()
-    try:
-        _verification_git(layout, "push", "--no-follow-tags", layout.remote,
-                          f"{commit}:refs/heads/{layout.branch}", timeout=30)
-    except subprocess.TimeoutExpired:
-        pass
+    push_control(layout.control_worktree, layout.remote, layout.branch, head, commit,
+                 record=(relative, raw), git=partial(_verification_git, layout), timeout=30)
 
 
 def _cancel_guard(layout, rid: str) -> None:

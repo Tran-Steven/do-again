@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from do_again.core.agent import Agent
+from do_again.core.control import single_path_commit
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 
 
@@ -108,6 +109,45 @@ class AgentSyncTests(unittest.TestCase):
         self.assertNotIn("reset", self.commands(spy))
         self.assertNotIn("rebase", self.commands(spy))
 
+    def test_claim_cannot_restore_a_request_removed_by_a_remote_rewind(self):
+        request, base = self.queued_status()
+        previous = git(self.bare, "rev-parse", "operator-control^")
+        ref = "refs/heads/operator-control"
+        run = self.agent.git
+
+        def rewind(*args, **kwargs):
+            if args[0] == "push":
+                git(self.bare, "update-ref", ref, previous, base)
+            return run(*args, **kwargs)
+
+        with patch.object(self.agent, "git", side_effect=rewind) as calls, self.assertRaises(OperatorError):
+            self.agent.acquire_remote_claim(request)
+        self.assertEqual(self.commands(calls).count("push"), 1)
+        self.assertEqual(git(self.bare, "rev-parse", ref), previous)
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), base)
+        self.assertIsNone(self.agent.claim_payload(request["request_id"]))
+
+    def test_conditional_publication_rejects_an_unrelated_parent_path_or_payload_before_transport(self):
+        _, base = self.queued_status()
+        path = Path("automation/do_again/agent_status.json")
+        raw = b'{\n  "state": "ready"\n}\n'
+
+        def build(relative, content):
+            return single_path_commit(self.control, base, relative, content, "fixture", immutable=False)
+
+        tree = git(self.control, "rev-parse", build(path, raw) + "^{tree}")
+        orphan = git(self.control, "commit-tree", tree, "-m", "unrelated")
+        for candidate in (orphan, build(path.with_name("other.json"), raw), build(path, raw.rstrip())):
+            with (
+                self.subTest(commit=candidate),
+                patch("do_again.core.agent.single_path_commit", return_value=candidate),
+                patch.object(self.agent, "git", wraps=self.agent.git) as calls,
+            ):
+                with self.assertRaisesRegex(OperatorError, "reservation"):
+                    self.agent.publish_json(path, {"state": "ready"}, "status")
+                self.assertNotIn("push", self.commands(calls))
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control"), base)
+
     def test_branch_switch_during_claim_does_not_advance_the_other_branch(self):
         request, base = self.queued_status()
         run = self.agent.git
@@ -144,7 +184,7 @@ class AgentSyncTests(unittest.TestCase):
         pushes = [c.args for c in spy.call_args_list if c.args[0] == "push"]
         self.assertEqual(len(pushes), 1)
         self.assertNotIn("fetch", self.commands(spy))
-        self.assertIn(f"{remote}:refs/heads/operator-control", pushes[0])
+        self.assertIn(f"{remote}^{{commit}}:refs/heads/operator-control", pushes[0])
         self.assertEqual(git(self.bare, "rev-parse", remote + "^"), base)
         path = self.agent.claim_relative(request["request_id"]).as_posix()
         self.assertEqual(git(self.bare, "diff", "--name-only", base, remote), path)
@@ -352,6 +392,24 @@ class AgentSyncTests(unittest.TestCase):
             "local update\n",
         )
 
+    def test_explicit_sync_cannot_recreate_a_branch_deleted_during_publication(self):
+        base = git(self.control, "rev-parse", "HEAD")
+        git(self.control, "commit", "--allow-empty", "-qm", "local work")
+        local = git(self.control, "rev-parse", "HEAD")
+        ref = "refs/heads/operator-control"
+        run = self.agent.git
+
+        def remove_branch(*args, **kwargs):
+            if args[0] == "push":
+                git(self.bare, "update-ref", "-d", ref, base)
+            return run(*args, **kwargs)
+
+        with patch.object(self.agent, "git", side_effect=remove_branch) as calls, self.assertRaises(OperatorError):
+            self.agent.sync()
+        self.assertEqual(self.commands(calls).count("push"), 1)
+        self.assertEqual(git(self.bare, "for-each-ref", ref), "")
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), local)
+
     def test_explicit_sync_requires_reconciliation_on_divergence(self):
         git(self.control, "commit", "--allow-empty", "-qm", "local work")
         local = git(self.control, "rev-parse", "HEAD")
@@ -365,6 +423,7 @@ class AgentSyncTests(unittest.TestCase):
         self.assertEqual(git(self.bare, "rev-parse", "operator-control"), git(self.seed, "rev-parse", "HEAD"))
 
     def test_explicit_sync_pushes_only_the_selected_commit_even_if_head_changes(self):
+        git(self.control, "commit", "--allow-empty", "-qm", "first change")
         git(self.control, "commit", "--allow-empty", "-qm", "intended publication")
         selected = git(self.control, "rev-parse", "HEAD")
         run = self.agent.git
@@ -372,6 +431,7 @@ class AgentSyncTests(unittest.TestCase):
         def race(*args, **kwargs):
             if args[0] == "push":
                 git(self.control, "commit", "--allow-empty", "-qm", "later work")
+                git(self.control, "update-ref", "refs/heads/" + selected, "HEAD")
             return run(*args, **kwargs)
 
         with patch.object(self.agent, "git", side_effect=race) as spy, self.assertRaisesRegex(OperatorError, "changed"):

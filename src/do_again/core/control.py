@@ -1,6 +1,7 @@
 """Access to Git control records and single-file commit construction."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,7 @@ def clean_control_head(status: str, branch: str, expected: str | None) -> str:
 def control_git(control: Path, *args, timeout=10, text=False):
     return subprocess.run(["git", "-C", str(control), *args], capture_output=True, text=text, timeout=timeout,
                           env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
-                                   GIT_TERMINAL_PROMPT="0"))
+                                   GIT_GRAFT_FILE=os.devnull, GIT_TERMINAL_PROMPT="0"))
 
 
 def _invalid_constant(_):
@@ -184,12 +185,17 @@ def cancellation_status(control: Path, request_id: str, request: dict, *, now: f
     return "requested" if valid_cancellation(request_id, request, row, now=now) else "invalid"
 
 
-def single_path_commit(control: Path, base: str, relative: Path, raw: bytes, message: str, *, immutable: bool) -> str:
-    """Build exactly one change without moving a ref or staging the operator's checkout."""
+def _publication_name(base: str, relative: Path) -> str:
     name = relative.as_posix()
     if (not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)
             or not re.fullmatch(r"automation/do_again/[\w./-]+[.]json", name) or ".." in relative.parts):
         raise OperatorError("invalid control publication scope")
+    return name
+
+
+def single_path_commit(control: Path, base: str, relative: Path, raw: bytes, message: str, *, immutable: bool) -> str:
+    """Build exactly one change without moving a ref or staging the operator's checkout."""
+    name = _publication_name(base, relative)
     with tempfile.TemporaryDirectory(prefix="do-again-index-") as directory:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"), GIT_NO_REPLACE_OBJECTS="1",
                    GIT_NO_LAZY_FETCH="1")
@@ -211,11 +217,40 @@ def single_path_commit(control: Path, base: str, relative: Path, raw: bytes, mes
         git("read-tree", base)
         git("update-index", "--add", "--cacheinfo", "100644", blob, name)
         tree = git("write-tree").decode().strip()
-        commit = git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
-        if (git("rev-list", "--parents", "-1", commit).split() != [commit.encode(), base.encode()]
-                or git("diff-tree", "-r", "--no-renames", "--name-only", "--no-commit-id", "-z",
-                       base, commit) != name.encode() + b"\0"
-                or git("ls-tree", "-z", commit, "--", name) != expected
-                or git("cat-file", "blob", f"{commit}:{name}") != raw):
+        return git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
+
+
+def push_control(control: Path, remote: str, branch: str, base: str, commit: str, *,
+                 record: tuple[Path, bytes] | None, git, timeout: float) -> None:
+    """Compare and swap one exact tip. Only explicit sync may supply a full fast-forward."""
+    def inspect(*args):
+        result = control_git(control, *args)
+        if result.returncode:
+            raise OperatorError("could not verify control publication")
+        return result.stdout
+
+    ref = f"refs/heads/{branch}"
+    if (not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base) or len(commit) != len(base)
+            or not re.fullmatch(r"[a-f0-9]+", commit) or commit == base):
+        raise OperatorError("invalid control publication commits")
+    inspect("check-ref-format", ref)
+    if record is None:
+        inspect("merge-base", "--is-ancestor", base, commit)
+    else:
+        relative, raw = record
+        name = _publication_name(base, relative)
+        headers = inspect("cat-file", "commit", commit).partition(b"\n\n")[0].split(b"\n")
+        parents = [line for line in headers if line.startswith(b"parent ")]
+        blob = hashlib.new("sha1" if len(base) == 40 else "sha256", f"blob {len(raw)}\0".encode() + raw,
+                           usedforsecurity=False).hexdigest()
+        if (parents != [b"parent " + base.encode()]
+                or inspect("diff-tree", "-r", "--no-renames", "--ignore-submodules=none", "--name-only",
+                           "--no-commit-id", "-z", base, commit) != name.encode() + b"\0"
+                or inspect("ls-tree", "-z", commit, "--", name) != f"100644 blob {blob}\t{name}\0".encode()
+                or inspect("cat-file", "blob", blob) != raw):
             raise OperatorError("control publication does not match its reservation")
-    return commit
+    try:
+        git("push", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:{base}",
+            "--", remote, f"{commit}^{{commit}}:{ref}", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass

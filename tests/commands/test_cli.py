@@ -693,10 +693,29 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertFalse(json.loads(self._cancel(0))["already_requested"])
             self.assertTrue(json.loads(self._cancel(0, "synthetic-private-replacement"))["already_requested"])
         self.assertEqual(len(pushes), 1)
-        self.assertRegex(pushes[0], r"^[0-9a-f]+:refs/heads/operator-control$")
+        self.assertRegex(pushes[0], r"^[0-9a-f]+\^\{commit\}:refs/heads/operator-control$")
         saved = json.loads((self.layout.control_worktree / self.marker_path).read_bytes())
         self.assertEqual(saved["reason"], "synthetic-private-reason")
         self.assertEqual(saved["request_fingerprint"], request_fingerprint(self.request))
+
+    def test_cancel_cannot_restore_a_request_after_the_branch_is_rewound(self):
+        self._cancel_fixture()
+        remote = self.repo.parent / "origin.git"
+        ref = "refs/heads/operator-control"
+        base = git(remote, "rev-parse", ref).stdout.strip()
+        previous = git(remote, "rev-parse", ref + "^").stdout.strip()
+        run = commands._verification_git
+
+        def rewind(layout, *args, **kwargs):
+            if args[0] == "push":
+                git(remote, "update-ref", ref, previous, base)
+            return run(layout, *args, **kwargs)
+
+        with patch.object(commands, "_verification_git", side_effect=rewind) as calls:
+            self._cancel(1)
+        self.assertEqual(sum(c.args[1] == "push" for c in calls.call_args_list), 1)
+        self.assertEqual(git(remote, "rev-parse", ref).stdout.strip(), previous)
+        self.assertFalse((self.layout.control_worktree / self.marker_path).exists())
 
     def test_claim_arriving_during_cancel_leaves_no_local_or_remote_cancellation(self):
         self._cancel_fixture()

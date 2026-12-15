@@ -242,6 +242,38 @@ class AgentNotificationTests(unittest.TestCase):
         self.callback.assert_called_once_with(receipt)
         self.executor.execute.assert_not_called()
 
+    def test_rewound_receipt_with_accepted_or_uncertain_notification_is_not_restored(self):
+        receipt = self.terminal_receipt()
+        rid = receipt["request_id"]
+        ref = "refs/heads/operator-control"
+        base = git(self.remote, "rev-parse", ref)
+        self.agent.publish_receipt(receipt)
+        self.agent.notify_receipt(receipt)
+        accepted = self.read_ledger()
+        tip = git(self.remote, "rev-parse", ref)
+        git(self.remote, "update-ref", ref, base, tip)
+        marker = accepted["receipt_notification"]
+        for notice in (marker, dict(marker, state="uncertain"), dict(marker, state="pending"),
+                       dict(state="pending", request_fingerprint="e" * 64), None):
+            with self.subTest(notification=notice), patch.object(self.agent, "git", wraps=self.agent.git) as calls:
+                atomic_json(self.agent.ledger_path(rid), dict(accepted, receipt_notification=notice))
+                with self.assertRaisesRegex(OperatorError, "local-only"):
+                    self.agent._sync_control(fast_forward_only=True, recover_receipt=True)
+                self.assertFalse(any(c.args[0] == "push" for c in calls.call_args_list))
+                self.assertEqual(git(self.remote, "rev-parse", ref), base)
+                self.assertEqual(git(self.control, "rev-parse", "HEAD"), tip)
+
+        atomic_json(self.agent.ledger_path(rid), accepted)
+        git(self.control, "rm", self.agent.receipt_relative(rid).as_posix())
+        git(self.control, "commit", "-qm", "remove synthetic receipt")
+        git(self.control, "push", "origin", "operator-control")
+        removed = git(self.remote, "rev-parse", ref)
+        with self.assertRaisesRegex(OperatorError, "reconciliation"):
+            self.agent.process_path(self.path)
+        self.assertEqual(git(self.remote, "rev-parse", ref), removed)
+        self.callback.assert_called_once_with(receipt)
+        self.executor.execute.assert_not_called()
+
     def test_lost_receipt_response_and_later_remote_commit_recover_the_exact_receipt_once(self):
         receipt = self.terminal_receipt()
         run = self.agent.git
@@ -422,6 +454,8 @@ class AgentNotificationTests(unittest.TestCase):
         ledger = copy.deepcopy(original)
         ledger["receipt_notification"]["request_fingerprint"] = "e" * 64
         variants.append(ledger)
+        mixed = dict(original["receipt_notification"], accepted_at_utc=utc_now().isoformat())
+        variants.append(dict(original, receipt_notification=mixed))
         for index, ledger in enumerate(variants):
             with self.subTest(variant=index):
                 atomic_json(self.agent.ledger_path(self.request["request_id"]), ledger)
