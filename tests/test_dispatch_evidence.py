@@ -122,3 +122,17 @@ class DispatchEvidenceTests(unittest.TestCase):
                 path.write_text(json.dumps(invalid))
                 with self.assertRaises(BrowserError):
                     project_route(repo)
+            path.write_text('{"surface":"Work","surface":"Chat","model":"GPT-6.2","effort":"High"}')
+            with self.assertRaises(BrowserError):
+                project_route(repo)
+
+    def test_ambiguous_model_control_is_not_ignored_beside_a_valid_control(self):
+        with self.assertRaises(BrowserError):
+            self.send(dict(self.before, controls=["6.2 High", "GPT-6.1 (selected)"]))
+        self.insert.assert_not_called()
+
+    def test_replaced_past_turn_does_not_establish_acceptance(self):
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.send(dict(self.before, matching_users=1), dict(self.ready, matching_users=1),
+                      dict(self.post, matching_users=1))
+        self.enter.assert_called_once()

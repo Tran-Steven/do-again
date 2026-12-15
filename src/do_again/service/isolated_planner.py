@@ -307,6 +307,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
     dispatch = {}
 
     def before_dispatch() -> None:
+        runtime.check_project_target(chat_repo, bound, intent_info["required_chat_route"])
         intent_info["dispatch"] = dispatch
         intent_info["state"] = "dispatch_started"
         intent_info["dispatched_at_utc"] = utc_now().isoformat()
@@ -317,7 +318,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
         result = runtime.send_message(
             target, prompt, timeout=120.0, wait_for_response=True,
             before_dispatch=before_dispatch, expected_chat_url=bound,
-            required_route=intent_info["required_chat_route"], evidence=dispatch)
+            required_route=intent_info["required_chat_route"], evidence=dispatch, verify_reservation=True)
     except BrowserError as exc:
         if (intent_info["state"] == "reserved" and not dispatch
                 and not isinstance(exc, BrowserSubmissionUncertain)):

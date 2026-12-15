@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -220,6 +221,120 @@ class BrowserHardeningTests(unittest.TestCase):
             with self.assertRaises(browser.BrowserError):
                 browser.send_message(self.target, "message")
         insert.assert_not_called()
+
+    def test_ambiguous_or_rejected_bootstrap_never_creates_another_chat(self):
+        new = cdp.Target("fresh", browser.CHATGPT_URL, "", "offline")
+        for index, reply in enumerate((None, "quoted DO_AGAIN_PROJECT_READY")):
+            repo = self.repo / str(index)
+            repo.mkdir()
+
+            def send(target, prompt, **kwargs):
+                kwargs["before_dispatch"]()
+                journal = browser._read_json(browser._bootstrap_transaction_path(repo))
+                self.assertEqual(journal["state"], "dispatching")
+                self.assertEqual(journal["successor_target_id"], new.id)
+                if reply is None:
+                    raise browser.BrowserSubmissionUncertain("lost")
+                return {"chat_url": "https://chatgpt.com/c/unknown", "response": reply}
+
+            with (
+                patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+                patch.object(browser, "wait_for_authenticated", return_value=(new, {})),
+                patch.object(cdp, "create_target", return_value=new) as create,
+                patch.object(browser, "send_message", side_effect=send) as sent,
+                patch.object(cdp, "close_target"),
+            ):
+                for _ in range(3):
+                    with self.assertRaises(browser.BrowserError):
+                        browser.ensure_project_chat(repo, remote_url="example", control_branch="control")
+                self.assertFalse(browser.project_record(repo).get("chat_url"))
+                self.assertEqual((create.call_count, sent.call_count), (1, 1))
+
+    def test_bootstrap_reopens_bound_transaction_without_sending_or_prompt_storage(self):
+        new = cdp.Target("fresh", browser.CHATGPT_URL, "", "offline")
+        url = "https://chatgpt.com/c/continuation"
+        path = browser._bootstrap_transaction_path(self.repo)
+        write = browser._atomic_json
+
+        def crash(filename, value):
+            if filename == path and value.get("state") == "bound":
+                raise SystemExit("power loss")
+            write(filename, value)
+
+        def send(target, prompt, **kwargs):
+            proof = kwargs["evidence"]
+            proof.update(target_id=new.id, prior_user_turns=0, required_route=None,
+                         prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
+            kwargs["before_dispatch"]()
+            proof.update(accepted_user_turns=1, reply_sha256=hashlib.sha256(b"DO_AGAIN_PROJECT_READY").hexdigest())
+            return {"chat_url": url, "response": "DO_AGAIN_PROJECT_READY"}
+
+        def setup():
+            return browser.ensure_project_chat(self.repo, remote_url="example", control_branch="control")
+
+        live = cdp.Target("fresh", url, "", "offline")
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+            patch.object(browser, "wait_for_authenticated", side_effect=[(new, {}), (live, {})]),
+            patch.object(browser, "_find_chatgpt_target", return_value=live),
+            patch.object(cdp, "create_target", return_value=new) as create,
+            patch.object(browser, "send_message", side_effect=send) as sent,
+        ):
+            with patch.object(browser, "_atomic_json", side_effect=crash), self.assertRaises(SystemExit):
+                setup()
+            original = browser._read_json(path)
+            self.assertEqual(original["state"], "acknowledged")
+            self.assertNotIn("workspace bootstrap", path.read_text())
+            write(path, dict(original, reply_sha256="f" * 64))
+            with self.assertRaises(browser.BrowserSubmissionUncertain):
+                setup()
+            write(path, original)
+            self.assertEqual(setup()["chat_url"], url)
+            self.assertTrue(browser._read_json(path)["recovered_binding"])
+            self.assertEqual((create.call_count, sent.call_count), (1, 1))
+            browser._project_record_path(self.repo).unlink()
+            with self.assertRaises(browser.BrowserSubmissionUncertain):
+                setup()
+            create.assert_called_once()
+
+    def test_pinned_chat_cannot_silently_lose_its_route_or_change_control(self):
+        route = self.repo / "do-again-chat-route.json"
+        selected = dict(surface="Chat", model="GPT-6.2", effort="High")
+        route.write_text(json.dumps(selected))
+        record = self.bind()
+        self.assertEqual(record["required_chat_route"], selected)
+        route.unlink()
+        with self.assertRaises(browser.BrowserError):
+            browser.project_route(self.repo)
+        route.write_text(json.dumps(dict(selected, effort="Low")))
+        with self.assertRaises(browser.BrowserError):
+            self.bind()
+        route.write_text(json.dumps(selected))
+        with patch.object(browser, "ensure_browser_running") as start, self.assertRaises(browser.BrowserError):
+            browser.ensure_project_chat(self.repo, remote_url=record["remote_url"], control_branch="other")
+        start.assert_not_called()
+
+    def test_rejected_rollover_cannot_be_replayed_or_bypassed_when_pressure_drops(self):
+        record = self.bind()
+        new = cdp.Target("fresh", browser.CHATGPT_URL, "", "offline")
+
+        def reject(target, message, **kwargs):
+            kwargs["before_dispatch"]()
+            return {"chat_url": "https://chatgpt.com/c/rejected", "response": "unverified"}
+
+        with (
+            patch.object(cdp, "create_target", return_value=new) as create,
+            patch.object(browser, "wait_for_authenticated", return_value=(new, {})),
+            patch.object(browser, "send_message", side_effect=reject) as send,
+            patch.object(cdp, "close_target"),
+        ):
+            for _ in range(3):
+                with self.assertRaises(browser.BrowserError):
+                    browser._rollover_project_chat(self.repo, record, port=1, old_target=self.target)
+            with self.assertRaises(browser.BrowserSubmissionUncertain):
+                browser.notify_receipts(self.repo, [{"request_id": "test"}])
+            self.assertEqual((create.call_count, send.call_count), (1, 1))
+            self.assertEqual(browser.project_record(self.repo)["chat_url"], self.target.url)
 
     def test_failed_rollover_preserves_old_chat_binding(self):
         record = self.bind()

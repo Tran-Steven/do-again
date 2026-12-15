@@ -183,6 +183,7 @@ def _report_with_agent(agent, *, chat_repo: Path, request_id: str, context: str)
     journal["dispatch"] = {}
 
     def before_dispatch() -> None:
+        runtime.check_project_target(chat_repo, bound, required_route)
         journal["state"] = "dispatch_started"
         journal["dispatched_at_utc"] = utc_now().isoformat()
         atomic_json(report_path, journal)
@@ -191,7 +192,7 @@ def _report_with_agent(agent, *, chat_repo: Path, request_id: str, context: str)
         response = runtime.send_message(
             target, prompt, timeout=120.0, wait_for_response=True,
             before_dispatch=before_dispatch, expected_chat_url=bound,
-            required_route=required_route, evidence=journal["dispatch"])
+            required_route=required_route, evidence=journal["dispatch"], verify_reservation=True)
     except BrowserError as exc:
         if (journal["state"] == "reserved" and not journal["dispatch"]
                 and not isinstance(exc, BrowserSubmissionUncertain)):

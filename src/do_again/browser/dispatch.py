@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import stat
 from urllib.parse import urlsplit
 
 from .errors import BrowserError
@@ -34,16 +36,34 @@ def check_destination(expected: str, observed: str, *, after: bool = False) -> N
     raise BrowserError("live tab differs from the authorized ChatGPT destination")
 
 
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate project route field")
+    return result
+
+
 def project_route(repo: Path) -> dict | None:
     """A pin can restrict a send. It never enables service, browser or execution access."""
     path = Path(repo) / "do-again-chat-route.json"
-    if not path.exists() and not path.is_symlink():
+    try:
+        original = path.lstat()
+    except FileNotFoundError:
         return None
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024:
+    except OSError as exc:
+        raise BrowserError("unavailable project Chat route pin") from exc
+    if not stat.S_ISREG(original.st_mode) or not 0 < original.st_size <= 1024:
         raise BrowserError("unsafe project Chat route pin")
     try:
-        policy = json.loads(path.read_bytes())
-    except (OSError, ValueError) as exc:
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            raw = stream.read(1025)
+            after = path.lstat()
+        if (not os.path.samestat(original, opened) or not os.path.samestat(opened, after)
+                or original.st_mtime_ns != after.st_mtime_ns or len(raw) != original.st_size):
+            raise BrowserError("project Chat route pin changed while reading")
+        policy = json.loads(raw, object_pairs_hook=_unique_fields)
+    except (OSError, ValueError, RecursionError) as exc:
         raise BrowserError("unreadable project Chat route pin") from exc
     if (not isinstance(policy, dict) or set(policy) != {"surface", "model", "effort"}
             or policy["surface"] != "Chat"
@@ -55,13 +75,14 @@ def project_route(repo: Path) -> dict | None:
 
 
 def observe_route(state: dict, required: dict | None) -> dict:
+    if any(not isinstance(state.get(k, []), list)
+           or not all(isinstance(x, str) for x in state.get(k, [])) for k in ("surfaces", "controls")):
+        raise BrowserError("invalid composer control evidence")
     surfaces = set(state.get("surfaces", []))
     if surfaces - {"Chat"}:
         raise BrowserError("another surface is selected instead of ordinary Chat")
     models, efforts = set(), set()
     for text in state.get("controls", []):
-        if not isinstance(text, str):
-            raise BrowserError("invalid composer control evidence")
         if re.search(r"\b(Work|Pro|Codex)\b", text, re.I):
             raise BrowserError("unexpected composer route")
         label = " ".join(text.strip().split())
@@ -74,9 +95,12 @@ def observe_route(state: dict, required: dict | None) -> dict:
             models.add("GPT-" + match[1])
             if match[2]:
                 efforts.add(match[2].title())
+            continue
         match = re.fullmatch(r"(?:(?:Reasoning effort|Effort)[,: ]+)?(Low|Medium|High|Extra High)", label, re.I)
         if match:
             efforts.add(match[1].title())
+        elif required and re.search(r"GPT|\d+\.\d+|\b(Low|Medium|High)\b", label, re.I):
+            raise BrowserError("unrecognized composer selection conflicts with a required route")
     observed = {key: next(iter(values)) if len(values) == 1 else None
                 for key, values in (("surface", surfaces), ("model", models), ("effort", efforts))}
     if required is not None and observed != required:
