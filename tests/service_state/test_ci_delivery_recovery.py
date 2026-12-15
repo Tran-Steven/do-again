@@ -70,6 +70,9 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(liveness, "_github_actions_run", return_value=TERMINAL))
+        stack.enter_context(patch.object(liveness.browser, "browser_status", return_value={
+            "running": True, "auth_required": False, "port": 9223,
+        }))
         stack.enter_context(patch.object(liveness.browser, "ensure_browser_running", return_value={"port": 9223}))
         stack.enter_context(patch.object(liveness.browser, "project_record", return_value={"chat_url": "https://chatgpt.com/c/owned-project"}))
         stack.enter_context(patch.object(liveness.browser, "_find_chatgpt_target", return_value={"id": "target"}))
@@ -81,6 +84,19 @@ class CiUncertainDeliveryTests(unittest.TestCase):
 
     def snapshot(self):
         return json.loads((self.state / "liveness.json").read_text())
+
+    def test_new_run_attempt_is_checked_immediately_during_backoff(self):
+        send, _ = self.mocks()
+        with patch.object(liveness, "_github_actions_run", return_value={"state": "unavailable"}) as probe:
+            self.assertEqual(self.tick(), "blocked")
+            self.assertEqual(self.tick(), "blocked")
+            probe.assert_called_once()
+        self.request["continuation"]["ci"]["run_attempt"] = 2
+        self.request["request_id"] = "wait-2"
+        self.publish()
+        with patch.object(liveness, "_github_actions_run", return_value=TERMINAL | {"run_attempt": 2}):
+            self.assertEqual(self.tick(), "recovering")
+        send.assert_called_once()
 
     def test_same_run_attempt_survives_changed_goal_label_head_and_mirror_loss(self):
         send, _ = self.mocks()

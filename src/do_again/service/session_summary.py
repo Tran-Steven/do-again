@@ -26,6 +26,7 @@ _WATCHDOG = STOP_STATES | {
     "idle_delivery_uncertain", "ci_delivery_uncertain", "ci_handoff_observed", "idle_handoff_observed",
     "stalled", "stalled_ci_handoff", "stalled_pending", "stalled_idle_handoff", "stalled_generating",
     "stalled_execution_handoff", "stalled_legacy_continuation_unverified", "stalled_context_limit",
+    "stalled_ci_probe", "stalled_browser",
 }
 _BROWSER = {"ready", "starting", "queued", "recovering", "browser_unresponsive", "auth_required",
             "submission_uncertain"}

@@ -75,6 +75,9 @@ class LivenessDecisionTests(unittest.TestCase):
 
 class LivenessIntegrationTests(unittest.TestCase):
     def setUp(self):
+        self.passive = self.enterContext(patch.object(liveness.browser, "browser_status", return_value={
+            "running": True, "auth_required": False, "port": 9223,
+        }))
         self.enterContext(patch.object(liveness.wakes, "checkout_guard", return_value=lambda: True))
         self.admission = self.enterContext(patch.object(liveness.wakes, "require_active", return_value={
             "epoch": 1, "goal_revision": "v1", "unresolved_executions": [],
@@ -183,6 +186,64 @@ class LivenessIntegrationTests(unittest.TestCase):
         }))
         self.assertEqual(liveness.check_liveness(self.repo,self.control,self.state),"stalled_legacy_continuation_unverified")
         mocks[-1].assert_not_called()
+
+    def test_preflight_outage_has_two_startup_attempts_then_requires_a_fresh_bound_composer(self):
+        startup, record, *_ = mocks = self._mock_browser()
+        start = time.time()
+        startup.side_effect = TimeoutError("private diagnostic")
+        self.passive.return_value["running"] = False
+
+        def tick(offset):
+            with patch.object(liveness.time, "time", return_value=start + offset):
+                return liveness.check_liveness(self.repo, self.control, self.state)
+
+        for offset in (0, 2, 29, 30, 59):
+            self.assertEqual(tick(offset), "recovering")
+        self.assertEqual(tick(60), "stalled_browser")
+        self.assertEqual(tick(61), "stalled_browser")
+        self.assertNotIn("private diagnostic", (self.state / "liveness.json").read_text())
+        self.assertFalse((self.state / "wake-history").exists())
+        self.passive.return_value["running"] = True
+        with patch.object(liveness.browser, "_prompt_probe", return_value={
+                "prompt": True, "login": False, "challenge": False, "url": "https://chatgpt.com/c/different",
+        }) as probe:
+            self.assertEqual(tick(180), "stalled_browser")
+            mocks[-1].assert_not_called()
+            probe.return_value["url"] = record.return_value["chat_url"]
+            self.assertEqual(tick(420), "recovering")
+        self.assertEqual(startup.call_count, 2)
+        mocks[-1].assert_called_once()
+        self.assertNotIn("browser_retry", json.loads((self.state / "liveness.json").read_text()))
+
+    def test_missed_tab_creation_response_never_opens_another_tab_for_the_same_destination(self):
+        mocks = self._mock_browser()
+        mocks[2].return_value = None
+        tick = lambda: liveness.check_liveness(self.repo, self.control, self.state)
+        with patch.object(liveness.cdp, "create_target", side_effect=TimeoutError("no reply")) as create:
+            self.assertEqual(tick(), "recovering")
+            (self.state / "liveness.json").unlink()
+            self.assertEqual(tick(), "recovering")
+            create.assert_called_once()
+            mocks[-1].assert_not_called()
+            mocks[2].return_value = self.target
+            with patch.object(liveness.time, "time", return_value=time.time() + 31):
+                self.assertEqual(tick(), "recovering")
+            create.assert_called_once()
+            mocks[-1].assert_called_once()
+
+    def test_uncertain_send_observation_cannot_start_a_browser_or_open_a_target(self):
+        mocks = self._mock_browser()
+        mocks[-1].side_effect = TimeoutError("outcome unknown")
+        tick = lambda: liveness.check_liveness(self.repo, self.control, self.state)
+        with self.assertRaises(TimeoutError):
+            tick()
+        self.passive.return_value["running"] = False
+        with patch.object(liveness.cdp, "create_target") as create:
+            self.assertEqual(tick(), "idle_delivery_uncertain")
+        self.passive.assert_called_once_with(verify_session=False)
+        mocks[0].assert_called_once()
+        mocks[-1].assert_called_once()
+        create.assert_not_called()
 
     def test_busy_chat_does_not_receive_prompt(self):
         mocks = self._mock_browser()
@@ -527,60 +588,130 @@ class LivenessIntegrationTests(unittest.TestCase):
         liveness.check_liveness(self.repo, self.control, self.state)
         mocks[-1].assert_called_once()
 
+    def _stalled_project(self):
+        self._mock_browser()
+        with (self.repo / "do-again.toml").open("a") as settings:
+            settings.write('report_stalls = true\nstall_issue_repo = "Tran-Steven/do-again"\n')
+        tick = lambda: liveness.check_liveness(self.repo, self.control, self.state)
+        self.assertEqual(tick(), "recovering")
+        deadline = time.time() + 61
+
+        def report(offset=0):
+            with patch.object(liveness.time, "time", return_value=deadline + offset):
+                self.assertEqual(tick(), "stalled_idle_handoff")
+            return json.loads((self.state / "liveness.json").read_text())
+
+        return report
+
     def test_unavailable_issue_cli_is_recorded_without_crash(self):
-        config = {"report_stalls": True, "issue_repo": "Tran-Steven/do-again"}
+        report = self._stalled_project()
         with patch.object(liveness.subprocess, "run", side_effect=FileNotFoundError("missing")):
-            value = liveness._report_stall(self.repo, config, {})
+            value = report()
         self.assertEqual(value["issue_report"], "unavailable")
         self.assertGreater(value["next_report_at"], time.time())
 
-    def test_issue_reporting_deduplicates_existing_issue(self):
-        config = {"report_stalls": True, "issue_repo": "Tran-Steven/do-again"}
+    def test_issue_reporting_deduplicates_existing_issue_even_after_closure(self):
+        report = self._stalled_project()
         existing = Mock(returncode=0, stdout=json.dumps([
             {"number": 42, "title": "[do-again] No-progress after bounded continuation (repo)"}
         ]))
         with patch.object(liveness.subprocess, "run", return_value=existing) as run:
-            result = liveness._report_stall(self.repo, config, {})
-        self.assertEqual(result["issue_number"], 42)
-        self.assertEqual(result["issue_report"], "existing")
+            self.assertEqual(report()["issue_number"], 42)
+            (self.state / "liveness.json").unlink()
+            run.return_value = Mock(returncode=0, stdout="[]")
+            self.assertEqual(report(3660)["issue_number"], 42)
         run.assert_called_once()
         self.assertNotIn(str(self.repo.parent), str(run.call_args))
 
     def test_issue_reporting_restart_dedupes_without_search_index(self):
-        config = {"report_stalls": True, "issue_repo": "Tran-Steven/do-again"}
+        report = self._stalled_project()
         empty = Mock(returncode=0, stdout="[]")
         created = Mock(returncode=0, stdout="https://github.com/Tran-Steven/do-again/issues/19\n")
-        visible = Mock(returncode=0, stdout=json.dumps([
-            {"number": 19, "title": "[do-again] No-progress after bounded continuation (repo)"}
-        ]))
-        with patch.object(liveness.subprocess, "run", side_effect=[empty, created, visible]) as run:
-            first = liveness._report_stall(self.repo, config, {})
-            second = liveness._report_stall(self.repo, config, {})
+        with patch.object(liveness.subprocess, "run", side_effect=[empty, created]) as run:
+            first = report()
+            (self.state / "liveness.json").unlink()
+            second = report(7200)
         self.assertEqual(first["issue_report"], "created")
         self.assertEqual(first["issue_number"], 19)
         self.assertEqual(second["issue_report"], "existing")
         self.assertEqual(second["issue_number"], 19)
-        self.assertNotIn("--search", run.call_args.args[0])
+        self.assertNotIn("--search", run.call_args_list[0].args[0])
+        self.assertEqual(run.call_count, 2)
 
     def test_issue_reporting_creates_sanitized_issue_once(self):
-        config = {"report_stalls": True, "issue_repo": "Tran-Steven/do-again"}
+        report = self._stalled_project()
         listed = Mock(returncode=0, stdout="[]")
         created = Mock(returncode=0, stdout="https://github.com/Tran-Steven/do-again/issues/11\n")
         with patch.object(liveness.subprocess, "run", side_effect=[listed, created]) as run:
-            value = liveness._report_stall(self.repo, config, {})
+            value = report()
+            report()
         self.assertEqual(value["issue_number"], 11)
         self.assertEqual(value["issue_report"], "created")
         self.assertEqual(run.call_count, 2)
         self.assertIn("No candidate records", str(run.call_args))
         self.assertNotIn(str(self.repo.parent), str(run.call_args))
-        with patch.object(liveness.subprocess, "run") as run_again:
-            liveness._report_stall(self.repo, config, value)
-        run_again.assert_not_called()
+        self.assertNotIn("(repo)", str(run.call_args))
+        self.assertNotIn("chatgpt.com", str(run.call_args))
 
+    def test_issue_timeout_reconciles_by_read_only_even_when_prior_post_is_temporarily_invisible(self):
+        report = self._stalled_project()
+        empty = Mock(returncode=0, stdout="[]")
+        timeout = liveness.subprocess.TimeoutExpired("gh", 30)
+        with patch.object(liveness.subprocess, "run", side_effect=[empty, timeout, empty]) as run:
+            self.assertEqual(report()["issue_report"], "uncertain")
+            create = run.call_args.args[0]
+            title = create[create.index("--title") + 1]
+            (self.state / "liveness.json").unlink()
+            self.assertEqual(report(2)["issue_report"], "uncertain")
+            self.assertEqual([call.args[0][2] for call in run.call_args_list], ["list", "create", "list"])
+        visible = Mock(returncode=0, stdout=json.dumps([{"number": 78, "title": title}]))
+        with patch.object(liveness.subprocess, "run", return_value=visible) as run:
+            self.assertEqual(report(3660)["issue_number"], 78)
+            self.assertEqual(report(8000)["issue_number"], 78)
+        run.assert_called_once()
+
+    def test_incomplete_or_ambiguous_issue_lookup_never_posts(self):
+        report = self._stalled_project()
+        for i, raw in enumerate(('{}', '[null]', '[{"title":"a","title":"b","number":1}]',
+                                 json.dumps([{"title": "other", "number": n+1} for n in range(1000)]))):
+            with patch.object(liveness.subprocess, "run", return_value=Mock(returncode=0, stdout=raw)) as run:
+                self.assertEqual(report(i * 4000)["issue_report"], "unavailable")
+                run.assert_called_once()
+        self.assertFalse((self.state / "stall-reports").exists())
+
+    def test_issue_lookup_cannot_cross_a_pause(self):
+        report = self._stalled_project()
+
+        def pause(*args, **kwargs):
+            self.admission.return_value["epoch"] += 1
+            return Mock(returncode=0, stdout="[]")
+
+        with patch.object(liveness.subprocess, "run", side_effect=pause) as run:
+            with self.assertRaisesRegex(liveness.browser.BrowserError, "changed before wake"):
+                report()
+        run.assert_called_once()
+        self.assertFalse((self.state / "stall-reports").exists())
+
+    def test_competing_incident_claims_only_permit_one_attempt(self):
+        report = self._stalled_project()
+        reserve = liveness.reserve_bytes
+
+        def competing(path, body):
+            reserve(path, body)
+            reserve(path, body)
+
+        with patch.object(liveness, "reserve_bytes", side_effect=competing), patch.object(
+                liveness.subprocess, "run", return_value=Mock(returncode=0, stdout="[]")) as run:
+            self.assertEqual(report()["issue_report"], "uncertain")
+            self.assertEqual(report(3660)["issue_report"], "uncertain")
+            self.assertEqual([call.args[0][2] for call in run.call_args_list], ["list", "list"])
 
 
 class CiGoalLifecycleTests(unittest.TestCase):
     def setUp(self):
+        self.passive = self.enterContext(patch.object(liveness.browser, "browser_status", return_value={
+            "running": True, "auth_required": False, "port": 9223,
+        }))
         self.enterContext(patch.object(liveness.wakes, "checkout_guard", return_value=lambda: True))
         self.admission = self.enterContext(patch.object(liveness.wakes, "require_active", return_value={
             "epoch": 1, "goal_revision": "v1", "unresolved_executions": [],
@@ -648,6 +779,40 @@ class CiGoalLifecycleTests(unittest.TestCase):
         }):
             self.assertEqual(liveness.check_liveness(self.repo,self.control,self.state),"waiting_for_ci")
         mocks[-1].assert_not_called()
+
+    def test_wait_backoff_uses_real_fresh_status_after_brief_or_prolonged_outages(self):
+        self._request()
+        send = self._browser()[-1]
+        head = "1d92d174d49e058e0dfe46d55b5fe7bceba70fe5"
+        pending = {"state": "waiting", "status": "in_progress", "head_sha": head}
+        outage = {"state": "unavailable", "error": "unreachable"}
+        done = {"state": "terminal", "status": "completed", "head_sha": head, "conclusion": "success"}
+        start = time.time()
+
+        def tick(offset):
+            with patch.object(liveness.time, "time", return_value=start + offset):
+                return liveness.check_liveness(self.repo, self.control, self.state)
+
+        with patch.object(liveness, "_github_actions_run", side_effect=[pending, pending, outage, outage, outage, done]) as probe:
+            for offset in (0, 2, 29, 30, 31, 60, 89):
+                self.assertEqual(tick(offset), "waiting_for_ci")
+            self.assertEqual(probe.call_count, 2)
+            for offset in (90, 95, 120, 149):
+                self.assertEqual(tick(offset), "blocked")
+            self.assertEqual(tick(150), "stalled_ci_probe")
+            self.assertEqual(tick(269), "stalled_ci_probe")
+            send.assert_not_called()
+            self.assertEqual(tick(270), "recovering")
+            self.assertEqual(probe.call_count, 6)
+            send.assert_called_once()
+
+    def test_missing_or_contradictory_run_status_cannot_masquerade_as_a_valid_wait(self):
+        ci = dict(repository="owner/repo", run_id=500, head_sha="a" * 40)
+        row = dict(repository=ci["repository"], id=500, run_attempt=1, head_sha=ci["head_sha"])
+        for change in ({}, {"status": None}, {"status": "unknown"}, {"status": "queued", "conclusion": "success"}):
+            with patch.object(liveness.subprocess, "run", return_value=Mock(
+                    returncode=0, stdout=json.dumps(row | change))):
+                self.assertEqual(liveness._github_actions_run(ci)["state"], "invalid")
 
     def test_terminal_ci_resumes_exactly_once_across_restart(self):
         self._request()
