@@ -49,15 +49,18 @@ def ordered_requests(control: Path, now: float, *, invalid: list[str] | None = N
     return sorted(rows, key=lambda row: row[:2])
 
 
-def receipt_status(rid: str, request: dict, receipt: dict) -> str:
+def receipt_status(rid: str, request: dict | None, receipt: dict) -> str:
     """Classify a receipt against its request, including unbound historical records."""
-    if (request.get("request_id", rid) != rid or receipt.get("request_id", rid) != rid
-            or "operation" in request and receipt.get("operation", request["operation"]) != request["operation"]
-            or "state" in receipt and receipt["state"] not in TERMINAL_STATES):
+    if receipt.get("request_id") != rid or "state" in receipt and receipt["state"] not in TERMINAL_STATES:
+        return "conflict"
+    if request is None:
+        return "conflict" if "request_fingerprint" in receipt else "orphan"
+    if ("state" not in receipt or request.get("request_id", rid) != rid
+            or "operation" in request and receipt.get("operation", request["operation"]) != request["operation"]):
         return "conflict"
     if "request_fingerprint" not in receipt:
         return "legacy"
-    if request.get("request_id") != rid or receipt.get("request_id") != rid or "state" not in receipt:
+    if request.get("request_id") != rid:
         return "conflict"
     if receipt["request_fingerprint"] == request_fingerprint(request):
         return "matched"
@@ -191,15 +194,16 @@ def queue_snapshot(control: Path, now: float, *, goal_id: str | None = None) -> 
         rid = path.stem
         try:
             raw = read_record(path)
-            status = receipt_status(rid, requests.get(rid, {}), raw)
-            if (status == "conflict" or raw.get("request_id") != rid
-                    or rid in requests and "state" not in raw and "finished_at_utc" not in raw):
+            status = receipt_status(rid, requests.get(rid), raw)
+            if status == "conflict":
                 raise OperatorError("unrelated or incomplete receipt")
             explicit_issue = issued[rid] if "issued_at_utc" in requests.get(rid, {}) else None
-            finished[rid] = receipt_time(path, raw, explicit_issue, now)
+            at = receipt_time(path, raw, explicit_issue, now)
+            if status != "orphan":
+                finished[rid] = at
             receipts[rid] = {key: raw[key] for key in ("request_id", "state", "request_fingerprint", "finished_at_utc")
                              if key in raw}
-            receipts[rid]["binding"] = status if rid in requests else "orphan"
+            receipts[rid]["binding"] = status
             receipts[rid]["blocker"] = _blocker(requests.get(rid, {}), receipts[rid])
         except (OSError, ValueError, OperatorError, OverflowError, RecursionError):
             invalid.append(rid)
@@ -285,17 +289,25 @@ def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now
         raise OperatorError("progress review does not match execution evidence")
     observation = result["result"]
     kind = review.get("kind")
+    expected = request.get("expected", {})
+    authority = result.get("authority_before", {})
+    if not isinstance(authority, dict):
+        raise OperatorError("invalid review authority")
+    for field in ("repo_head", "repo_branch"):
+        if field in expected:
+            value = expected[field]
+            if (not isinstance(value, str) or not value.strip() or authority.get(field) != value
+                    or field == "repo_head" and not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", value)):
+                raise OperatorError("review execution differs from the requested source")
     if kind == "correction_applied":
-        if (not isinstance(result.get("authority_before"), dict)
-                or not isinstance(result.get("authority_after"), dict)
+        if (not isinstance(result.get("authority_after"), dict)
                 or not isinstance(observation.get("authority"), dict)):
             raise OperatorError("missing correction authority")
-        before = result["authority_before"].get("repo_head")
+        before = authority.get("repo_head")
         after = result["authority_after"].get("repo_head")
-        branch = result["authority_before"].get("repo_branch")
-        expected = request.get("expected", {})
+        branch = authority.get("repo_branch")
         if (operation != "git_commit" or receipt.get("state") != "succeeded"
-                or expected.get("repo_head", before) != before or expected.get("repo_branch", branch) != branch
+                or not isinstance(branch, str) or not branch.strip()
                 or result["authority_after"].get("repo_branch") != branch
                 or observation["authority"].get("repo_branch") != branch
                 or observation.get("state") != "succeeded" or type(observation.get("returncode")) is not int
@@ -306,6 +318,17 @@ def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now
                 or before == after):
             raise OperatorError("no verified correction")
     elif kind == "uncertainty_reduced":
+        observed = {}
+        for source in (authority, result.get("authority_after", {}), observation.get("authority", {})):
+            if not isinstance(source, dict):
+                raise OperatorError("review observation changed source")
+            for key in ("repo_head", "repo_branch"):
+                if key not in source:
+                    continue
+                value = source[key]
+                if (not isinstance(value, str) or not value.strip() or observed.setdefault(key, value) != value
+                        or key == "repo_head" and not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", value)):
+                    raise OperatorError("review observation changed source")
         rc = observation.get("returncode")
         if (type(rc) is not int or rc < 0 or observation.get("timed_out") is not False
                 or receipt.get("state") != ("succeeded" if rc == 0 else "failed")

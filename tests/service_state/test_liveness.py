@@ -11,6 +11,16 @@ from unittest.mock import Mock, patch
 from do_again.service import liveness
 
 
+def completed_request(control, rid, at):
+    root = control / "automation/do_again"
+    request = {"request_id": rid}
+    receipt = dict(request, state="succeeded", request_fingerprint=liveness.request_fingerprint(request))
+    for section, value in (("requests", request), ("receipts", receipt)):
+        path = root / section / f"{rid}.json"
+        liveness.atomic_json(path, value)
+        os.utime(path, (at, at))
+
+
 class LivenessDecisionTests(unittest.TestCase):
     def test_idle_receipt_triggers_bounded_recovery_then_stall(self):
         base = {"receipt_id": "r1", "progress_at": 100.0, "attempts": 0}
@@ -80,9 +90,7 @@ class LivenessIntegrationTests(unittest.TestCase):
         self.control.mkdir()
         self.receipts = self.control / "automation/do_again/receipts"
         self.receipts.mkdir(parents=True)
-        receipt = self.receipts / "r1.json"
-        receipt.write_text('{"request_id": "r1"}', encoding="utf-8")
-        os.utime(receipt, (time.time() - 3600, time.time() - 3600))
+        completed_request(self.control, "r1", time.time() - 3600)
         (self.repo / "do-again.toml").write_text(
             "[do_again]\ncontinuous = true\nidle_seconds = 60\nrecovery_seconds = 60\n",
             encoding="utf-8",
@@ -159,7 +167,7 @@ class LivenessIntegrationTests(unittest.TestCase):
         mocks=self._mock_browser()
         liveness.check_liveness(self.repo,self.control,self.state)
         old_marker = json.loads((self.state/"liveness.json").read_text())["idle_resume_marker"]
-        (self.receipts/"r2.json").write_text('{"request_id":"r2"}')
+        completed_request(self.control, "r2", time.time())
         self.assertEqual(liveness.check_liveness(self.repo,self.control,self.state),"recovering")
         row=json.loads((self.state/"liveness.json").read_text())
         self.assertEqual(row["attempts"],1)
@@ -185,7 +193,6 @@ class LivenessIntegrationTests(unittest.TestCase):
     def test_unfinished_request_prevents_prompt(self):
         self._mock_browser()
         requests = self.control / "automation/do_again/requests"
-        requests.mkdir(parents=True)
         (requests / "r2.json").write_text("{}")
         self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "working")
 
@@ -193,8 +200,7 @@ class LivenessIntegrationTests(unittest.TestCase):
         mocks = self._mock_browser()
         liveness.check_liveness(self.repo, self.control, self.state)
         (self.state / "liveness.json").unlink()
-        receipt = self.receipts / "r2.json"
-        receipt.write_text('{"request_id": "r2"}')
+        completed_request(self.control, "r2", time.time())
         with patch.object(liveness.time, "time", return_value=time.time()+61):
             self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "stalled_idle_handoff")
         state = json.loads((self.state / "liveness.json").read_text())
@@ -283,6 +289,42 @@ class LivenessIntegrationTests(unittest.TestCase):
                 with self.assertRaises(OperatorError):
                     liveness.reviewed_progress(self.control, self.state, {"goal_id": "same-goal"}, "v1", now)
 
+    def test_reviewed_negative_requires_the_requested_source_despite_matching_hashes(self):
+        from do_again.core.schema import OperatorError, atomic_json
+        from do_again.service.session_summary import _review_status
+
+        now = time.time()
+        expected = dict(repo_branch="work", repo_head="a"*40)
+        wrong = dict(expected, repo_head="b"*40)
+
+        def check(execution, authority):
+            review = self._negative("reviewed-test", now - 1, fields=dict(expected=expected),
+                                    observed=dict(authority=authority), execution=execution)
+            atomic_json(self.state / "progress_review.json", review)
+            return liveness.reviewed_progress(self.control, self.state, {"goal_id": "same-goal"}, "v1", now)
+
+        valid = check(dict(authority_before=expected, authority_after=expected), expected)
+        self.assertEqual(valid.kind, "uncertainty_reduced")
+        contradictory = self._negative("reviewed-test", now - 1, observed=dict(authority=expected),
+                                       execution=dict(authority_after=wrong))
+        atomic_json(self.state / "progress_review.json", contradictory)
+        with self.assertRaisesRegex(OperatorError, "changed source"):
+            liveness.reviewed_progress(self.control, self.state, {"goal_id": "same-goal"}, "v1", now)
+        layout = Mock(control_worktree=self.control, state_dir=self.state)
+        live = dict(idle_goal_revision="v1", progress_key=valid.key, progress_checked_at=valid.finished_at)
+        for execution, authority in (
+            ({}, expected),
+            (dict(authority_before=wrong), expected),
+            (dict(authority_before=dict(expected, repo_branch="other")), expected),
+            (dict(authority_before=expected, authority_after=wrong), expected),
+            (dict(authority_before=expected), wrong),
+        ):
+            with self.subTest(execution=execution, observed=authority):
+                with self.assertRaises(OperatorError):
+                    check(execution, authority)
+                queue = liveness.queue_snapshot(self.control, now)
+                self.assertEqual(_review_status(layout, live, queue, now - 60, now), "unverified")
+
     def test_reviewed_correction_must_remain_on_the_bound_branch(self):
         from do_again.core.schema import OperatorError, atomic_json
 
@@ -304,6 +346,10 @@ class LivenessIntegrationTests(unittest.TestCase):
         self.assertEqual(check("work").kind, "correction_applied")
         with self.assertRaises(OperatorError):
             check("wrong")
+        before.pop("repo_branch")
+        after.pop("repo_branch")
+        with self.assertRaises(OperatorError):
+            check(None)
 
     def test_stale_destination_and_full_chat_do_not_reserve_or_repeat_a_wake(self):
         mocks = self._mock_browser()
@@ -334,7 +380,6 @@ class LivenessIntegrationTests(unittest.TestCase):
             self.assertEqual(tick(), "blocked")
         mocks[3].return_value = {"busy": False}
         requests = self.receipts.parent / "requests"
-        requests.mkdir()
         (requests / "new-request.json").write_text('{"request_id":"new-request"}')
         receipt = self.receipts / "new-request.json"
         for payload in ("{", '{"request_id":"other","state":"succeeded"}',
@@ -420,7 +465,6 @@ class LivenessIntegrationTests(unittest.TestCase):
     def test_rejected_execution_cannot_replace_a_paused_goal_with_idle_authority(self):
         mocks = self._mock_browser()
         requests = self.receipts.parent / "requests"
-        requests.mkdir()
         for state in ("blocked", "blocked_ambiguous_replay", "error"):
             request = {"request_id": "new-goal", "continuation": {"goal_id": "latest-goal"}}
             receipt = {"request_id": "new-goal", "state": state,
@@ -461,7 +505,6 @@ class LivenessIntegrationTests(unittest.TestCase):
     def test_stale_unfinished_request_is_classified_as_stall(self):
         self._mock_browser()
         requests = self.control / "automation/do_again/requests"
-        requests.mkdir(parents=True)
         path = requests / "r2.json"
         path.write_text("{}")
         os.utime(path, (time.time() - 7500, time.time() - 7500))
@@ -643,7 +686,7 @@ class CiGoalLifecycleTests(unittest.TestCase):
         self._request(state="waiting_for_execution")
         goal_receipt=self.control/"automation/do_again/receipts/ci-wait-1.json"
         os.utime(goal_receipt,(time.time()-3600,time.time()-3600))
-        (self.control/"automation/do_again/receipts/newer-done.json").write_text('{"request_id":"newer-done","state":"succeeded"}')
+        completed_request(self.control, "newer-done", time.time())
         mocks=self._browser()
         with patch.object(liveness.browser,"_assistant_snapshot",return_value={"busy":False}),patch.object(
             liveness.browser,"_context_limit_warning",return_value=""

@@ -100,12 +100,36 @@ class DurableLivenessOrderTests(unittest.TestCase):
             self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "waiting_for_execution")
             self.assertFalse(liveness.queue_snapshot(self.control, self.now).latest_bound)
 
+    def test_orphan_dates_are_diagnostic_and_nonterminal_rows_cannot_release_a_wait(self):
+        self._record(self.receipts, "orphaned", "finished_at_utc", self.now - 3600)
+        queue = liveness.queue_snapshot(self.control, self.now)
+        self.assertEqual(queue.receipts["orphaned"]["binding"], "orphan")
+        self.assertEqual((queue.latest, queue.finished, queue.invalid), ((0.0, ""), {}, 0))
+        with patch.object(liveness.wakes, "authority", return_value={
+            "goal_revision": "v1", "project": str(self.repo), "branch": "operator-control",
+        }), patch.object(liveness, "_ready_target") as target:
+            self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "idle_grace")
+            target.assert_not_called()
+        rid = "waiting-request"
+        self._record(self.requests, rid, "issued_at_utc", self.now - 7200,
+                     continuation={"goal_state": "waiting_for_execution", "goal_id": "same-goal"})
+        for fields in ({}, {"state": "claimed"}):
+            self._record(self.receipts, rid, "finished_at_utc", self.now - 3600, **fields)
+            queue = liveness.queue_snapshot(self.control, self.now)
+            self.assertIn(rid, queue.pending)
+            self.assertNotIn(rid, queue.finished)
+            with patch.object(liveness.browser, "ensure_browser_running") as browser:
+                self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "blocked")
+            browser.assert_not_called()
+
     def test_restoring_old_receipt_cannot_reset_continuation_budget(self):
+        for rid in ("older-request", "newer-request"):
+            self._record(self.requests, rid, "issued_at_utc", self.now - 7300)
         older = self._record(
-            self.receipts, "older-request", "finished_at_utc", self.now - 7200
+            self.receipts, "older-request", "finished_at_utc", self.now - 7200, state="succeeded"
         )
         self._record(
-            self.receipts, "newer-request", "finished_at_utc", self.now - 3600
+            self.receipts, "newer-request", "finished_at_utc", self.now - 3600, state="succeeded"
         )
         with ExitStack() as stack:
             mocks = {
@@ -136,7 +160,7 @@ class DurableLivenessOrderTests(unittest.TestCase):
             continuation={"goal_state": "waiting_for_execution"},
         )
         receipt = self._record(
-            self.receipts, "waiting-request", "finished_at_utc", self.now - 3600
+            self.receipts, "waiting-request", "finished_at_utc", self.now - 3600, state="succeeded"
         )
         os.utime(receipt, (self.now, self.now))
         state, action = liveness._handle_goal_lifecycle(

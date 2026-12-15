@@ -313,6 +313,17 @@ class HandoffRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(browser.BrowserError, "does not match"):
             browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="test2")
 
+    def test_timestamp_without_terminal_state_cannot_be_handed_off_as_complete(self):
+        control = browser._control_worktree_for_repo(self.repo)
+        root = control / "automation/do_again"
+        rid = "waiting-request"
+        browser._atomic_json(root / "requests" / f"{rid}.json",
+                             dict(request_id=rid, continuation=dict(goal_state="waiting_for_execution")))
+        browser._atomic_json(root / "receipts" / f"{rid}.json",
+                             dict(request_id=rid, finished_at_utc="2025-11-01T16:02:00Z"))
+        with self.assertRaisesRegex(browser.BrowserError, "does not match"):
+            browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="test")
+
     def test_cancelled_goal_and_ci_attempt_are_preserved_in_the_successor(self):
         from do_again.core.schema import request_fingerprint
         control = browser._control_worktree_for_repo(self.repo)
@@ -651,7 +662,8 @@ class HandoffRecoveryTests(unittest.TestCase):
             "branch": lambda: git.update(branch="other"),
             "pause": lambda: browser._atomic_json(
                 request, dict(request_id="first-turn", continuation={"goal_state": "paused"})),
-            "receipt": lambda: browser._atomic_json(history / "receipts/first-turn.json", {"state": "failed"}),
+            "receipt": lambda: browser._atomic_json(history / "receipts/first-turn.json",
+                                                     {"request_id": "first-turn", "state": "failed"}),
             "stop": lambda: browser._atomic_json(history / "cancellations/first-turn.json", {}),
         }
         with patch.object(browser.handoff, "_git", side_effect=lambda _, command, *args: git[command]):
