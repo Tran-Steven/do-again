@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -11,32 +10,41 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from ..core.schema import atomic_json, utc_now
+from ..core.control import LEDGER_RECORD_BYTES, read_record, read_record_bytes
+from ..core.progress import TERMINAL_STATES, receipt_status
+from ..core.schema import OperatorError, atomic_json, utc_now
 from ..platforms.process import pid_alive
 from .runtime import (
     RuntimeLayout,
     ServiceError,
+    ensure_packaged_runtime,
     find_repo,
     restart_service,
     runtime_layout,
     service_status,
     stop_service,
 )
+from .session_summary import delivery_snapshot
 
 
 def _tree_hash(root: Path) -> str | None:
-    if not root.is_dir():
+    if not os.path.lexists(root):
         return None
+    if root.is_symlink() or root.parent.is_symlink() or not root.is_dir():
+        raise ServiceError("invalid runtime package root")
     digest = hashlib.sha256()
-    files = sorted(
-        p for p in root.rglob("*")
-        if p.is_file() and "__pycache__" not in p.parts and p.suffix not in {".pyc", ".pyo"}
-    )
-    for path in files:
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or path.name == "__pycache__" or path.suffix in {".pyc", ".pyo"}:
+            raise ServiceError("unexpected runtime link or bytecode")
+        if path.is_dir():
+            continue
         rel = path.relative_to(root).as_posix().encode("utf-8")
         digest.update(len(rel).to_bytes(4, "big"))
         digest.update(rel)
-        data = path.read_bytes()
+        try:
+            data = read_record_bytes(path)
+        except (OperatorError, OSError) as exc:
+            raise ServiceError("invalid runtime file") from exc
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
     return digest.hexdigest()
@@ -44,10 +52,21 @@ def _tree_hash(root: Path) -> str | None:
 
 def _json(path: Path) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return read_record(path)
+    except (OSError, ValueError, OperatorError, RecursionError):
         return {}
-    return value if isinstance(value, dict) else {}
+
+
+def _records(directory: Path, invalid: list[str]) -> list[Path]:
+    try:
+        if directory.is_symlink():
+            raise OperatorError("indirect control directory")
+        return sorted(p for p in directory.iterdir() if p.name.endswith(".json"))
+    except FileNotFoundError:
+        return []
+    except (OSError, OperatorError):
+        invalid.append(directory.name)
+        return []
 
 
 def _request_state(layout: RuntimeLayout) -> dict[str, Any]:
@@ -57,25 +76,35 @@ def _request_state(layout: RuntimeLayout) -> dict[str, Any]:
     pending: list[str] = []
     started: set[str] = set()
     invalid: list[str] = []
-    if requests.is_dir():
-        for request in sorted(requests.glob("*.json")):
+    if (not control.is_dir() or control.is_symlink() or (control / "automation").is_symlink()
+            or requests.parent.is_symlink() or receipts.is_symlink()):
+        invalid.append("control")
+    else:
+        for request in _records(requests, invalid):
             rid = request.stem
-            if not (receipts / request.name).is_file():
+            result = receipts / request.name
+            if not os.path.lexists(result):
                 pending.append(rid)
+                continue
+            try:
+                receipt = read_record(result)
+                if (receipt.get("request_id") != rid or receipt.get("state") not in TERMINAL_STATES
+                        or receipt_status(rid, read_record(request), receipt) != "matched"):
+                    raise OperatorError("unverified receipt")
+            except (OSError, ValueError, OperatorError, RecursionError):
+                invalid.append(f"receipts/{request.name}")
     # Agent.write_ledger is authoritative. Inspect independently of requests
     # and receipts: a crash or partial publication can leave an orphan record.
     # Retain conservative compatibility with the former preflight directory.
     for directory in (layout.state_dir / "ledger", layout.state_dir / "requests"):
-        for path in sorted(directory.glob("*.json")):
+        for path in _records(directory, invalid):
             try:
-                if path.is_symlink():
-                    raise ValueError("execution record is a symlink")
-                record = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(record, dict) or record.get("state") not in {"started", "terminal"}:
+                record = read_record(path, limit=LEDGER_RECORD_BYTES)
+                if record.get("state") not in ("started", "terminal"):
                     raise ValueError("invalid execution record")
                 if record["state"] == "started":
                     started.add(path.stem)
-            except (OSError, ValueError):
+            except (OSError, ValueError, OperatorError, RecursionError):
                 invalid.append(f"{directory.name}/{path.name}")
     return {"pending_requests": pending, "started_requests": sorted(started),
             "invalid_execution_records": invalid}
@@ -185,9 +214,7 @@ def assess_upgrade(repo: Path, *, process_rows: list[dict[str, Any]] | None = No
     layout = runtime_layout(repo)
     status = service_status(repo)
     request_state = _request_state(layout)
-    outbox = layout.state_dir / "browser_outbox"
-    pending_outbox = sorted(p.stem for p in outbox.glob("*.json")) if outbox.is_dir() else []
-    browser = _json(layout.state_dir / "browser_status.json")
+    delivery, pending_outbox = delivery_snapshot(layout)
     blockers = []
     try:
         rows = process_rows if process_rows is not None else _process_rows()
@@ -224,18 +251,16 @@ def assess_upgrade(repo: Path, *, process_rows: list[dict[str, Any]] | None = No
                 for row in descendants
             ],
         })
-    if pending_outbox or int(browser.get("pending_receipts") or 0) > 0:
+    if delivery["browser_pending_receipts"]:
         blockers.append({
             "kind": "browser_delivery_pending",
             "request_ids": pending_outbox,
-            "state": browser.get("state"),
+            "state": delivery["browser_delivery_state"],
         })
-    if (layout.state_dir / "browser_submission_uncertain.json").exists():
+    if os.path.lexists(layout.state_dir / "browser_submission_uncertain.json"):
         blockers.append({"kind": "browser_submission_uncertain"})
-    if browser.get("state") in {"submission_uncertain", "browser_unresponsive"} or (
-        browser.get("state") in {"queued", "recovering"} and browser.get("error")
-    ):
-        blockers.append({"kind": "browser_delivery_unsettled", "state": browser.get("state")})
+    if delivery["browser_delivery_held"]:
+        blockers.append({"kind": "browser_delivery_unsettled", "state": delivery["browser_delivery_state"]})
 
     live_package = layout.runtime_source / "do_again"
     return {
@@ -256,17 +281,17 @@ def assess_upgrade(repo: Path, *, process_rows: list[dict[str, Any]] | None = No
 
 
 def _stage_source(layout: RuntimeLayout, transaction_id: str) -> tuple[Path, str]:
-    package_root = Path(__file__).resolve().parents[1]
+    if Path(transaction_id).name != transaction_id or transaction_id in {"", ".", ".."}:
+        raise ServiceError("invalid runtime staging identity")
     stage_root = layout.root / "runtime-staging" / transaction_id
     stage_package = stage_root / "do_again"
-    if stage_root.exists():
-        shutil.rmtree(stage_root)
-    stage_root.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(
-        package_root,
-        stage_package,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-    )
+    if layout.root.is_symlink() or stage_root.parent.is_symlink() or os.path.lexists(stage_root):
+        raise ServiceError("runtime staging destination is occupied or indirect")
+    try:
+        stage_root.mkdir(mode=0o700, parents=True)
+        ensure_packaged_runtime(stage_root, install=True)
+    except (OSError, OperatorError) as exc:
+        raise ServiceError("could not stage a verified runtime") from exc
     expected_hash = _tree_hash(stage_package)
     if not expected_hash:
         raise ServiceError("staged runtime hash could not be computed")
@@ -333,19 +358,40 @@ def staged_upgrade(
         return result
 
     from ..supervisor.admission import reject_legacy_runtime
-    from ..core.schema import OperatorError
     try:
         reject_legacy_runtime(repo)
     except OperatorError as exc:
         result.update(deferred=True, effective_blockers=[*effective_blockers, {"kind":"production_admission", "detail":str(exc)}])
         return result
 
-    transaction_id = f"upgrade-{uuid.uuid4().hex[:16]}"
+    from ..core.persistence import exclusive_guard
+    try:
+        with exclusive_guard(layout.state_dir / "runtime_upgrade.lock", time.monotonic()) as acquired:
+            if not acquired:
+                raise ServiceError("another runtime upgrade is in progress")
+            return _apply_upgrade(layout, result, stop, restart)
+    except (OSError, OperatorError) as exc:
+        raise ServiceError("runtime upgrade state is unavailable; inspect before retrying") from exc
+
+
+def _apply_upgrade(layout: RuntimeLayout, result: dict, stop: Callable, restart: Callable) -> dict:
+    from ..core.control import read_journal
+    repo, preflight, offline = layout.repo, result["preflight"], result["offline"]
     tx_path = layout.state_dir / "runtime_upgrade.json"
-    stage_package, expected_hash = _stage_source(layout, transaction_id)
+    if os.path.lexists(tx_path):
+        prior = read_journal(tx_path, "runtime upgrade")
+        if prior.get("repo") != str(repo) or prior.get("state") not in (
+                "verified", "deferred", "deferred_after_stop", "rolled_back", "failed_before_stop"):
+            raise ServiceError("unresolved runtime upgrade; inspect runtime_upgrade.json before retrying")
+
+    transaction_id = f"upgrade-{uuid.uuid4().hex[:16]}"
     live_package = layout.runtime_source / "do_again"
+    original = live_package.lstat()
+    previous_hash = preflight.get("runtime_hash") or _tree_hash(live_package)
+    stage_package, expected_hash = _stage_source(layout, transaction_id)
+    staged = stage_package.lstat()
     backup_package = layout.root / "runtime-backups" / transaction_id / "do_again"
-    backup_package.parent.mkdir(parents=True, exist_ok=True)
+    failed_package = layout.root / "runtime-failed" / transaction_id / "do_again"
 
     transaction = {
         "schema_version": 1,
@@ -354,71 +400,114 @@ def staged_upgrade(
         "repo": str(repo),
         "created_at_utc": utc_now().isoformat(),
         "expected_runtime_hash": expected_hash,
-        "previous_runtime_hash": _tree_hash(live_package),
+        "previous_runtime_hash": previous_hash,
         "offline": offline,
-        "queued_requests_preserved": list(preflight["pending_requests"]) if offline else [],
+        "queued_requests_preserved": list(preflight.get("pending_requests", [])) if offline else [],
         "stage_package": str(stage_package),
         "backup_package": str(backup_package),
+        "failed_package": str(failed_package),
+        "backup_created": False, "swapped": False, "restart_attempted": False,
     }
-    atomic_json(tx_path, transaction)
 
-    # Re-evaluate immediately before the disruptive step; a new claim can appear after staging.
-    second = assess_upgrade(repo)
-    second_blockers = _effective_upgrade_blockers(second, offline=offline)
-    if second_blockers:
-        transaction.update(state="deferred", blockers=second_blockers, deferred_at_utc=utc_now().isoformat())
+    def record(state, **fields):
+        transaction.update(state=state, **fields)
         atomic_json(tx_path, transaction)
-        return {"preflight": second, "applied": False, "deferred": True, "transaction_id": transaction_id}
 
-    was_running = bool(second["service"].get("running"))
+    def verify(package, identity, expected):
+        measured = _tree_hash(package)
+        if (not expected or measured != expected
+                or not os.path.samestat(identity, package.lstat())):
+            raise ServiceError("runtime package identity or hash changed")
+        return measured
+
+    def stopped(status):
+        return status.get("installed") is True and status.get("running") is False and not status.get("pid")
+
+    def reserve(package):
+        if package.parent.parent.is_symlink():
+            raise ServiceError("indirect runtime recovery directory")
+        package.parent.mkdir(mode=0o700, parents=True)
+
+    def move(source, target, identity):
+        if (source.parent.is_symlink() or target.parent.is_symlink() or os.path.lexists(target)
+                or not os.path.samestat(identity, source.lstat())):
+            raise ServiceError("runtime move would affect an unrelated package")
+        os.replace(source, target)
+
+    def resume_original():
+        nonlocal quiescent
+        if was_running:
+            record("restarting_previous")
+        verify(live_package, original, previous_hash)
+        if was_running:
+            quiescent = False
+            if restart(repo).get("running") is not True:
+                raise ServiceError("previous service restart was not confirmed")
+            transaction["previous_restart_confirmed"] = True
+
+    quiescent = False
+    record("staged")
     try:
+        second = assess_upgrade(repo)
+        second_blockers = _effective_upgrade_blockers(second, offline=offline)
+        if second_blockers:
+            record("deferred", blockers=second_blockers, deferred_at_utc=utc_now().isoformat())
+            return {"preflight": second, "applied": False, "deferred": True, "transaction_id": transaction_id}
+
+        was_running = second["service"].get("running")
+        if type(was_running) is not bool or was_running is not preflight["service"].get("running"):
+            raise ServiceError("service state changed during staging")
+        verify(live_package, original, previous_hash)
+        verify(stage_package, staged, expected_hash)
+        reserve(backup_package)
+        record("stopping" if was_running else "checking_stopped", service_was_running=was_running)
         if was_running:
             stop(repo)
-        transaction.update(state="service_stopped", service_was_running=was_running)
-        atomic_json(tx_path, transaction)
-
-        # Refuse cutover if activity appeared after stop but before swap.
         post_stop = assess_upgrade(repo)
-        unsafe_after_stop = [
-            b for b in _effective_upgrade_blockers(post_stop, offline=offline)
-            if b.get("kind") not in {"service_not_installed"}
-        ]
+        if not stopped(post_stop["service"]):
+            raise ServiceError("service stop was not confirmed")
+        quiescent = True
+        record("service_stopped")
+        unsafe_after_stop = _effective_upgrade_blockers(post_stop, offline=offline)
         if unsafe_after_stop:
-            if was_running:
-                restart(repo)
-            transaction.update(state="deferred_after_stop", blockers=unsafe_after_stop)
-            atomic_json(tx_path, transaction)
+            resume_original()
+            record("deferred_after_stop", blockers=unsafe_after_stop)
             return {"preflight": post_stop, "applied": False, "deferred": True, "transaction_id": transaction_id}
 
-        if live_package.exists():
-            os.replace(live_package, backup_package)
-        os.replace(stage_package, live_package)
-        transaction.update(state="runtime_swapped", swapped_at_utc=utc_now().isoformat())
-        atomic_json(tx_path, transaction)
-
-        if was_running:
-            restart(repo)
-        live_hash = _tree_hash(live_package)
+        verify(live_package, original, previous_hash)
+        verify(stage_package, staged, expected_hash)
+        record("backing_up")
+        move(live_package, backup_package, original)
+        record("backed_up", backup_created=True)
+        verify(backup_package, original, previous_hash)
+        move(stage_package, live_package, staged)
+        record("runtime_swapped", swapped=True, swapped_at_utc=utc_now().isoformat())
         verification = {
-            "runtime_hash": live_hash,
-            "hash_matches": live_hash == expected_hash,
+            "daemon": (live_package / "service" / "daemon.py").is_file(),
             "liveness": (live_package / "service" / "liveness.py").is_file(),
             "rollout": (live_package / "service" / "rollout.py").is_file(),
-            "service": service_status(repo),
         }
-        if not verification["hash_matches"] or not verification["liveness"] or not verification["rollout"]:
-            raise ServiceError("post-upgrade runtime feature/hash verification failed")
-        if was_running and not verification["service"].get("running"):
-            raise ServiceError("service did not return to running state after staged upgrade")
-        if offline and verification["service"].get("running"):
-            raise ServiceError("offline upgrade unexpectedly started the stopped service")
+        if not all(verification.values()):
+            raise ServiceError("post-upgrade runtime feature verification failed")
+        record("restarting" if was_running else "checking_service")
+        live_hash = verify(live_package, staged, expected_hash)
+        verification.update(runtime_hash=live_hash, hash_matches=live_hash == expected_hash)
+        transaction["restart_attempted"] = was_running
+        quiescent = False
+        try:
+            if was_running:
+                restart(repo)
+        finally:
+            observed = service_status(repo)
+            running = observed.get("running")
+            transaction["observed_running"] = running if type(running) is bool else None
+            quiescent = stopped(observed)
+        if running is not was_running or observed.get("installed") is not True or (not was_running and not quiescent):
+            raise ServiceError("service state after upgrade was not confirmed")
+        verify(live_package, staged, expected_hash)
+        verification["service"] = observed
 
-        transaction.update(
-            state="verified",
-            verified_at_utc=utc_now().isoformat(),
-            verification=verification,
-        )
-        atomic_json(tx_path, transaction)
+        record("verified", verified_at_utc=utc_now().isoformat(), verification=verification)
         result.update(
             applied=True,
             deferred=False,
@@ -427,31 +516,30 @@ def staged_upgrade(
         )
         return result
     except Exception as exc:
+        stage = transaction["state"]
         rollback_error = None
-        try:
-            if live_package.exists():
-                failed = layout.root / "runtime-failed" / transaction_id / "do_again"
-                failed.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(live_package, failed)
-            if backup_package.exists():
-                live_package.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(backup_package, live_package)
-            if was_running:
-                restart(repo)
-        except Exception as rollback_exc:
-            rollback_error = f"{type(rollback_exc).__name__}: {rollback_exc}"
-        transaction.update(
-            state="rolled_back" if rollback_error is None else "rollback_failed",
-            error_type=type(exc).__name__,
-            error=str(exc),
-            rollback_error=rollback_error,
-            action=(
-                "Previous runtime restored and restarted; inspect runtime_upgrade.json before retry."
-                if rollback_error is None
-                else "ROLLBACK FAILED: leave service unchanged and inspect runtime directories before intervention."
-            ),
-            failed_at_utc=utc_now().isoformat(),
-        )
-        atomic_json(tx_path, transaction)
+        if stage in {"staged", "deferred"}:
+            state, action = "failed_before_stop", "Upgrade failed before stopping or moving the runtime."
+        elif not quiescent:
+            state = "recovery_required"
+            action = "A stopped service could not be confirmed. No automatic rollback. Inspect runtime_upgrade.json."
+        else:
+            try:
+                if transaction["backup_created"]:
+                    verify(backup_package, original, previous_hash)
+                    record("restoring_previous", stage=stage)
+                    if transaction["swapped"]:
+                        reserve(failed_package)
+                        move(live_package, failed_package, staged)
+                    move(backup_package, live_package, original)
+                resume_original()
+                state = "rolled_back"
+                action = "Previous runtime verified" + (" and restarted." if was_running else ". Service left stopped.")
+            except Exception as rollback_exc:
+                rollback_error = type(rollback_exc).__name__
+                state = "rollback_failed"
+                action = "ROLLBACK FAILED: inspect runtime_upgrade.json and runtime directories before intervention."
+        record(state, stage=stage, error_type=type(exc).__name__, rollback_error=rollback_error,
+               action=action, failed_at_utc=utc_now().isoformat())
         _incident(layout, transaction)
-        raise ServiceError(transaction["action"]) from exc
+        raise ServiceError(action) from exc

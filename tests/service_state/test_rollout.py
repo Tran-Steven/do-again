@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from do_again.service import rollout
 from do_again.core.agent import Agent
+from do_again.core.schema import request_fingerprint
 
 
 class ProcessInventoryTests(unittest.TestCase):
@@ -70,6 +71,55 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
                       branch="operator-control", policy_path=policy,
                       state_dir=self.layout.state_dir, executor=LocalExecutor(repo=self.repo, policy_path=policy, state_dir=self.layout.state_dir), )
         agent.write_ledger(request_id, {"state": state})
+
+    def test_staging_refuses_an_existing_partial_package(self):
+        marker = self.layout.root / "runtime-staging" / "existing" / "partial"
+        marker.parent.mkdir(parents=True)
+        marker.write_bytes(b"recovery")
+        with self.assertRaises(rollout.ServiceError):
+            rollout._stage_source(self.layout, "existing")
+        self.assertEqual(marker.read_bytes(), b"recovery")
+
+    def test_unexpected_runtime_bytecode_is_not_ignored(self):
+        file = self.layout.runtime_source / "do_again" / "unknown.pyc"
+        file.write_bytes(b"unverified")
+        with self.assertRaises(rollout.ServiceError):
+            self.assess()
+        self.assertTrue(file.is_file())
+
+    def test_duplicate_or_invalid_ledger_state_blocks_offline_upgrade(self):
+        self.write_agent_ledger()
+        self.status.update(running=False, pid=None)
+        for raw in ('{"state":"started","state":"terminal"}', '{"state":[]}'):
+            with self.subTest(raw=raw):
+                (self.layout.state_dir / "ledger/r1.json").write_text(raw)
+                blockers = rollout._effective_upgrade_blockers(self.assess(), offline=True)
+                self.assertIn("invalid_execution_records", {b["kind"] for b in blockers})
+
+    def test_ready_browser_cannot_hide_a_hold_or_an_unreadable_status(self):
+        state = self.layout.state_dir
+        status = state / "browser_status.json"
+        status.write_text('{"state":"ready","pending_receipts":0}')
+        self.assertTrue(self.assess()["safe"])
+        hold = state / "browser_delivery_holds" / "held.json"
+        hold.parent.mkdir()
+        hold.write_text("{}")
+        self.assertIn("browser_delivery_unsettled", {b["kind"] for b in self.assess()["blockers"]})
+        hold.unlink()
+        status.write_text("{")
+        self.assertIn("browser_delivery_unsettled", {b["kind"] for b in self.assess()["blockers"]})
+
+    def test_only_a_matching_terminal_receipt_clears_a_request(self):
+        control = self.layout.control_worktree / "automation/do_again"
+        request = {"request_id": "r1", "operation": "status"}
+        (control / "requests/r1.json").write_text(json.dumps(request))
+        receipt = {"request_id": "r1", "state": "succeeded", "request_fingerprint": "other"}
+        result = control / "receipts/r1.json"
+        result.write_text(json.dumps(receipt))
+        self.assertIn("invalid_execution_records", {b["kind"] for b in self.assess()["blockers"]})
+        receipt["request_fingerprint"] = request_fingerprint(request)
+        result.write_text(json.dumps(receipt))
+        self.assertTrue(self.assess()["safe"])
 
     def test_offline_upgrade_stages_stopped_runtime_preserving_pending_request(self):
         self.status = {"installed": True, "running": False, "pid": None}
@@ -349,6 +399,7 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
         expected=rollout._tree_hash(staged)
         restart=Mock(side_effect=[RuntimeError("boom"),{"running":True}])
         with patch.object(rollout,"find_repo",return_value=self.repo), \
+             patch.object(rollout,"service_status",return_value={"installed":True,"running":False}), \
              patch.object(rollout,"assess_upgrade",side_effect=[safe,safe,{**safe,"service":{"running":False,"installed":True,"pid":None}}]), \
              patch.object(rollout,"_stage_source",return_value=(staged,expected)), \
              self.assertRaises(rollout.ServiceError):
@@ -368,6 +419,7 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
         expected=rollout._tree_hash(staged)
         restart=Mock(side_effect=RuntimeError("restart dead"))
         with patch.object(rollout,"find_repo",return_value=self.repo), \
+             patch.object(rollout,"service_status",return_value={"installed":True,"running":False}), \
              patch.object(rollout,"assess_upgrade",side_effect=[safe,safe,{**safe,"service":{"running":False,"installed":True,"pid":None}}]), \
              patch.object(rollout,"_stage_source",return_value=(staged,expected)), \
              self.assertRaisesRegex(rollout.ServiceError,"ROLLBACK FAILED"):
@@ -406,6 +458,118 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
         ])
         self.assertTrue(any(b["kind"] == "executor_children" for b in result["blockers"]))
 
+    def prepare_cutover(self, *, offline=False):
+        self.live = self.layout.runtime_source / "do_again"
+        self.original = rollout._tree_hash(self.live)
+        self.staged = self.layout.root / "runtime-staging" / "fixture" / "do_again"
+        (self.staged / "service").mkdir(parents=True)
+        for name in ("daemon.py", "liveness.py", "rollout.py"):
+            (self.staged / "service" / name).write_text("NEW=1\n")
+        self.expected = rollout._tree_hash(self.staged)
+        self.stop = Mock(return_value={"running": False})
+        self.restart = Mock(return_value={"running": True})
+        self.options = dict(apply=True, offline=offline, stop=self.stop, restart=self.restart)
+        stopped = dict(installed=True, running=False, pid=None)
+        initial = stopped if offline else self.status
+        self.enterContext(patch.object(rollout, "find_repo", return_value=self.repo))
+        self.enterContext(patch.object(rollout, "_stage_source", return_value=(self.staged, self.expected)))
+        self.observe = self.enterContext(patch.object(
+            rollout, "service_status", side_effect=[initial, initial, stopped, initial]))
+
+    def failed_cutover(self):
+        with self.assertRaises(rollout.ServiceError):
+            rollout.staged_upgrade(self.repo, **self.options)
+        return json.loads((self.layout.state_dir / "runtime_upgrade.json").read_text())
+
+    def test_stop_failure_never_moves_original_or_restarts(self):
+        self.prepare_cutover()
+        self.stop.side_effect = RuntimeError("unconfirmed stop")
+        tx = self.failed_cutover()
+        self.assertEqual((tx["state"], tx["stage"]), ("recovery_required", "stopping"))
+        self.assertFalse(tx["backup_created"] or tx["swapped"] or tx["restart_attempted"])
+        self.assertEqual(rollout._tree_hash(self.live), self.original)
+        self.assertFalse(Path(tx["failed_package"]).exists())
+        self.restart.assert_not_called()
+
+    def test_stage_drift_is_detected_before_disruption(self):
+        self.prepare_cutover()
+        (self.staged / "service/daemon.py").write_text("changed")
+        tx = self.failed_cutover()
+        self.assertEqual(tx["state"], "failed_before_stop")
+        self.assertEqual(rollout._tree_hash(self.live), self.original)
+        self.stop.assert_not_called()
+        self.restart.assert_not_called()
+
+    def test_interrupted_offline_swap_restores_backup_without_starting(self):
+        self.prepare_cutover(offline=True)
+        replace = os.replace
+
+        def interrupt(source, target):
+            if source == self.staged:
+                raise OSError("interrupted move")
+            replace(source, target)
+
+        with patch.object(rollout.os, "replace", side_effect=interrupt):
+            tx = self.failed_cutover()
+        self.assertEqual(tx["state"], "rolled_back")
+        self.assertTrue(tx["backup_created"])
+        self.assertFalse(tx["swapped"])
+        self.assertIn("left stopped", tx["action"])
+        self.assertEqual(rollout._tree_hash(self.live), self.original)
+        self.assertEqual(rollout._tree_hash(self.staged), self.expected)
+        self.stop.assert_not_called()
+        self.restart.assert_not_called()
+
+    def test_changed_cutover_is_quarantined_before_any_restart(self):
+        self.prepare_cutover()
+        replace = os.replace
+        restarted = []
+
+        def drift(source, target):
+            replace(source, target)
+            if source == self.staged:
+                (self.live / "service/daemon.py").write_text("altered")
+
+        self.restart.side_effect = lambda repo: restarted.append(rollout._tree_hash(self.live)) or {"running": True}
+        with patch.object(rollout.os, "replace", side_effect=drift):
+            tx = self.failed_cutover()
+        self.assertEqual(tx["state"], "rolled_back")
+        self.assertEqual(restarted, [self.original])
+        self.assertFalse(tx["restart_attempted"])
+        self.assertTrue(tx["previous_restart_confirmed"])
+        self.assertEqual((Path(tx["failed_package"]) / "service/daemon.py").read_text(), "altered")
+
+    def test_new_unrelated_directory_after_backup_is_never_moved_or_replaced(self):
+        self.prepare_cutover()
+        write = rollout.atomic_json
+
+        def occupy(path, record):
+            write(path, record)
+            if record.get("state") == "backed_up":
+                self.live.mkdir()
+                (self.live / "unrelated").write_text("preserve")
+
+        with patch.object(rollout, "atomic_json", side_effect=occupy):
+            tx = self.failed_cutover()
+        self.assertEqual(tx["state"], "rollback_failed")
+        self.assertEqual((self.live / "unrelated").read_text(), "preserve")
+        self.assertEqual(rollout._tree_hash(Path(tx["backup_package"])), self.original)
+        self.assertFalse(Path(tx["failed_package"]).exists())
+        self.restart.assert_not_called()
+
+    def test_ambiguous_restart_keeps_both_packages_and_blocks_another_cutover(self):
+        self.prepare_cutover()
+        self.restart.side_effect = RuntimeError("unconfirmed restart")
+        self.observe.side_effect = [self.status, self.status, {"installed": True, "running": False}, {}, self.status]
+        tx = self.failed_cutover()
+        self.assertEqual((tx["state"], tx["stage"]), ("recovery_required", "restarting"))
+        self.assertTrue(tx["restart_attempted"])
+        self.assertIsNone(tx["observed_running"])
+        self.assertEqual(rollout._tree_hash(self.live), self.expected)
+        self.assertEqual(rollout._tree_hash(Path(tx["backup_package"])), self.original)
+        self.assertEqual(self.failed_cutover(), tx)
+        self.restart.assert_called_once()
+        self.stop.assert_called_once()
 
 
 if __name__=="__main__":

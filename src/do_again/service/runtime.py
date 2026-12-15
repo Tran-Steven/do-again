@@ -26,7 +26,7 @@ from ..browser import (
     stop_if_unused,
 )
 from ..core.agent import Agent
-from ..core.control import CONTROL_STATUS, clean_control_head, origin_address, verify_control_checkout
+from ..core.control import CONTROL_STATUS, clean_control_head, origin_address, read_record_bytes, verify_control_checkout
 from ..core.schema import OperatorError
 from ..supervisor.admission import reject_legacy_runtime
 from ..platforms.detect import detect_platform
@@ -261,17 +261,37 @@ def _ensure_control_worktree(layout: RuntimeLayout, *, head: str | None = None) 
         raise ServiceError(f"control worktree is dirty or unrelated: {exc}") from exc
 
 
-def _copy_runtime(layout: RuntimeLayout) -> None:
-    package_root = Path(__file__).resolve().parents[1]
-    target = layout.runtime_source / "do_again"
-    if target.exists():
-        shutil.rmtree(target)
-    layout.runtime_source.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(
-        package_root,
-        target,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-    )
+_ignore_bytecode = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
+
+
+def _matches_package(source: Path, target: Path) -> bool:
+    if source.is_symlink() or target.is_symlink():
+        return False
+    if source.is_dir():
+        names = {entry.name for entry in source.iterdir()}
+        names -= _ignore_bytecode(str(source), names)
+        return (target.is_dir() and all(entry.name in names for entry in target.iterdir())
+                and all(_matches_package(source / name, target / name) for name in names))
+    return (source.is_file() and target.is_file() and target.stat().st_nlink == 1
+            and read_record_bytes(source) == read_record_bytes(target))
+
+
+def ensure_packaged_runtime(folder: Path, *, install: bool) -> None:
+    """Create a fresh package or reuse a verified copy. Preserve unrecognized and partial trees."""
+    target = folder / "do_again"
+    package = Path(__file__).resolve().parents[1]
+    try:
+        if (os.pathsep in str(folder) or folder.parent.is_symlink() or folder.is_symlink()
+                or target.is_symlink() or target.resolve() == package
+                or (folder.exists() and any(entry != target for entry in folder.iterdir()))):
+            raise OperatorError("runtime directory is unsafe")
+        if install and not target.exists():
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copytree(package, target, symlinks=True, ignore=_ignore_bytecode)
+        if not _matches_package(package, target):
+            raise OperatorError("runtime is missing or differs from this package")
+    except OSError as exc:
+        raise OperatorError("runtime could not be verified") from exc
 
 
 def prepare_runtime(repo: Path) -> RuntimeLayout:
@@ -301,8 +321,11 @@ def prepare_runtime(repo: Path) -> RuntimeLayout:
     policy["control_branch"] = layout.branch
     policy["agent_launchd_label"] = layout.label
     policy["agent_service_label"] = layout.label
+    try:
+        ensure_packaged_runtime(layout.runtime_source, install=True)
+    except OperatorError as exc:
+        raise ServiceError(str(exc)) from exc
     layout.policy_path.write_text(json.dumps(policy, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    _copy_runtime(layout)
 
     metadata = {
         "schema_version": 1,

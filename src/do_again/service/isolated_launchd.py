@@ -4,12 +4,12 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import shutil
 import subprocess
 import sys
 import time
 
-from ..core.control import read_journal, read_record_bytes
+from ..core.control import read_journal
+from .runtime import ensure_packaged_runtime
 from ..core.schema import OperatorError, atomic_json, utc_now
 from .isolated_enrollment import (
     _private_layout, enrolled_config, require_enrollment_binding, run_enrolled_isolated,
@@ -100,38 +100,6 @@ def _expected_plist(layout: dict, label: str, python: str) -> dict:
     }
 
 
-_ignore_bytecode = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
-
-
-def _matches_package(source: Path, target: Path) -> bool:
-    if source.is_symlink() or target.is_symlink():
-        return False
-    if source.is_dir():
-        names = {entry.name for entry in source.iterdir()}
-        names -= _ignore_bytecode(str(source), names)
-        return (target.is_dir() and all(entry.name in names for entry in target.iterdir())
-                and all(_matches_package(source / name, target / name) for name in names))
-    return (source.is_file() and target.is_file() and target.stat().st_nlink == 1
-            and read_record_bytes(source) == read_record_bytes(target))
-
-
-def _ensure_packaged_runtime(layout: dict, *, install: bool) -> None:
-    folder = _runtime_dir(layout)
-    target = folder / "do_again"
-    package = Path(__file__).resolve().parents[1]
-    try:
-        if (os.pathsep in str(folder) or folder.is_symlink() or target.is_symlink() or target == package
-                or (folder.exists() and any(entry != target for entry in folder.iterdir()))):
-            raise OperatorError("isolated runtime directory is unsafe")
-        if install and not target.exists():
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            shutil.copytree(package, target, symlinks=True, ignore=_ignore_bytecode)
-        if not _matches_package(package, target):
-            raise OperatorError("isolated runtime is missing or differs from this package; no replacement")
-    except OSError as exc:
-        raise OperatorError("isolated runtime could not be verified") from exc
-
-
 def _prepare_launch(source_repo: Path, *, install: bool) -> tuple[str, Path]:
     layout, config, label, plist = _service_layout(source_repo)
     require_enrollment_binding(layout, config)
@@ -144,7 +112,7 @@ def _prepare_launch(source_repo: Path, *, install: bool) -> tuple[str, Path]:
         raise OperatorError("isolated service not installed; enroll and install first")
     if existing is not None and existing != expected:
         raise OperatorError("installed isolated service no longer matches its approved definition")
-    _ensure_packaged_runtime(layout, install=install)
+    ensure_packaged_runtime(_runtime_dir(layout), install=install)
     logs = layout["root"] / "logs"
     if logs.is_symlink():
         raise OperatorError("isolated service logs directory cannot be an alias")

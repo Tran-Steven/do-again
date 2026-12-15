@@ -117,10 +117,12 @@ def _review_status(layout: RuntimeLayout, live: dict, queue, start: float, end: 
     return review.kind if review.finished_at >= start else "outside_window"
 
 
-def _delivery(layout: RuntimeLayout) -> dict:
+def delivery_snapshot(layout: RuntimeLayout) -> tuple[dict, list[str]]:
+    """The recap and upgrade checks must agree about unresolved delivery."""
     state = layout.state_dir
-    browser = _read(state / "browser_status.json")
-    status = _state(browser, _BROWSER)
+    path = state / "browser_status.json"
+    browser = _read(path)
+    status = "unknown" if not browser and (path.is_symlink() or path.exists()) else _state(browser, _BROWSER)
     reported = browser.get("pending_receipts", 0)
     if type(reported) is not int or reported < 0:
         status, reported = "unknown", 0
@@ -130,16 +132,16 @@ def _delivery(layout: RuntimeLayout) -> dict:
     blocked = uncertain.exists() or uncertain.is_symlink() or holds.is_symlink() or outbox.is_symlink()
     try:
         blocked = blocked or (holds.exists() and any(holds.iterdir()))
-        queued = (sum(p.name.endswith(".json") for p in outbox.iterdir())
-                  if not outbox.is_symlink() and outbox.exists() else 0)
+        queued = (sorted(p.stem for p in outbox.iterdir() if p.name.endswith(".json"))
+                  if not outbox.is_symlink() and outbox.exists() else [])
     except OSError:
-        blocked, queued = True, 0
-    pending = max(reported, queued)
+        blocked, queued = True, []
+    pending = max(reported, len(queued))
     if status in {"ready", "not_reported"} and (blocked or pending):
         status = "held" if blocked else "queued"
     return dict(browser_delivery_state=status, browser_pending_receipts=pending,
                 browser_delivery_held=blocked or status not in {"ready", "not_reported"}
-                or status == "not_reported" and layout.browser_enabled)
+                or status == "not_reported" and layout.browser_enabled), queued
 
 
 def _subject(text: str) -> str:
@@ -241,7 +243,7 @@ def build_summary(
         "latest_review": _review_status(layout, live, queue, start, end),
         "watchdog_state": _state(live, _WATCHDOG),
         "watchdog_issue_number": issue if type(issue) is int and issue > 0 else None,
-        **_delivery(layout),
+        **delivery_snapshot(layout)[0],
         "local_incident_files": [name for name in incidents[-max_items:]
                                  if re.fullmatch(r"(?:browser-submission-unacknowledged|runtime-upgrade-[a-f0-9]{20})\.json", name)],
         "local_incident_count": len(incidents) + int(ledger.is_symlink()),
