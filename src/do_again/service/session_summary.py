@@ -124,10 +124,14 @@ def _delivery(layout: RuntimeLayout) -> dict:
     blocked = uncertain.exists() or uncertain.is_symlink() or holds.is_symlink() or outbox.is_symlink()
     try:
         blocked = blocked or (holds.exists() and any(holds.iterdir()))
-        queued = 0 if outbox.is_symlink() else sum(1 for _ in outbox.glob("*.json"))
+        queued = (sum(p.name.endswith(".json") for p in outbox.iterdir())
+                  if not outbox.is_symlink() and outbox.exists() else 0)
     except OSError:
         blocked, queued = True, 0
-    return dict(browser_delivery_state=status, browser_pending_receipts=max(reported, queued),
+    pending = max(reported, queued)
+    if status in {"ready", "not_reported"} and (blocked or pending):
+        status = "held" if blocked else "queued"
+    return dict(browser_delivery_state=status, browser_pending_receipts=pending,
                 browser_delivery_held=blocked or status not in {"ready", "not_reported"}
                 or status == "not_reported" and layout.browser_enabled)
 
@@ -153,11 +157,19 @@ def build_summary(
         raise ValueError("session summary requires a positive item count")
     start, end = since.timestamp(), now.timestamp()
     queue = queue_snapshot(layout.control_worktree, end)
-    completed, failed, pending = [], [], []
+    completed, failed, cancelled, pending = [], [], [], []
     evidence = dict(matched=0, legacy=0, invalid=queue.invalid, incomplete=0)
+    cancellation = dict(requested=0, invalid=sum(value == "invalid" for value in queue.cancellations.values()))
     blockers = Counter()
     for rid, at in queue.pending.items():
-        pending.append(dict(request_id=rid, title=_title(rid), state="pending",
+        marker = queue.cancellations.get(rid)
+        state = "pending"
+        if marker == "requested":
+            cancellation["requested"] += 1
+            state = "cancellation_requested"
+        elif marker == "invalid":
+            state = "cancellation_unverified"
+        pending.append(dict(request_id=rid, title=_title(rid), state=state,
                             timestamp=datetime.fromtimestamp(at, timezone.utc).isoformat()))
     for rid, receipt in queue.receipts.items():
         binding = receipt["binding"]
@@ -167,13 +179,15 @@ def build_summary(
             continue
         if timestamp < since:
             continue
+        if queue.cancellations.get(rid) == "invalid" and receipt["state"] != "cancelled":
+            continue
         evidence[binding] += 1
         if receipt["blocker"]:
             blockers[receipt["blocker"]] += 1
-        group = completed if receipt["state"] == "succeeded" else failed
+        group = {"succeeded": completed, "cancelled": cancelled}.get(receipt["state"], failed)
         group.append(dict(request_id=rid, title=_title(rid), state=receipt["state"],
                           timestamp=timestamp.isoformat(), binding=binding))
-    for group in (completed, failed):
+    for group in (completed, failed, cancelled):
         group.sort(key=lambda row: row["timestamp"], reverse=True)
     evidence["repeated_blockers"] = sum(n - 1 for n in blockers.values())
 
@@ -205,13 +219,16 @@ def build_summary(
         "totals": {
             "succeeded": len(completed),
             "failed_or_blocked": len(failed),
+            "cancelled": len(cancelled),
             "pending": len(pending),
         },
         "recent_completed": completed[:max_items],
         "recent_failed": failed[:max_items],
+        "recent_cancelled": cancelled[:max_items],
         "recent_pending": pending[:max_items],
         "recent_project_commits": commits,
         "receipt_evidence": evidence,
+        "cancellation_evidence": cancellation,
         "wake_evidence": _wake_counts(layout, start, end),
         "latest_review": _review_status(layout, live, queue, start, end),
         "watchdog_state": _state(live, _WATCHDOG),
@@ -232,6 +249,13 @@ def build_summary(
 def render_summary(data: dict[str, Any]) -> str:
     totals = data["totals"]
     evidence = data["receipt_evidence"]
+    cancellation = data.get("cancellation_evidence", {})
+    requested = cancellation.get("requested", 0)
+    invalid = cancellation.get("invalid", 0)
+    delivery = data["browser_delivery_state"]
+    if delivery == "ready" and (data["browser_delivery_held"] or data["browser_pending_receipts"]):
+        delivery = "held" if data["browser_delivery_held"] else "queued"
+    cancellation_total = f"{totals['cancelled']} cancelled · " if "cancelled" in totals else ""
     wake = data["wake_evidence"]
     watchdog = data["watchdog_state"]
     review = {
@@ -250,9 +274,9 @@ def render_summary(data: dict[str, Any]) -> str:
         "## At a glance",
         f"- {totals['succeeded']} reported successful · "
         f"{totals['failed_or_blocked']} failed/blocked · "
-        f"{totals['pending']} pending",
+        f"{cancellation_total}{totals['pending']} pending",
         f"- Watchdog: {data['watchdog_state']} · Browser delivery: "
-        f"{data['browser_delivery_state']} ({data['browser_pending_receipts']} queued)",
+        f"{delivery} ({data['browser_pending_receipts']} queued)",
         "",
         "## Evidence in this window",
         f"- {evidence['matched']} receipts matched request fingerprints · {evidence['legacy']} legacy receipts",
@@ -276,10 +300,23 @@ def render_summary(data: dict[str, Any]) -> str:
                      for item in data["recent_completed"])
     else:
         lines.append("- None recorded")
+    if data.get("recent_cancelled"):
+        lines += ["", "## Reported cancellations"]
+        lines.extend("- " + item["request_id"]
+                     + (" · legacy, fingerprint unverified" if item["binding"] == "legacy" else "")
+                     for item in data["recent_cancelled"])
     lines += ["", "## Remaining / needs attention"]
     before = len(lines)
-    if data["recent_pending"]:
-        lines.extend("- Pending request: " + item["request_id"] for item in data["recent_pending"])
+    if requested:
+        lines.append(f"- Cancellations awaiting a terminal receipt · {requested}")
+    if invalid:
+        lines.append(f"- Conflicting or unverified cancellation records · {invalid}")
+    if evidence["legacy"]:
+        lines.append("- Legacy receipts have unverified request fingerprints")
+    for item in data["recent_pending"]:
+        label = {"cancellation_requested": "Cancellation requested",
+                 "cancellation_unverified": "Cancellation unverified"}.get(item.get("state"), "Pending request")
+        lines.append(f"- {label}: {item['request_id']}")
     if (watchdog.startswith("stalled") or watchdog.endswith(("_uncertain", "_observed"))
             or watchdog in {"blocked", "unknown", "recovering"}):
         lines.append("- Watchdog needs attention: " + data["watchdog_state"])
@@ -296,7 +333,7 @@ def render_summary(data: dict[str, Any]) -> str:
         lines.append(f"- {excluded} invalid, incomplete or unrelated queue records excluded across local history")
     if wake["invalid"] or data["latest_review"] == "unverified":
         lines.append("- Some wake or review evidence could not be verified")
-    if wake["uncertain"]:
+    if wake["uncertain"] or wake["submitted_unverified"]:
         lines.append("- Inspect uncertain wake reservations before retrying any action")
     if before == len(lines):
         lines.append("- No additional alerts in the available local records")
@@ -306,12 +343,18 @@ def render_summary(data: dict[str, Any]) -> str:
     else:
         lines.append("- None recorded in this window")
     lines += ["", "## Suggested next step"]
-    if data["browser_pending_receipts"] or data["browser_delivery_held"]:
-        lines.append("- Reconcile receipt delivery before resuming or upgrading")
-    elif watchdog.startswith("stalled") or wake["uncertain"] or wake["invalid"] or excluded:
+    reconcile = (requested or invalid or excluded or evidence["legacy"] or wake["invalid"]
+                 or wake["uncertain"] or wake["submitted_unverified"] or data["latest_review"] == "unverified")
+    reconcile_delivery = data["browser_pending_receipts"] or data["browser_delivery_held"]
+    if reconcile or reconcile_delivery:
+        if reconcile:
+            lines.append("- Reconcile request, cancellation and receipt records without running or retrying affected requests")
+        if reconcile_delivery:
+            lines.append("- Reconcile receipt delivery before resuming or upgrading")
+    elif watchdog.startswith("stalled"):
         lines.append("- Inspect the watchdog incident and verify a fresh execution receipt")
     elif data["recent_pending"]:
-        lines.append("- Finish or inspect the oldest pending request before ending the work")
+        lines.append("- Inspect the oldest pending request and confirm its current authorization")
     else:
         lines.append("- Review completed changes and verify end-to-end behavior before calling features shipped")
     lines += ["", "## What this confirms", data["disclaimer"], ""]

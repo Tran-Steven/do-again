@@ -25,6 +25,12 @@ def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def cancellation(request, **changes):
+    return dict(schema_version=1, request_id=request["request_id"], state="cancelled_before_execution",
+                cancelled_at_utc=request["issued_at_utc"], request_fingerprint=request_fingerprint(request),
+                reason="untrusted operator note") | changes
+
+
 class IsolatedControlEvidenceTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -43,6 +49,7 @@ class IsolatedControlEvidenceTests(unittest.TestCase):
         self.request_path = self.agent.requests_dir / f"{self.rid}.json"
         self.claim_path = self.agent.claims_dir / self.request_path.name
         self.receipt_path = self.agent.receipts_dir / self.request_path.name
+        self.cancel_path = self.agent.cancellations_dir / self.request_path.name
         atomic_json(self.request_path, self.request)
         self.receipt = self.agent.make_receipt(request=self.request, state="blocked",
                                                 started_at=utc_now().isoformat(), error="fixture")
@@ -92,6 +99,85 @@ class IsolatedControlEvidenceTests(unittest.TestCase):
         self.assertFalse(self.claim_path.exists())
         self.assertEqual(self.agent.receipt_payload(self.rid), self.receipt)
 
+    def test_bad_cancellation_neither_executes_nor_confirms(self):
+        self.cancel_path.parent.mkdir()
+        padded = request_fingerprint(dict(self.request, expected={}, limits={}))
+        markers = (b"{", b"[]", b'{"state":"cancelled","state":"invalid"}',
+                   json.dumps(cancellation(self.request, request_id="different-id")).encode(),
+                   json.dumps(cancellation(self.request, request_fingerprint=padded)).encode(),
+                   json.dumps(cancellation(self.request, cancelled_at_utc="2000-01-01T00:00:00Z")).encode())
+        for raw in markers:
+            with self.subTest(raw=raw):
+                self.cancel_path.write_bytes(raw)
+                with self.assertRaisesRegex(OperatorError, "cancellation"):
+                    self.agent.process_path(self.request_path)
+                self.assertEqual(self.cancel_path.read_bytes(), raw)
+        self.cancel_path.unlink()
+        self.agent.sync.side_effect = lambda: self.cancel_path.write_bytes(b"{")
+        with self.assertRaisesRegex(OperatorError, "cancellation"):
+            self.agent.process_path(self.request_path)
+        self.assertIsNone(self.agent.local_ledger(self.rid))
+        self.assertFalse(self.claim_path.exists() or self.receipt_path.exists())
+        self.agent.executor.execute.assert_not_called()
+        self.agent.git.assert_not_called()
+
+    def test_indirect_valid_marker_does_not_prove_cancellation(self):
+        original = self.root / "other.json"
+        atomic_json(original, cancellation(self.request))
+        self.cancel_path.parent.mkdir()
+        try:
+            self.cancel_path.symlink_to(original)
+        except OSError:
+            self.cancel_path.hardlink_to(original)
+        with self.assertRaisesRegex(OperatorError, "cancellation"):
+            self.agent.process_path(self.request_path)
+        self.assertIsNone(self.agent.local_ledger(self.rid))
+        self.agent.executor.execute.assert_not_called()
+        self.agent.git.assert_not_called()
+
+    def test_cancellation_is_rechecked_after_local_start_before_executor_entry(self):
+        write = self.agent.write_ledger
+
+        def interleave(rid, ledger):
+            write(rid, ledger)
+            if ledger["state"] == "started":
+                atomic_json(self.cancel_path, cancellation(self.request))
+
+        with (patch.object(self.agent, "acquire_remote_claim", return_value=True),
+              patch.object(self.agent, "write_ledger", side_effect=interleave),
+              patch.object(self.agent, "publish_receipt") as publish, patch.object(self.agent, "publish_status")):
+            self.assertTrue(self.agent.process_path(self.request_path))
+        self.agent.executor.execute.assert_not_called()
+        receipt = self.agent.local_ledger(self.rid)["receipt"]
+        self.assertEqual(receipt["state"], "cancelled")
+        self.assertNotIn("untrusted operator note", json.dumps(receipt))
+        publish.assert_called_once_with(receipt)
+
+    def test_cancellation_does_not_settle_another_agent_claim(self):
+        atomic_json(self.cancel_path, cancellation(self.request))
+        atomic_json(self.claim_path, dict(schema_version=1, request_id=self.rid, host="test", pid=1,
+                                        request_fingerprint=request_fingerprint(self.request),
+                                        claimed_at_utc=utc_now().isoformat(), agent_instance_id="other-worker"))
+        self.assertFalse(self.agent.process_path(self.request_path))
+        self.assertIsNone(self.agent.local_ledger(self.rid))
+        self.agent.executor.execute.assert_not_called()
+        self.agent.git.assert_not_called()
+
+    def test_started_and_terminal_recovery_take_precedence_over_stop_markers(self):
+        atomic_json(self.cancel_path, cancellation(self.request))
+        started = dict(state="started", request_fingerprint=request_fingerprint(self.request),
+                       started_at_utc=utc_now().isoformat())
+        self.agent.write_ledger(self.rid, started)
+        with patch.object(self.agent, "publish_receipt") as publish:
+            self.assertTrue(self.agent.process_path(self.request_path))
+            ambiguous = publish.call_args.args[0]
+            self.assertEqual(ambiguous["state"], "blocked_ambiguous_replay")
+            self.cancel_path.write_bytes(b"{")
+            self.assertTrue(self.agent.process_path(self.request_path))
+            self.assertEqual(publish.call_args.args[0], ambiguous)
+        self.agent.executor.execute.assert_not_called()
+        self.agent.git.assert_not_called()
+
     def test_publication_cannot_overwrite_changed_or_malformed_evidence(self):
         self.agent.sync.return_value = "a" * 40
         atomic_json(self.receipt_path, self.receipt)
@@ -115,6 +201,57 @@ class IsolatedControlEvidenceTests(unittest.TestCase):
 
 
 class DistributedClaimTests(unittest.TestCase):
+    def test_remote_cancellation_wins_a_concurrent_claim_without_execution(self):
+        for operation in ("status", "isolated_patch"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                remote, operator, control = root / "remote.git", root / "operator", root / "worker"
+                branch = "operator-control"
+                git(root, "init", "--bare", str(remote))
+                git(root, "init", "-b", branch, str(operator))
+                git(operator, "config", "user.email", "operator@example.invalid")
+                git(operator, "config", "user.name", "Operator")
+                rid = "isolated-" + "b" * 24
+                now = utc_now()
+                request = dict(schema_version=1, request_id=rid, operation=operation, issued_at_utc=now.isoformat(),
+                               expires_at_utc=(now + timedelta(minutes=5)).isoformat())
+                if operation == "isolated_patch":
+                    request["args"] = {"manifest": {}}
+                relative = Path("automation/do_again/requests") / f"{rid}.json"
+                atomic_json(operator / relative, request)
+                git(operator, "add", "automation")
+                git(operator, "commit", "-qm", "request")
+                git(operator, "push", str(remote), branch)
+                git(root, "clone", "--branch", branch, str(remote), str(control))
+                git(control, "config", "user.email", "worker@example.invalid")
+                git(control, "config", "user.name", "Worker")
+                policy = root / "policy.json"
+                atomic_json(policy, {"allowed_operations": [operation]})
+                agent = Agent(repo=root, control_worktree=control, branch=branch, policy_path=policy,
+                              state_dir=root / "state", executor=Mock())
+                original = agent.git
+                marker = operator / agent.cancellation_relative(rid)
+
+                def post_first(*args, **kwargs):
+                    if args[0] == "push" and not marker.exists():
+                        atomic_json(marker, cancellation(request))
+                        git(operator, "add", "automation")
+                        git(operator, "commit", "-qm", "cancel")
+                        git(operator, "push", str(remote), branch)
+                    return original(*args, **kwargs)
+
+                with patch.object(agent, "git", side_effect=post_first):
+                    self.assertTrue(agent.process_path(control / relative))
+                self.assertFalse(agent.process_path(control / relative))
+                self.assertTrue(marker.is_file())
+                self.assertFalse((control / agent.claim_relative(rid)).exists())
+                agent.executor.execute.assert_not_called()
+                receipt = json.loads(git(remote, "show", f"{branch}:{agent.receipt_relative(rid).as_posix()}").stdout)
+                self.assertEqual(receipt, agent.local_ledger(rid)["receipt"])
+                self.assertEqual(receipt["state"], "cancelled")
+                self.assertEqual(receipt["request_fingerprint"], request_fingerprint(request))
+                self.assertNotIn("untrusted operator note", json.dumps(receipt))
+
     def test_two_control_worktrees_execute_one_request_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

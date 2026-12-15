@@ -38,7 +38,7 @@ from .browser.errors import BrowserSubmissionUncertain
 from .platforms.detect import detect_platform
 from .browser.runtime import send_message, use_background_fallback, _find_chatgpt_target, _assistant_snapshot
 from .core.persistence import reserve_bytes, sync_directory
-from .core.progress import read_record, receipt_status
+from .core.progress import CANCELLATION_BYTES, cancellation_status, read_record, receipt_status, valid_cancellation
 from .core.schema import OperatorError, REQUEST_ID_RE, canonical_json, parse_utc, request_fingerprint, unique_object
 from .service import wakes
 from .supervisor import admission
@@ -548,7 +548,7 @@ def _pending_request(row: dict, binding: dict) -> dict:
     return expected
 
 
-def _verification_records(layout, rid: str, remaining: float) -> tuple[str, dict]:
+def _verification_records(layout, rid: str, remaining: float, *, kinds=("requests", "receipts")) -> tuple[str, dict]:
     ref = f"refs/remotes/{layout.remote}/{layout.branch}"
     fetched = _verification_git(layout, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", layout.remote,
                                 f"refs/heads/{layout.branch}:{ref}", timeout=min(30.0, remaining))
@@ -558,7 +558,7 @@ def _verification_records(layout, rid: str, remaining: float) -> tuple[str, dict
     head = rev.stdout.strip().decode()
     if rev.returncode or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head):
         raise ServiceError("verification fetch returned an invalid control commit")
-    paths = {f"automation/do_again/{kind}/{rid}.json": kind for kind in ("requests", "receipts")}
+    paths = {f"automation/do_again/{kind}/{rid}.json": kind for kind in kinds}
     listed = _verification_git(layout, "ls-tree", "-lz", head, "--", *paths)
     if listed.returncode:
         raise ServiceError("verification could not inspect the fetched control commit")
@@ -567,7 +567,8 @@ def _verification_records(layout, rid: str, remaining: float) -> tuple[str, dict
         meta, filename = entry.split(b"\t", 1)
         mode, kind, oid, size = meta.split()
         key = paths.get(filename.decode())
-        if (mode != b"100644" or kind != b"blob" or not key or key in records or int(size) > 1_048_576):
+        limit = CANCELLATION_BYTES if key == "cancellations" else 1_048_576
+        if (mode != b"100644" or kind != b"blob" or not key or key in records or int(size) > limit):
             raise ServiceError("verification requires bounded ordinary Git records")
         obj = _verification_git(layout, "cat-file", "blob", oid.decode())
         if obj.returncode or len(obj.stdout) != int(size):
@@ -750,6 +751,10 @@ def trace_request(request_id: str, path: str = ".") -> int:
             "receipt": _read_json_if_file(base / "receipts" / f"{request_id}.json"),
             "conflicts": conflicts,
         }
+        for receipt in (payload["receipt"], (payload["ledger"] or {}).get("receipt")):
+            if isinstance(receipt, dict) and receipt.get("state") == "cancelled":
+                for field in ("reason", "error", "traceback"):
+                    receipt.pop(field, None)
         if not any(
             payload[key]
             for key in ("request", "claim", "ledger", "receipt", "conflicts")
@@ -865,50 +870,87 @@ def _publish_control_json(layout, relative: str, value: dict[str, object], messa
         raise ServiceError((push.stderr or push.stdout).strip())
 
 
+def _cancel_guard(layout, rid: str, head: str) -> None:
+    control = layout.control_worktree
+    root = control / "automation/do_again"
+    check = _verification_git(layout, "rev-parse", "--verify", "HEAD")
+    status = _verification_git(layout, "status", "--porcelain")
+    if check.returncode or check.stdout.strip().decode() != head or status.returncode or status.stdout:
+        raise ServiceError("control checkout changed or contains local work")
+    if any(p.is_symlink() for p in (control, root.parent, root, layout.state_dir)):
+        raise ServiceError("indirect control or local state")
+    for directory in (root / "claims", root / "receipts", layout.state_dir / "ledger"):
+        if directory.is_symlink():
+            raise ServiceError("indirect execution evidence")
+        try:
+            (directory / f"{rid}.json").lstat()
+        except FileNotFoundError:
+            continue
+        raise ServiceError("request has a claim, receipt or local execution evidence")
+
+
+def _cancel_snapshot(layout, rid: str) -> tuple[str, dict, dict | None]:
+    if layout.control_worktree.is_symlink():
+        raise ServiceError("indirect control checkout")
+    head, records = _verification_records(layout, rid, 30, kinds=("requests", "claims", "receipts", "cancellations"))
+    request = records.get("requests")
+    if not head or not isinstance(request, dict) or request.get("request_id") != rid:
+        raise ServiceError("could not verify the exact remote request")
+    if "claims" in records or "receipts" in records:
+        raise ServiceError("request is already claimed or terminal")
+    marker = records.get("cancellations")
+    if "cancellations" in records and not valid_cancellation(rid, request, marker):
+        raise ServiceError("invalid or unrelated cancellation marker")
+    status = _verification_git(layout, "status", "--porcelain")
+    if (status.returncode or status.stdout or _verification_git(
+            layout, "merge", "--ff-only", "--no-edit", "--no-autostash", "--no-overwrite-ignore", head).returncode):
+        raise ServiceError("control checkout needs reconciliation")
+    _cancel_guard(layout, rid, head)
+    expected = "requested" if marker is not None else "absent"
+    if cancellation_status(layout.control_worktree, rid, request) != expected:
+        raise ServiceError("local cancellation evidence conflicts with the remote request")
+    return head, request, marker
+
+
 def cancel_request(request_id: str, path: str = ".", *, reason: str | None = None) -> int:
+    from .core.agent import _single_path_commit
+
     try:
         if not REQUEST_ID_RE.fullmatch(request_id):
             raise ServiceError("invalid request id")
         repo = find_repo(path)
         layout = runtime_layout(repo)
-        _sync_control(layout)
-        base = layout.control_worktree / "automation/do_again"
-        request = _read_json_if_file(base / "requests" / f"{request_id}.json")
-        if request is None:
-            raise ServiceError(f"unknown request id: {request_id}")
-        receipt = _read_json_if_file(base / "receipts" / f"{request_id}.json")
-        claim = _read_json_if_file(base / "claims" / f"{request_id}.json")
-        ledger = _read_json_if_file(layout.state_dir / "ledger" / f"{request_id}.json")
-        if receipt is not None:
-            raise ServiceError("request is already terminal and cannot be cancelled")
-        if claim is not None:
-            raise ServiceError("request is already claimed and cannot be safely cancelled")
-        if isinstance(ledger, dict) and ledger.get("state") in {"started", "terminal"}:
-            raise ServiceError(
-                "request has local execution state and cannot be safely cancelled"
-            )
-        existing = _read_json_if_file(base / "cancellations" / f"{request_id}.json")
-        if existing is not None:
-            print(json.dumps(existing, indent=2, sort_keys=True))
-            return 0
-        payload = {
-            "schema_version": 1,
-            "request_id": request_id,
-            "request_fingerprint": request_fingerprint(request),
-            "state": "cancelled_before_execution",
-            "reason": reason or "cancelled by operator",
-            "cancelled_at_utc": datetime.now(timezone.utc).isoformat(),
-        }
-        _publish_control_json(
-            layout,
-            f"automation/do_again/cancellations/{request_id}.json",
-            payload,
-            f"Do Again cancel {request_id}",
-        )
-        print(json.dumps(payload, indent=2, sort_keys=True))
+        head, request, existing = _cancel_snapshot(layout, request_id)
+        marker = existing
+        if marker is None:
+            marker = dict(schema_version=1, request_id=request_id, request_fingerprint=request_fingerprint(request),
+                          state="cancelled_before_execution", reason=reason or "cancelled by operator",
+                          cancelled_at_utc=datetime.now(timezone.utc).isoformat())
+            raw = canonical_json(marker)
+            if len(raw) > CANCELLATION_BYTES or not valid_cancellation(request_id, request, marker):
+                raise ServiceError("invalid or oversized cancellation")
+            relative = Path("automation/do_again/cancellations") / f"{request_id}.json"
+            commit = _single_path_commit(layout.control_worktree, head, relative, raw,
+                                         f"Do Again cancel {request_id}", immutable=True)
+            _cancel_guard(layout, request_id, head)
+            try:
+                _verification_git(layout, "push", "--no-follow-tags", layout.remote,
+                                  f"{commit}:refs/heads/{layout.branch}", timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+            _, _, confirmed = _cancel_snapshot(layout, request_id)
+            if confirmed != marker:
+                raise ServiceError("cancellation publication could not be confirmed")
+        public = {k: marker[k] for k in ("schema_version", "request_id", "request_fingerprint", "state")}
+        public.update(cancelled_at_utc=parse_utc(marker["cancelled_at_utc"]).isoformat(),
+                      already_requested=existing is not None)
+        print(json.dumps(public, indent=2, sort_keys=True))
         return 0
     except ServiceError as exc:
         print(f"do-again: cancel: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, OperatorError, ValueError, OverflowError, RecursionError, subprocess.SubprocessError):
+        print("do-again: cancel: could not verify cancellation evidence", file=sys.stderr)
         return 1
 
 
@@ -1468,7 +1510,7 @@ def main() -> int:
     )
     cancel_parser.add_argument("request_id")
     cancel_parser.add_argument("path", nargs="?", default=".")
-    cancel_parser.add_argument("--reason")
+    cancel_parser.add_argument("--reason", help="Reason recorded on the Git control branch. Omit private details.")
     retry_parser = sub.add_parser(
         "retry", help="Clone a terminal failed/blocked request into a fresh request ID"
     )

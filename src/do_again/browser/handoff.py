@@ -9,7 +9,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
-from ..core.progress import STOP_STATES, latest_goal, ordered_requests, receipt_status, receipt_time
+from ..core.progress import STOP_STATES, cancellation_records, latest_goal, ordered_requests, receipt_status, receipt_time
 from ..core.schema import OperatorError, checked_ci, checked_review_notice, ordinary_summary, request_fingerprint, unique_object
 from .dispatch import verified_chat_route
 from .errors import BrowserError, BrowserSubmissionUncertain
@@ -188,12 +188,17 @@ def checkpoint(repo: Path, control: Path, record: dict, token: str, objective: s
     issued = {key: stamp for stamp, key, row in rows if "issued_at_utc" in row}
     excluded.sort()
     completed, receipts, identities = _receipt_rows(root / "receipts", requests, issued, now)
-    goal = latest_goal(control, requests, identities)
+    markers = cancellation_records(control, requests, identities, now)
+    goal = latest_goal(requests, identities, markers)
     current = goal.get("request_id")
     progress = _progress(requests[current]["continuation"]) if current else {}
     if current and goal["goal_state"] in STOP_STATES:
         progress["goal_state"] = goal["goal_state"]
-    cancelled = {p.stem for p in (root / "cancellations").glob("*.json") if p.stem in requests}
+    confirmed = {key for key, row in receipts.items() if row["state"] == "cancelled"
+                 and row["binding"] == "matched" and markers.get(key) != "invalid"}
+    awaiting = {key for key, status in markers.items() if status == "requested" and key not in receipts}
+    cancelled = set(markers) | {key for key, row in receipts.items() if row["state"] == "cancelled"}
+    unverified = cancelled - confirmed - awaiting
     active, summary, notices = _goal_context(requests, receipts, cancelled, progress.get("goal_id"))
     if current in cancelled or (current in receipts and not goal.get("accepted")):
         progress.pop("summary", None)
@@ -213,13 +218,17 @@ def checkpoint(repo: Path, control: Path, record: dict, token: str, objective: s
     active_issues = [item for item in unresolved if item["request_id"] in active]
     next_action = _next_action(progress.get("goal_state"), excluded, active_pending, active_issues,
                                goal.get("accepted"))
+    if unverified or awaiting:
+        hold = "Reconcile unverified or pending cancellation evidence in Git. Do not resume or resubmit."
+        next_action = hold if current in cancelled else f"{hold} {next_action}"
     return {
         "schema_version": 1, "handoff_token": token,
         "project": repo.name, "repo": str(repo), "objective": objective,
         "branch": _git(repo, "branch", "--show-current"), "head": _git(repo, "rev-parse", "HEAD"),
         "control_branch": record.get("control_branch"), "active_chat_url": record.get("chat_url"),
         "completed_request_ids": completed, "pending_request_ids": pending,
-        "cancelled_request_ids": sorted(cancelled), "receipts": {key: receipts[key] for key in completed},
+        "cancelled_request_ids": sorted(confirmed), "cancellation_requested_ids": sorted(awaiting),
+        "cancellation_unverified_ids": sorted(unverified), "receipts": {key: receipts[key] for key in completed},
         "latest_operator_progress": progress, "review_goal_id": progress.get("goal_id"),
         "review_references": notices,
         "goal_pending_count": len(active_pending), "goal_unresolved_count": len(active_issues),
@@ -251,6 +260,10 @@ def transfer_view(checkpoint: dict, *, max_completed: int = 40, max_pending: int
         visible["acknowledged_receipt_count"] = len(acknowledgments)
     selected = completed[-max_completed:]
     current = checkpoint.get("goal_request_id")
+    confirmed = checkpoint.get("cancelled_request_ids") or []
+    unverified = checkpoint.get("cancellation_unverified_ids")
+    if unverified is None:
+        confirmed, unverified = [], confirmed
     return {
         "schema_version": checkpoint.get("schema_version"),
         "handoff_token": checkpoint.get("handoff_token"),
@@ -260,7 +273,9 @@ def transfer_view(checkpoint: dict, *, max_completed: int = 40, max_pending: int
         "control_branch": checkpoint.get("control_branch"),
         "completed_request_ids": selected, "completed_request_count": len(completed),
         "pending_request_ids": pending[-max_pending:], "pending_request_count": len(pending),
-        "cancelled_request_count": len(checkpoint.get("cancelled_request_ids") or []),
+        "cancelled_request_count": len(confirmed),
+        "cancellation_requested_count": len(checkpoint.get("cancellation_requested_ids") or []),
+        "cancellation_unverified_count": len(unverified),
         "receipts": {key: receipts[key] for key in selected if key in receipts},
         "latest_operator_progress": visible, "goal_request_id": current,
         "goal_request_sha256": checkpoint.get("goal_request_sha256"),

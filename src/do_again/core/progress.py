@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import stat
+import time
 from typing import Any
 
 from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint, unique_object
 
 
+CANCELLATION_BYTES = 65536
 TERMINAL_STATES = ("succeeded", "failed", "blocked", "blocked_ambiguous_replay", "error", "cancelled")
 STOP_STATES = {"completed", "validated_complete", "paused", "cancelled", "blocked"}
 
@@ -63,7 +67,7 @@ def receipt_status(rid: str, request: dict, receipt: dict) -> str:
     return "legacy" if receipt["request_fingerprint"] == request_fingerprint(legacy) else "conflict"
 
 
-def latest_goal(control: Path, requests: dict[str, dict], receipts: dict[str, dict]) -> dict:
+def latest_goal(requests: dict[str, dict], receipts: dict[str, dict], cancellations: dict[str, str]) -> dict:
     """Use the same ordered inputs for wake decisions and successor context."""
     for rid, request in reversed(requests.items()):
         if "continuation" not in request or request["continuation"] is None:
@@ -82,8 +86,7 @@ def latest_goal(control: Path, requests: dict[str, dict], receipts: dict[str, di
         receipt = receipts.get(rid)
         status = receipt_status(rid, request, receipt) if receipt is not None else "pending"
         accepted = status == "matched" and receipt.get("state") == "succeeded"
-        cancellation = control / "automation/do_again/cancellations" / (rid + ".json")
-        if cancellation.exists() or cancellation.is_symlink() or (receipt or {}).get("state") == "cancelled":
+        if rid in cancellations or (receipt or {}).get("state") == "cancelled":
             state, accepted = "cancelled", False
         elif state not in STOP_STATES and (
                 status == "conflict" or (receipt or {}).get("state") in ("blocked", "blocked_ambiguous_replay", "error")
@@ -91,7 +94,9 @@ def latest_goal(control: Path, requests: dict[str, dict], receipts: dict[str, di
             state = "blocked"
         result = {"request_id": rid, "request_fingerprint": request_fingerprint(request),
                   "goal_state": state, "goal_id": goal_id, "accepted": accepted}
-        if isinstance(continuation.get("ci"), dict):
+        if rid in cancellations:
+            result["cancellation_status"] = cancellations[rid]
+        if state == "waiting_for_ci" and isinstance(continuation.get("ci"), dict):
             result["ci"] = dict(continuation["ci"])
         return result
     return {}
@@ -104,6 +109,79 @@ def read_record(path: Path) -> dict:
     if not isinstance(value, dict):
         raise OperatorError("invalid progress evidence")
     return value
+
+
+def control_stat(control: Path, path: Path) -> os.stat_result | None:
+    root = control
+    if path == root or not path.is_relative_to(root) or ".." in path.parts:
+        raise OperatorError("unsafe isolated control path")
+    current = root
+    try:
+        for name in (".", *path.relative_to(root).parts):
+            current /= name
+            info = current.lstat()
+            if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or (current != path and not stat.S_ISDIR(info.st_mode))):
+                raise OperatorError("indirect isolated control path")
+        return info
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise OperatorError("unreadable isolated control path") from exc
+
+def valid_cancellation(request_id: str, request: dict, marker: dict, *, now: float | None = None) -> bool:
+    fields = {"schema_version", "request_id", "request_fingerprint", "state", "reason", "cancelled_at_utc"}
+    if (not isinstance(request_id, str) or not REQUEST_ID_RE.fullmatch(request_id)
+            or not isinstance(request, dict) or request.get("request_id") != request_id
+            or not isinstance(marker, dict) or set(marker) != fields
+            or type(marker["schema_version"]) is not int or marker["schema_version"] != 1
+            or marker["request_id"] != request_id or marker["state"] != "cancelled_before_execution"
+            or not isinstance(marker["reason"], str) or not isinstance(marker["cancelled_at_utc"], str)):
+        return False
+    try:
+        issued = parse_utc(request.get("issued_at_utc")).timestamp()
+        cancelled = parse_utc(marker["cancelled_at_utc"]).timestamp()
+        return (issued <= cancelled <= (time.time() if now is None else now) + 300
+                and marker["request_fingerprint"] == request_fingerprint(request))
+    except (OSError, OperatorError, ValueError, TypeError, OverflowError, RecursionError):
+        return False
+
+
+def cancellation_status(control: Path, request_id: str, request: dict, *, now: float | None = None) -> str:
+    """An invalid stop marker withholds execution without confirming a cancellation."""
+    if (not isinstance(request_id, str) or request_id in {".", ".."}
+            or not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", request_id)):
+        return "invalid"
+    root = control / "automation/do_again"
+    path = root / "cancellations" / f"{request_id}.json"
+    try:
+        info = control_stat(control, path)
+        if info is None:
+            return "absent"
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > CANCELLATION_BYTES:
+            return "invalid"
+        row = read_record(path)
+    except (OSError, OperatorError, ValueError, OverflowError, RecursionError):
+        return "invalid"
+    return "requested" if valid_cancellation(request_id, request, row, now=now) else "invalid"
+
+
+def cancellation_records(control: Path, requests: dict, receipts: dict, now: float) -> dict[str, str]:
+    root = control / "automation/do_again"
+    directory = root / "cancellations"
+    try:
+        if control_stat(control, directory) is None:
+            return {}
+        names = {p.stem for p in directory.iterdir() if p.suffix == ".json" and p.stem in requests}
+    except (OSError, OperatorError):
+        return dict.fromkeys(requests, "invalid")
+    records = {}
+    for rid in names:
+        status = cancellation_status(control, rid, requests[rid], now=now)
+        if status == "absent" or rid in receipts and receipts[rid].get("state") != "cancelled":
+            status = "invalid"
+        records[rid] = status
+    return records
 
 
 def inputs_digest(request: dict) -> str:
@@ -128,6 +206,7 @@ class QueueSnapshot:
     receipts: dict[str, dict]
     invalid: int
     latest: tuple[float, str]
+    cancellations: dict[str, str]
 
     @property
     def latest_blocker(self) -> str | None:
@@ -161,7 +240,12 @@ def queue_snapshot(control: Path, now: float) -> QueueSnapshot:
             invalid.append(rid)
     latest = max(((at, rid) for rid, at in finished.items()), default=(0.0, ""))
     pending = {rid: at for rid, at in issued.items() if rid not in receipts}
-    return QueueSnapshot(latest_goal(control, requests, receipts), pending, finished, receipts, len(invalid), latest)
+    cancellations = cancellation_records(control, requests, receipts, now)
+    invalid.extend(rid for rid, status in cancellations.items() if status == "invalid")
+    for rid in cancellations.keys() & receipts.keys():
+        receipts[rid]["blocker"] = None
+    return QueueSnapshot(latest_goal(requests, receipts, cancellations), pending, finished, receipts,
+                         len(invalid), latest, cancellations)
 
 
 def _hypotheses(values: list) -> set[str]:

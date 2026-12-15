@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
+from .progress import cancellation_status, control_stat
 from .schema import (
     OperatorError,
     REQUEST_ID_RE,
@@ -32,6 +33,43 @@ from .schema import (
     utc_now,
     validate_request,
 )
+
+
+def _single_path_commit(control: Path, base: str, relative: Path, raw: bytes, message: str, *, immutable: bool) -> str:
+    """Build exactly one change without moving a ref or staging the operator's checkout."""
+    name = relative.as_posix()
+    if (not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)
+            or not re.fullmatch(r"automation/do_again/[\w./-]+[.]json", name) or ".." in relative.parts):
+        raise OperatorError("invalid isolated publication scope")
+    with tempfile.TemporaryDirectory(prefix="do-again-index-") as directory:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"), GIT_NO_REPLACE_OBJECTS="1",
+                   GIT_NO_LAZY_FETCH="1")
+
+        def git(*args, data=None):
+            result = subprocess.run(["git", "-C", str(control), *args], input=data,
+                                    env=env, capture_output=True, timeout=60)
+            if result.returncode:
+                raise OperatorError(f"isolated publication failed during {args[0]}")
+            return result.stdout
+
+        blob = git("hash-object", "-w", "--stdin", data=raw).decode().strip()
+        expected = f"100644 blob {blob}\t{name}\0".encode()
+        entry = git("ls-tree", "-z", base, "--", name)
+        if entry == expected:
+            return base
+        if immutable and (entry or os.path.lexists(control / relative)):
+            raise OperatorError("isolated control evidence differs from the synchronized commit")
+        git("read-tree", base)
+        git("update-index", "--add", "--cacheinfo", "100644", blob, name)
+        tree = git("write-tree").decode().strip()
+        commit = git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
+        if (git("rev-list", "--parents", "-1", commit).split() != [commit.encode(), base.encode()]
+                or git("diff-tree", "-r", "--no-renames", "--name-only", "--no-commit-id", "-z",
+                       base, commit) != name.encode() + b"\0"
+                or git("ls-tree", "-z", commit, "--", name) != expected
+                or git("cat-file", "blob", f"{commit}:{name}") != raw):
+            raise OperatorError("isolated publication does not match its reservation")
+    return commit
 
 
 class Agent:
@@ -269,22 +307,7 @@ class Agent:
         return self.policy.get("allowed_operations") == ["isolated_patch"]
 
     def _control_stat(self, path: Path) -> os.stat_result | None:
-        root = self.control_worktree
-        if path == root or not path.is_relative_to(root) or ".." in path.parts:
-            raise OperatorError("unsafe isolated control path")
-        current = root
-        try:
-            for name in (".", *path.relative_to(root).parts):
-                current /= name
-                info = current.lstat()
-                if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                        or (current != path and not stat.S_ISDIR(info.st_mode))):
-                    raise OperatorError("indirect isolated control path")
-            return info
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            raise OperatorError("unreadable isolated control path") from exc
+        return control_stat(self.control_worktree, path)
 
     def _isolated_record(self, path: Path) -> dict | None:
         if (path.parent not in {self.requests_dir, self.receipts_dir, self.claims_dir}
@@ -336,11 +359,6 @@ class Agent:
         return value
 
     def _publish_isolated(self, base: str, relative: Path, value: dict, message: str) -> bool:
-        """Build a single-path child of the observed remote tip without staging anyone's work."""
-        name = relative.as_posix()
-        if (not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)
-                or not re.fullmatch(r"automation/do_again/[\w./-]+[.]json", name) or ".." in relative.parts):
-            raise OperatorError("invalid isolated publication scope")
         target = self.control_worktree / relative
         existing = self._control_stat(target)
         immutable = target.parent in {self.requests_dir, self.receipts_dir, self.claims_dir}
@@ -348,34 +366,9 @@ class Agent:
             if request_fingerprint(self._isolated_record(target)) != request_fingerprint(value):
                 raise OperatorError("isolated control evidence already exists with different contents")
         raw = (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
-        with tempfile.TemporaryDirectory(prefix="do-again-index-") as directory:
-            env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"), GIT_NO_REPLACE_OBJECTS="1",
-                       GIT_NO_LAZY_FETCH="1")
-
-            def git(*args, data=None):
-                result = subprocess.run(["git", "-C", str(self.control_worktree), *args], input=data,
-                                        env=env, capture_output=True, timeout=60)
-                if result.returncode:
-                    raise OperatorError(f"isolated publication failed during {args[0]}")
-                return result.stdout
-
-            blob = git("hash-object", "-w", "--stdin", data=raw).decode().strip()
-            expected = f"100644 blob {blob}\t{name}\0".encode()
-            entry = git("ls-tree", "-z", base, "--", name)
-            if entry == expected:
-                return True
-            if immutable and (existing is not None or entry):
-                raise OperatorError("isolated control evidence differs from the synchronized commit")
-            git("read-tree", base)
-            git("update-index", "--add", "--cacheinfo", "100644", blob, name)
-            tree = git("write-tree").decode().strip()
-            commit = git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
-            if (git("rev-list", "--parents", "-1", commit).split() != [commit.encode(), base.encode()]
-                    or git("diff-tree", "-r", "--no-renames", "--name-only", "--no-commit-id", "-z",
-                           base, commit) != name.encode() + b"\0"
-                    or git("ls-tree", "-z", commit, "--", name) != expected
-                    or git("cat-file", "blob", f"{commit}:{name}") != raw):
-                raise OperatorError("isolated publication does not match its reservation")
+        commit = _single_path_commit(self.control_worktree, base, relative, raw, message, immutable=immutable)
+        if commit == base:
+            return True
 
         if (self.require_git("rev-parse", "HEAD").strip() != base
                 or self.require_git("status", "--porcelain").strip()):
@@ -388,6 +381,8 @@ class Agent:
         if observed == commit:
             return True
         if target.parent == self.claims_dir:
+            if not self._claimable(target.stem, value["request_fingerprint"]):
+                return False
             owner = self.claim_payload(target.stem)
             if (owner and owner["request_fingerprint"] == value["request_fingerprint"]
                     and owner["agent_instance_id"] != self.instance_id):
@@ -429,15 +424,45 @@ class Agent:
     def cancellation_relative(self, request_id: str) -> Path:
         return Path(f"automation/do_again/cancellations/{request_id}.json")
 
-    def cancellation_payload(self, request_id: str) -> dict[str, Any] | None:
-        path = self.control_worktree / self.cancellation_relative(request_id)
-        if not path.is_file():
-            return None
-        try:
-            value = read_json(path)
-        except Exception:
-            return None
-        return value if isinstance(value, dict) else None
+    def _cancellation_requested(self, request: dict) -> bool:
+        status = cancellation_status(self.control_worktree, request["request_id"], request)
+        if status not in ("absent", "requested"):
+            raise OperatorError("invalid or conflicting cancellation evidence")
+        return status == "requested"
+
+    def _current_request(self, request_id: str, fingerprint: str) -> dict:
+        path = self.requests_dir / f"{request_id}.json"
+        if self._isolated():
+            current = self._isolated_record(path)
+        else:
+            info = self._control_stat(path)
+            if info is None or not stat.S_ISREG(info.st_mode):
+                raise OperatorError("missing request before claim")
+            current = read_json(path)
+        if not isinstance(current, dict) or request_fingerprint(current) != fingerprint:
+            raise OperatorError("request changed before claim")
+        return current
+
+    def _claimable(self, request_id: str, fingerprint: str) -> bool:
+        current = self._current_request(request_id, fingerprint)
+        return not self.receipt_exists(request_id) and not self._cancellation_requested(current)
+
+    def _cancelled_receipt(self, request: dict, started_at: str) -> dict:
+        return self.make_receipt(request=request, state="cancelled", started_at=started_at,
+                                 error="cancelled before execution")
+
+    def _can_confirm_cancellation(self, request_id: str, fingerprint: str) -> bool:
+        self.sync()
+        current = self._current_request(request_id, fingerprint)
+        if not self._cancellation_requested(current):
+            raise OperatorError("cancellation changed before confirmation")
+        if self._control_stat(self.control_worktree / self.receipt_relative(request_id)) is not None:
+            return False
+        if self._control_stat(self.control_worktree / self.claim_relative(request_id)) is None:
+            return True
+        owner = self.claim_payload(request_id)
+        return bool(owner and owner.get("agent_instance_id") == self.instance_id
+                    and owner.get("request_id") == request_id and owner.get("request_fingerprint") == fingerprint)
 
     def acquire_remote_claim(self, request: dict[str, Any]) -> bool:
         if isinstance(self.executor, BrokerExecutor):
@@ -450,12 +475,8 @@ class Agent:
 
         for attempt in range(5):
             base = self.sync()
-            if self._isolated():
-                current = self._isolated_record(self.requests_dir / f"{request_id}.json")
-                if request_fingerprint(current) != fingerprint:
-                    raise OperatorError("isolated request changed before claim")
-                if self.receipt_exists(request_id):
-                    return False
+            if not self._claimable(request_id, fingerprint):
+                return False
             existing = self.claim_payload(request_id)
             if existing is not None:
                 existing_fingerprint = str(
@@ -480,7 +501,9 @@ class Agent:
                 "claimed_at_utc": utc_now().isoformat(),
             }
             if self._isolated():
-                return self._publish_isolated(base, relative, payload, f"Do Again claim {request_id}")
+                if not self._publish_isolated(base, relative, payload, f"Do Again claim {request_id}"):
+                    return False
+                break
             target = self.control_worktree / relative
             atomic_json(target, payload)
             self.require_git("add", str(relative))
@@ -505,14 +528,15 @@ class Agent:
                 timeout=90,
             )
             if push.returncode == 0:
-                return True
+                self.sync()
+                break
 
             self.reconcile_claim_race()
             time.sleep(0.1 * (attempt + 1))
 
-        raise OperatorError(
-            f"unable to acquire durable remote claim for request {request_id}"
-        )
+        else:
+            raise OperatorError(f"unable to acquire durable remote claim for request {request_id}")
+        return self._claimable(request_id, fingerprint) and self.claim_payload(request_id) == payload
 
     def reconcile_claim_race(self) -> None:
         # Another agent may have won the race. Discard only our unpushed
@@ -1073,14 +1097,11 @@ class Agent:
                     self.notify_receipt(receipt)
                     return True
 
-            cancellation = self.cancellation_payload(request_id)
-            if cancellation is not None:
-                receipt = self.make_receipt(
-                    request=raw,
-                    state="cancelled",
-                    started_at=str(cancellation.get("cancelled_at_utc") or utc_now().isoformat()),
-                    error=str(cancellation.get("reason") or "cancelled before execution"),
-                )
+            claimed = not self._cancellation_requested(raw) and self.acquire_remote_claim(raw)
+            if self._cancellation_requested(raw):
+                if not self._can_confirm_cancellation(request_id, fingerprint):
+                    return False
+                receipt = self._cancelled_receipt(raw, utc_now().isoformat())
                 self.write_ledger(
                     request_id,
                     {
@@ -1093,7 +1114,7 @@ class Agent:
                 self.notify_receipt(receipt)
                 return True
 
-            if not self.acquire_remote_claim(raw):
+            if not claimed:
                 return False
 
             started_at = utc_now().isoformat()
@@ -1121,16 +1142,17 @@ class Agent:
                         "agent_instance_id": self.instance_id,
                     },
                 )
-                payload = self.executor.execute(raw)
-                receipt_state = (
-                    "succeeded" if self.result_succeeded(payload) else "failed"
-                )
-                receipt = self.make_receipt(
-                    request=raw,
-                    state=receipt_state,
-                    started_at=started_at,
-                    result=payload,
-                )
+                if self._cancellation_requested(raw):
+                    receipt = self._cancelled_receipt(raw, started_at)
+                else:
+                    payload = self.executor.execute(raw)
+                    receipt_state = "succeeded" if self.result_succeeded(payload) else "failed"
+                    receipt = self.make_receipt(
+                        request=raw,
+                        state=receipt_state,
+                        started_at=started_at,
+                        result=payload,
+                    )
             except OperatorError as exc:
                 receipt = self.make_receipt(
                     request=raw,

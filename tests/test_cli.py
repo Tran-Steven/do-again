@@ -629,27 +629,100 @@ class CliOnboardingTests(unittest.TestCase):
             setup_browser_mock.assert_not_called()
             self.assertIn("ACTION browser_auth: run do-again browser login", output.getvalue())
 
-    def test_cancel_refuses_claimed_request(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            layout = runtime_layout(repo)
-            base = layout.control_worktree / "automation/do_again"
-            (base / "requests").mkdir(parents=True, exist_ok=True)
-            (base / "claims").mkdir(parents=True, exist_ok=True)
-            request = {
-                "schema_version": 1,
-                "request_id": "req-claimed-1234",
-                "operation": "status",
-                "issued_at_utc": "2026-10-08T00:00:00+00:00",
-                "expires_at_utc": "2026-10-08T00:10:00+00:00",
-                "args": {}, "expected": {}, "limits": {},
-            }
-            (base / "requests/req-claimed-1234.json").write_text(json.dumps(request), encoding="utf-8")
-            (base / "claims/req-claimed-1234.json").write_text(json.dumps({"request_id":"req-claimed-1234"}), encoding="utf-8")
-            with patch("do_again.cli._sync_control"):
-                rc = cancel_request("req-claimed-1234", str(repo))
-            self.assertEqual(rc, 1)
-            self.assertFalse((base / "cancellations/req-claimed-1234.json").exists())
+    def _cancel_fixture(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "private")}))
+        self.repo = self.make_repo(root)
+        self.layout = runtime_layout(self.repo)
+        self.rid = "req-cancel-1234"
+        self.request = cli._verification_request(self.rid, cli.datetime.now(cli.timezone.utc))
+        self.marker_path = Path(f"automation/do_again/cancellations/{self.rid}.json")
+        self._control_record("requests", self.request)
+        self.layout.control_worktree.parent.mkdir(parents=True, exist_ok=True)
+        git(self.repo, "worktree", "add", "--detach", str(self.layout.control_worktree), "HEAD")
+
+    def _control_record(self, kind, payload):
+        relative = Path("automation/do_again") / kind / (self.rid + ".json")
+        atomic_json(self.repo / relative, payload)
+        git(self.repo, "add", relative.as_posix())
+        git(self.repo, "commit", "-qm", "synthetic control record")
+        git(self.repo, "push", "origin", "HEAD:refs/heads/operator-control")
+
+    def _cancel(self, code, reason="synthetic-private-reason"):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            self.assertEqual(cancel_request(self.rid, str(self.repo), reason=reason), code)
+        self.assertNotIn("synthetic-private", output.getvalue())
+        return output.getvalue()
+
+    def test_cancel_refuses_claimed_request(self):
+        self._cancel_fixture()
+        self._control_record("claims", {"request_id": self.rid})
+        self.assertIn("claimed", self._cancel(1))
+        self.assertFalse((self.layout.control_worktree / self.marker_path).exists())
+
+    def test_cancel_rejects_unrelated_or_invalid_markers_without_replacing_them(self):
+        self._cancel_fixture()
+        marker = dict(schema_version=1, request_id=self.rid, request_fingerprint=request_fingerprint(self.request),
+                      state="cancelled_before_execution", reason="synthetic-private-reason",
+                      cancelled_at_utc=self.request["issued_at_utc"])
+        for change in (dict(request_fingerprint="a" * 64), dict(request_id="req-other-1234"),
+                       dict(state="other"), dict(extra="synthetic-private-field")):
+            self._control_record("cancellations", dict(marker, **change))
+            self.assertIn("invalid", self._cancel(1))
+            self.assertEqual(git(self.repo, "rev-parse", "origin/operator-control").stdout,
+                             git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_cancel_confirms_a_lost_push_reply_without_replacing_the_reason(self):
+        self._cancel_fixture()
+        run = cli._verification_git
+        pushes = []
+
+        def lose_reply(layout, *args, **kwargs):
+            result = run(layout, *args, **kwargs)
+            if args[0] == "push":
+                pushes.append(args[-1])
+                raise subprocess.TimeoutExpired("git push", timeout=30)
+            return result
+
+        with patch.object(cli, "_verification_git", side_effect=lose_reply):
+            self.assertIn("oversized", self._cancel(1, "x" * cli.CANCELLATION_BYTES))
+            self.assertFalse(json.loads(self._cancel(0))["already_requested"])
+            self.assertTrue(json.loads(self._cancel(0, "synthetic-private-replacement"))["already_requested"])
+        self.assertEqual(len(pushes), 1)
+        self.assertRegex(pushes[0], r"^[0-9a-f]+:refs/heads/operator-control$")
+        saved = json.loads((self.layout.control_worktree / self.marker_path).read_bytes())
+        self.assertEqual(saved["reason"], "synthetic-private-reason")
+        self.assertEqual(saved["request_fingerprint"], request_fingerprint(self.request))
+
+    def test_claim_arriving_during_cancel_leaves_no_local_or_remote_cancellation(self):
+        self._cancel_fixture()
+        run = cli._verification_git
+
+        def race(layout, *args, **kwargs):
+            if args[0] == "push":
+                self._control_record("claims", {"request_id": self.rid})
+            return run(layout, *args, **kwargs)
+
+        control = self.layout.control_worktree
+        original = git(control, "rev-parse", "HEAD").stdout
+        with patch.object(cli, "_verification_git", side_effect=race):
+            self.assertIn("claimed", self._cancel(1))
+        self.assertEqual(git(control, "rev-parse", "HEAD").stdout, original)
+        self.assertFalse(git(control, "status", "--porcelain").stdout)
+        self.assertFalse(git(control, "ls-tree", "origin/operator-control", "--", self.marker_path.as_posix()).stdout)
+
+    def test_cancel_refuses_local_execution_and_trace_withholds_legacy_reason(self):
+        self._cancel_fixture()
+        receipt = dict(request_id=self.rid, state="cancelled", error="synthetic-private-reason")
+        atomic_json(self.layout.state_dir / "ledger" / (self.rid + ".json"),
+                    dict(state="terminal", receipt=receipt))
+        self.assertIn("execution", self._cancel(1))
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(trace_request(self.rid, str(self.repo)), 0)
+        self.assertNotIn("synthetic-private", output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())["ledger"]["receipt"]["state"], "cancelled")
 
     def test_retry_uses_fresh_id_and_links_original(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

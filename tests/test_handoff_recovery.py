@@ -256,8 +256,46 @@ class HandoffRecoveryTests(unittest.TestCase):
         (root / "cancellations" / (rid + ".json")).write_text("{}")
         stopped = build()
         self.assertEqual(stopped["latest_operator_progress"]["goal_state"], "cancelled")
+        self.assertEqual(stopped["cancellation_unverified_count"], 1)
+        self.assertEqual(stopped["cancelled_request_count"], 0)
         self.assertIn("Do not resume", stopped["next_action"])
         self.assertNotIn("ci", stopped["latest_operator_progress"])
+
+    def test_pending_cancel_only_becomes_confirmed_with_the_matching_terminal_receipt(self):
+        from do_again.core.progress import queue_snapshot
+        from do_again.core.schema import request_fingerprint
+        control = browser._control_worktree_for_repo(self.repo)
+        root = control / "automation/do_again"
+        for name in ("requests", "receipts", "cancellations"):
+            (root / name).mkdir(parents=True)
+        rid = "request-stop"
+        request = dict(request_id=rid, issued_at_utc="2025-11-01T16:01:00Z",
+                       continuation=dict(goal_id="goal-stop", goal_state="in_progress"))
+        key = dict(request_id=rid, request_fingerprint=request_fingerprint(request))
+        marker = dict(key, schema_version=1, state="cancelled_before_execution",
+                      cancelled_at_utc="2025-11-01T16:02:00Z", reason="PRIVATE_REASON")
+        (root / "requests" / (rid + ".json")).write_text(json.dumps(request))
+        path = root / "cancellations" / (rid + ".json")
+        path.write_text(json.dumps(marker))
+
+        def counts():
+            cp = browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="test")
+            self.assertNotIn("PRIVATE_REASON", json.dumps(cp))
+            view = browser._checkpoint_transfer_view(cp)
+            self.assertEqual(view["pending_request_count"], 0)
+            self.assertIn("Do not resume", view["next_action"])
+            return (view["cancellation_requested_count"], view["cancelled_request_count"],
+                    view["cancellation_unverified_count"])
+
+        self.assertEqual(counts(), (1, 0, 0))
+        self.assertIn(rid, queue_snapshot(control, 1800000000).pending)
+        receipt = root / "receipts" / (rid + ".json")
+        receipt.write_text(json.dumps(dict(key, state="cancelled", finished_at_utc="2025-11-01T16:03:00Z")))
+        self.assertEqual(counts(), (0, 1, 0))
+        path.unlink()
+        self.assertEqual(counts(), (0, 1, 0))
+        old = browser._checkpoint_transfer_view({"cancelled_request_ids": [rid]})
+        self.assertEqual((old["cancelled_request_count"], old["cancellation_unverified_count"]), (0, 1))
 
     def test_long_ids_are_budgeted_by_encoded_bytes_and_keep_current_failure(self):
         from do_again.browser import handoff
