@@ -1,18 +1,21 @@
 """Ownership, evidence and UI checks for one inactive Chat conversation."""
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
 import re
+import sqlite3
 import time
 from typing import Callable
 
-from ..core.control import read_record_bytes
+from ..core.control import control_stat, read_record, read_record_bytes
 from ..core.schema import OperatorError, unique_object
 from . import cdp
 from .dispatch import chat_id
 from .errors import BrowserError, BrowserSubmissionUncertain
+from .storage import utc_now
 
 
 def candidates(values: list[str] | None) -> set[str]:
@@ -65,6 +68,85 @@ def receipt_index(directory: Path, ids: set[str]) -> dict[str, list[dict]]:
         for identity in hits:
             evidence.setdefault(identity, []).append(row)
     return evidence
+
+
+def history(repo: Path, previous, predecessor, directory: Path, profile: Path) -> dict[str, list[str]]:
+    evidence = {}
+
+    def record(url, source):
+        identity = chat_id(url)
+        if identity and source not in evidence.setdefault(identity, []):
+            evidence[identity].append(source)
+
+    record(previous, "project_previous_chat")
+    record(predecessor, "rollover_predecessor")
+    checkpoints = directory / "checkpoints"
+    if not checkpoints.is_symlink():
+        for path in sorted(checkpoints.glob("*.json")):
+            try:
+                checkpoint = read_record(path)
+            except (OperatorError, OSError, ValueError, RecursionError):
+                continue
+            if checkpoint.get("repo") == str(repo):
+                record(checkpoint.get("active_chat_url"), f"checkpoint:{path.name}")
+    database = profile / "Default" / "History"
+    try:
+        if control_stat(profile, database) and database.is_file():
+            with closing(sqlite3.connect(f"{database.as_uri()}?immutable=1", uri=True)) as connection:
+                for url, in connection.execute(
+                    "SELECT url FROM urls WHERE url LIKE ? ORDER BY last_visit_time DESC LIMIT 5000",
+                    ("https://chatgpt.com/c/%",),
+                ):
+                    record(url, "dedicated_browser_history")
+    except (OperatorError, sqlite3.Error, OSError, ValueError):
+        pass
+    return evidence
+
+
+def inventory(repo, bound, registry, settled, selected, historical, receipts):
+    rows = []
+    selected = None if selected is None else dict.fromkeys(selected)
+    for identity, chat in registry.items():
+        active = identity in bound
+        reason = ("currently_bound" if active else "already_archived" if chat["archive_state"] == "archived" else
+                  "unresolved_chat_transition" if not settled else
+                  "outside_selection" if selected is not None and identity not in selected else "verified_owned_inactive")
+        rows.append(dict(chat_id=identity, chat_url=chat["chat_url"], provenance="owned_registry",
+                         ownership_verified=True, active_bound=active, archive_state=chat["archive_state"],
+                         eligible=reason == "verified_owned_inactive", reason=reason))
+    ids = historical if selected is None else selected
+    unknown = [key for key in ids if key not in registry]
+    index = receipt_index(receipts, set(unknown))
+    for identity in unknown:
+        evidence, sources = index.get(identity, []), historical.get(identity, [])
+        active = identity in bound
+        reason = ("currently_bound" if active else "needs_content_verification" if evidence or sources
+                  else "no_corroborating_receipts")
+        rows.append(dict(chat_id=identity, chat_url=f"https://chatgpt.com/c/{identity}", active_bound=active,
+                         provenance="historical_candidate", ownership_verified=False, archive_state="unverified",
+                         eligible=False, reason=reason, evidence=evidence, historical_evidence=sources))
+    return dict(schema_version=1, repo=str(repo), active_bound_chat_ids=sorted(bound), candidates=rows,
+                generated_utc=utc_now())
+
+
+def enqueue(items, eligible, project, predecessor):
+    by_id = {item["chat_id"]: item for item in items}
+    changed = []
+    for identity, url in eligible.items():
+        prior = by_id.get(identity, {})
+        if prior and prior.get("state") not in {"blocked_active", "blocked_unowned"}:
+            if (predecessor is not None and prior.get("state") in {"pending", "retry"}
+                    and "predecessor_sha256" not in prior):
+                prior["predecessor_sha256"] = predecessor
+                changed.append(identity)
+            continue
+        item = dict(chat_id=identity, chat_url=url, project_key=project, state="pending",
+                    attempts=prior.get("attempts", 0), queued_utc=utc_now(), last_error=None)
+        if "predecessor_sha256" in prior or predecessor is not None:
+            item["predecessor_sha256"] = prior.get("predecessor_sha256", predecessor)
+        by_id[identity] = item
+        changed.append(identity)
+    return list(by_id.values()), changed
 
 
 _HEADER = r"""

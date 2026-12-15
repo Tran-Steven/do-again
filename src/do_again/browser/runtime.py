@@ -6,19 +6,20 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
 import socket
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
-from ..core.schema import request_fingerprint
-from ..platforms.process import pid_alive
+from ..core import persistence
+from ..core.control import control_stat, project_settings
+from ..core.schema import OperatorError, request_fingerprint
+from ..platforms import pid_alive
 from . import archive, cdp, handoff
 from .archive import archive_chat_via_ui as _archive_chat_via_ui
 from .handoff import CHATGPT_URL, transfer_view as _checkpoint_transfer_view
@@ -30,7 +31,7 @@ from .errors import BrowserAuthRequired, BrowserError, BrowserSubmissionUncertai
 from .notifications import challenge, compatibility, marker_for
 from .observations import (
     _answer_state, _assistant_snapshot, _bootstrap_acknowledged, _composer_state, _context_limit_warning,
-    _conversation_pressure_chars, _normalize_assistant_text, _page_contains,
+    _conversation_pressure_chars, _normalize_assistant_text, _page_contains, page_status, usable_prompt,
 )
 from .storage import (
     atomic_json as _atomic_json, file_lock as _file_lock,
@@ -54,9 +55,13 @@ def browser_paths() -> BrowserPaths:
         os.environ.get("DO_AGAIN_HOME", str(Path.home() / ".do_again"))
     ).expanduser().resolve()
     root = home / "browser"
+    return _paths(root, root / "profile")
+
+
+def _paths(root: Path, profile: Path) -> BrowserPaths:
     return BrowserPaths(
         root=root,
-        profile=root / "profile",
+        profile=profile,
         config=root / "config.json",
         state=root / "state.json",
         log=root / "browser.log",
@@ -231,63 +236,89 @@ def _shared_operation(function):
 def _project_operation(function):
     @wraps(function)
     def wrapped(repo, *args, **kwargs):
+        if project_settings(repo).get("embedded_chat"):
+            raise BrowserError("use the assigned embedded controller for this project")
         path = browser_paths().root / "locks" / f"{_project_key(repo)}.lock"
         with _file_lock(path, timeout=600.0):
             return function(repo, *args, **kwargs)
     return wrapped
 
 
-def _owns_process(state: dict[str, Any]) -> bool:
-    pid = int(state.get("pid") or 0)
-    if not _pid_alive(pid):
-        return False
-    profile = str(browser_paths().profile)
-    if str(state.get("profile_dir") or "") != profile:
+_browser_children: dict[tuple[int, str], subprocess.Popen[Any]] = {}
+_BROWSER_HOLD = "Cannot verify the dedicated browser. Check and close that browser manually before retrying."
+
+
+def _valid_process_record(state: dict[str, Any], profile: Path) -> bool:
+    pid, port = state.get("pid"), state.get("port")
+    return (type(pid) is int and 0 < pid < 2**31 and type(port) is int and 0 < port <= 65535
+            and state.get("profile_dir") == str(profile) and profile.resolve() == profile)
+
+
+def _owns_process(state: dict[str, Any], *, profile: Path | None = None, binary: Path | None = None,
+                  before_close: Callable[[], None] | None = None) -> bool:
+    instance, endpoint = state.get("instance"), state.get("browser_websocket_url")
+    if (not _valid_process_record(state, profile or browser_paths().profile) or not isinstance(instance, str)
+            or not re.fullmatch("[0-9a-f]{32}", instance)
+            or (binary is not None and state.get("browser_binary") != str(binary))
+            or not isinstance(endpoint, str) or not _pid_alive(state["pid"])):
         return False
     try:
-        if os.name == "nt":
-            command = subprocess.check_output(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                 f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine"],
-                text=True, timeout=5.0,
-            )
-        else:
-            command = subprocess.check_output(
-                ["ps", "-p", str(pid), "-o", "command="], text=True, timeout=5.0,
-            )
-    except (OSError, subprocess.SubprocessError):
+        cdp._browser_instance(state["port"], endpoint, pid=state["pid"], profile=state["profile_dir"],
+                              instance=instance, binary=str(binary) if binary else None, before_close=before_close)
+        return True
+    except (BrowserError, OSError):
         return False
-    profile_matches = f"--user-data-dir={profile}" in command or f'--user-data-dir="{profile}"' in command
-    return profile_matches and f"--remote-debugging-port={int(state.get('port') or 0)}" in command
 
 
 def _owns_endpoint(state: dict[str, Any]) -> bool:
-    port = int(state.get("port") or 0)
-    if not port:
+    return not state.get("launching") and not state.get("stopping_utc") and _owns_process(state)
+
+
+def _browser_gone(state: dict[str, Any], *, wait: bool = False, paths: BrowserPaths | None = None) -> bool:
+    paths = paths or browser_paths()
+    if not state:
+        return not paths.state.exists()
+    if state.get("pid") is None:
+        return (bool(state.get("stopped_utc")) and not state.get("browser_websocket_url")
+                and not state.get("instance") and not state.get("launching") and not state.get("stopping_utc"))
+    if not _valid_process_record(state, paths.profile):
         return False
-    expected = state.get("browser_websocket_url")
-    if expected:
+    pid, port = state["pid"], state["port"]
+    key = (pid, str(state.get("instance")))
+    child = _browser_children.get(key)
+    if child is not None:
         try:
-            return cdp.browser_websocket_url(port) == expected
-        except BrowserError:
+            child.wait(timeout=1 if wait else 0)
+        except subprocess.TimeoutExpired:
             return False
-    return _owns_process(state) and cdp.endpoint_ready(port)
+        _browser_children.pop(key, None)
+    if _pid_alive(pid):
+        return False
+    if _port_free(port):
+        return True
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
 
 
-def _wait_endpoint(port: int, process: subprocess.Popen[Any], timeout: float = 30.0) -> None:
+def _wait_endpoint(port: int, process: subprocess.Popen[Any], timeout: float = 30.0, *, log: Path | None = None) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise BrowserError(
                 f"automation browser exited during startup with rc={process.returncode}; "
-                f"see {browser_paths().log}"
+                f"see {log or browser_paths().log}"
             )
         if cdp.endpoint_ready(port):
             return
         time.sleep(0.25)
     raise BrowserError(
         f"automation browser did not expose CDP on 127.0.0.1:{port}; "
-        f"see {browser_paths().log}"
+        f"see {log or browser_paths().log}"
     )
 
 
@@ -300,38 +331,161 @@ def launch_browser(
 ) -> dict[str, Any]:
     config = dict(config or load_config())
     paths = browser_paths()
-    paths.root.mkdir(parents=True, exist_ok=True)
-    paths.profile.mkdir(parents=True, exist_ok=True)
+    if paths.profile.resolve() != paths.profile:
+        raise BrowserError("dedicated browser profile cannot be redirected")
     existing = load_state()
     if _owns_endpoint(existing):
         return existing
-    if _owns_process(existing):
-        stop_browser(force=True)
+    if not _browser_gone(existing, wait=True):
+        raise BrowserError(_BROWSER_HOLD)
+    paths.profile.mkdir(parents=True, exist_ok=True)
     binary = discover_browser(config)
     port = _select_port(config)
+    return _launch(paths, existing, mode, initial_url, binary, port, config=config)
 
+
+def _dedicated_binding(paths: BrowserPaths, binary: Path, *, allow_missing: bool = False) -> dict:
+    binding = {"root": str(paths.root)}
+    for name, path, mask in (("owner", paths.root, 0o077), ("profile", paths.profile, 0o022)):
+        if allow_missing and not os.path.lexists(path):
+            continue
+        info = path.lstat()
+        if (not path.is_dir() or path.resolve() != path
+                or (os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & mask))):
+            raise BrowserError(_BROWSER_HOLD)
+        binding[name] = [info.st_dev, info.st_ino]
+    if (("owner" in binding and binding.get("profile") == binding["owner"])
+            or binary.resolve() != binary or not binary.is_file() or not os.access(binary, os.X_OK)):
+        raise BrowserError(_BROWSER_HOLD)
+    return binding
+
+
+def _dedicated_state(paths: BrowserPaths, binary: Path, port: int) -> dict:
+    try:
+        info = paths.state.lstat()
+    except FileNotFoundError:
+        return {}
+    if (paths.state.is_symlink() or not paths.state.is_file() or info.st_nlink != 1 or info.st_size > 65536
+            or (os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077))):
+        raise BrowserError(_BROWSER_HOLD)
+    state = _read_json(paths.state)
+    if (state.get("schema_version") != 1 or state.get("dedicated") != _dedicated_binding(paths, binary)
+            or state.get("mode") != "visible" or ("stopped_utc" in state and state.get("pid") is not None)
+            or state.get("profile_dir") != str(paths.profile) or state.get("browser_binary") != str(binary)
+            or type(state.get("port")) is not int or state["port"] != port):
+        raise BrowserError(_BROWSER_HOLD)
+    return state
+
+
+def dedicated_browser(root: Path, *, profile: Path, binary: Path, port: int, initial_url: str | None = None) -> int:
+    """Prove the dedicated PID without writes. Only explicit setup may start a visible browser."""
+    try:
+        if (type(port) is not int or not 0 < port <= 65535 or root == profile or root.parent != profile.parent
+                or any(not path.is_absolute() or path.resolve() != path for path in (root, profile, binary))):
+            raise BrowserError(_BROWSER_HOLD)
+        if initial_url is not None:
+            chat = _chat_id(initial_url)
+            if not chat or initial_url != CHATGPT_URL + "c/" + chat:
+                raise BrowserError(_BROWSER_HOLD)
+        paths = _paths(root, profile)
+        existing = _dedicated_state(paths, binary, port)
+        if (existing and "launching" not in existing and "stopping_utc" not in existing
+                and _owns_process(existing, profile=profile, binary=binary)):
+            if _dedicated_state(paths, binary, port) != existing:
+                raise BrowserError(_BROWSER_HOLD)
+            return existing["pid"]
+        if (initial_url is None or not _browser_gone(existing, paths=paths, wait=True)
+                or not _port_free(port) or (not existing and os.path.lexists(paths.log))):
+            raise BrowserError(_BROWSER_HOLD)
+        before = _dedicated_binding(paths, binary, allow_missing=True)
+        root.mkdir(mode=0o700, exist_ok=True)
+        profile.mkdir(mode=0o700, exist_ok=True)
+        binding = _dedicated_binding(paths, binary)
+        if any(binding[key] != value for key, value in before.items()):
+            raise BrowserError(_BROWSER_HOLD)
+        with _file_lock(paths.lock, timeout=1.0):
+            if (_dedicated_state(paths, binary, port) != existing or _dedicated_binding(paths, binary) != binding
+                    or not _port_free(port) or paths.log.is_symlink()
+                    or (paths.log.exists() and (not paths.log.is_file() or paths.log.stat().st_nlink != 1))
+                    or any(os.path.lexists(profile / name) for name in
+                           ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"))):
+                raise BrowserError(_BROWSER_HOLD)
+            state = _launch(paths, existing, "visible", initial_url, binary, port, binding=binding)
+            if _dedicated_state(paths, binary, port) != state:
+                raise BrowserError(_BROWSER_HOLD)
+            return state["pid"]
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        raise BrowserError("Dedicated browser proof unavailable. Check its setup, process and fixed port.") from None
+
+
+def _launch(paths: BrowserPaths, existing: dict, mode: str, initial_url: str | None, binary: Path, port: int,
+            *, config: dict | None = None, binding: dict | None = None) -> dict[str, Any]:
+    def publish(record: dict) -> None:
+        nonlocal existing
+        if binding is not None and (_dedicated_binding(paths, binary) != binding
+                                    or _dedicated_state(paths, binary, port) != existing):
+            raise BrowserError(_BROWSER_HOLD)
+        _atomic_json(paths.state, record)
+        existing = dict(record)
+
+    instance = secrets.token_hex(16)
+    argv = _browser_command(binary, paths.profile, port, mode, initial_url=initial_url)
+    argv[1:1] = ["--enable-automation", f"--do-again-instance={instance}"]
+    state = {
+        "schema_version": 1,
+        "launching": True,
+        "instance": instance,
+        "pid": None,
+        "port": port,
+        "mode": mode,
+        "browser_binary": str(binary),
+        "profile_dir": str(paths.profile),
+        "started_utc": _utc_now(),
+    }
+    if binding is not None:
+        state["dedicated"] = binding
     creationflags = 0
-    start_new_session = os.name != "nt"
     if os.name == "nt":
         creationflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         creationflags |= int(getattr(subprocess, "DETACHED_PROCESS", 0))
 
-    log_handle = open(paths.log, "ab", buffering=0)
-    try:
-        process = subprocess.Popen(
-            _browser_command(binary, paths.profile, port, mode, initial_url=initial_url),
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=log_handle,
-            start_new_session=start_new_session,
-            creationflags=creationflags,
-            close_fds=os.name != "nt",
-        )
-    finally:
-        log_handle.close()
+    def open_log(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
 
+    with open(paths.log, "ab", buffering=0, opener=open_log if binding else None) as log_handle:
+        if binding is not None:
+            log_stat = os.fstat(log_handle.fileno())
+            if log_stat.st_nlink != 1 or not os.path.samestat(log_stat, paths.log.lstat()):
+                raise BrowserError(_BROWSER_HOLD)
+        previous = existing
+        publish(state)
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=log_handle, stderr=log_handle,
+                start_new_session=os.name != "nt", creationflags=creationflags, close_fds=os.name != "nt",
+            )
+        except OSError:
+            state.pop("instance")
+            state.pop("launching")
+            state["stopped_utc"] = _utc_now()
+            publish(previous or state)
+            raise BrowserError("could not launch the dedicated browser") from None
+    state["pid"] = process.pid
+    key = (process.pid, instance)
+    _browser_children[key] = process
     try:
-        _wait_endpoint(port, process)
+        publish(state)
+        _wait_endpoint(port, process, log=paths.log)
+        state["browser_websocket_url"] = cdp.browser_websocket_url(port)
+        if (not _owns_process(state, profile=paths.profile, binary=binary if binding is not None else None)
+                or process.poll() is not None):
+            raise BrowserError("could not confirm the launched browser identity")
+        if config is not None:
+            config.update(browser_binary=str(binary), profile_dir=str(paths.profile), port=port)
+            save_config(config)
+        state.pop("launching")
+        publish(state)
+        return state
     except Exception:
         if process.poll() is None:
             process.terminate()
@@ -339,55 +493,43 @@ def launch_browser(
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait(timeout=5)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    raise BrowserError(_BROWSER_HOLD) from None
+        _browser_children.pop(key, None)
         raise
-    state = {
-        "schema_version": 1,
-        "pid": process.pid,
-        "port": port,
-        "mode": mode,
-        "browser_binary": str(binary),
-        "profile_dir": str(paths.profile),
-        "started_utc": _utc_now(),
-        "browser_websocket_url": cdp.browser_websocket_url(port),
-    }
-    save_state(state)
-    config["browser_binary"] = str(binary)
-    config["profile_dir"] = str(paths.profile)
-    config["port"] = port
-    save_config(config)
-    return state
 
 
 @_shared_operation
 def stop_browser(*, force: bool = False) -> None:
     state = load_state()
-    port = int(state.get("port") or load_config().get("port") or 9223)
-    pid = int(state.get("pid") or 0)
 
-    owns_process = _owns_process(state)
-    if _owns_endpoint(state):
-        cdp.close_browser(port)
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline and cdp.endpoint_ready(port):
+    def mark_stopping() -> None:
+        if load_state() != state or not _pid_alive(state["pid"]):
+            raise BrowserError(_BROWSER_HOLD)
+        stopping = dict(state, stopping_utc=_utc_now())
+        save_state(stopping)
+        state.update(stopping)
+
+    if not _browser_gone(state):
+        if state.get("launching") or state.get("stopping_utc"):
+            raise BrowserError(_BROWSER_HOLD)
+        _owns_process(state, before_close=mark_stopping)
+        if not state.get("stopping_utc"):
+            raise BrowserError(_BROWSER_HOLD)
+        deadline = time.monotonic() + (13 if force else 8)
+        while not _browser_gone(state):
+            if time.monotonic() >= deadline:
+                raise BrowserError(_BROWSER_HOLD)
             time.sleep(0.1)
-
-    if owns_process and _owns_process(state):
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and _pid_alive(pid):
-            time.sleep(0.1)
-        if force and _owns_process(state):
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
-
+    if state.get("pid") is None:
+        return
+    if load_state() != state:
+        raise BrowserError(_BROWSER_HOLD)
     state["pid"] = None
-    state.pop("browser_websocket_url", None)
+    for field in ("launching", "stopping_utc", "browser_websocket_url", "instance"):
+        state.pop(field, None)
     state["stopped_utc"] = _utc_now()
     save_state(state)
 
@@ -410,25 +552,6 @@ def _find_chatgpt_target(port: int, chat_url: str | None = None) -> cdp.Target |
     return rows[0] if rows else None
 
 
-def _prompt_probe(target: cdp.Target) -> dict[str, Any]:
-    expression = r"""(() => {
-const body = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
-const prompt = document.querySelector('#prompt-textarea,[data-testid="prompt-textarea"],textarea,div[contenteditable="true"]');
-const challenge = document.querySelector('iframe[src*="challenges.cloudflare.com"],.cf-turnstile');
-const login = Array.from(document.querySelectorAll('button,a')).some(el => /^(log in|sign up|create an account)$/i.test((el.innerText || '').trim()));
-return {
-  url: location.href,
-  title: document.title,
-  prompt: !!prompt,
-  challenge: !!challenge || /just a moment|verify you are human|checking your browser/i.test(document.title),
-  login,
-  readyState: document.readyState
-};
-})()"""
-    value = cdp.evaluate(target, expression, timeout=15.0)
-    return value if isinstance(value, dict) else {}
-
-
 def _ensure_chatgpt_target(port: int, chat_url: str | None = None) -> cdp.Target:
     target = _find_chatgpt_target(port, chat_url)
     if target is not None:
@@ -442,71 +565,93 @@ def wait_for_authenticated(
     chat_url: str | None = None,
     timeout: float = 30.0,
     target: cdp.Target | None = None,
+    create: bool = True,
 ) -> tuple[cdp.Target, dict[str, Any]]:
     deadline = time.monotonic() + timeout
     last: dict[str, Any] = {}
-    target = target or _ensure_chatgpt_target(port, chat_url)
+    if target is None and create:
+        target = _ensure_chatgpt_target(port, chat_url)
+    expected = chat_url or (target.url if target and _chat_id(target.url) else None)
     while time.monotonic() < deadline:
         try:
-            current = next(
-                (item for item in cdp.targets(port) if item.id == target.id),
-                target,
-            )
-            last = _prompt_probe(current)
-            if last.get("prompt") and not last.get("challenge") and not last.get("login"):
-                return current, last
-            target = current
-        except Exception:
+            if target is None:
+                target = _find_chatgpt_target(port, chat_url)
+                if target is None:
+                    time.sleep(0.5)
+                    continue
+            matches = [item for item in cdp.targets(port) if item.id == target.id]
+            if len(matches) != 1 or matches[0].websocket_url != target.websocket_url:
+                raise BrowserError("Chat authentication tab disappeared or changed")
+            current = matches[0]
+            last = {}
+            if current.url.startswith(CHATGPT_URL):
+                last = page_status(current)
+                if last.get("limited"):
+                    raise BrowserError("Chat access is temporarily limited")
+                if usable_prompt(last):
+                    if last.get("url") != current.url:
+                        raise BrowserError("Chat destination changed during authentication")
+                    if expected is not None:
+                        check_destination(expected, current.url)
+                    return current, last
+        except (cdp.CdpError, OSError):
             if not cdp.endpoint_ready(port):
                 raise BrowserError(
                     "the dedicated automation browser closed before ChatGPT "
                     "authentication completed"
-                )
+                ) from None
         time.sleep(0.5)
 
     if last.get("challenge"):
         raise BrowserAuthRequired(
             "ChatGPT is showing a human-verification challenge. "
-            "Run do-again setup and complete it in the dedicated browser window."
+            "Run do-again browser login and complete it in the dedicated browser window."
         )
     if not last.get("login"):
         raise BrowserError("ChatGPT did not load a usable composer; check connectivity and retry")
     raise BrowserAuthRequired(
         "ChatGPT authentication is not ready in the dedicated Do Again profile. "
-        "Run do-again setup to sign in interactively."
+        "Run do-again browser login to sign in interactively."
     )
 
 
 def browser_status(*, verify_session: bool = False) -> dict[str, Any]:
     config = load_config()
     state = load_state()
-    port = int(state.get("port") or config.get("port") or 9223)
-    pid = int(state.get("pid") or 0)
-    running = _pid_alive(pid) and _owns_endpoint(state)
+    port = state.get("port", config.get("port", 9223))
+    running = _owns_endpoint(state)
+    hold = not running and not _browser_gone(state)
     result: dict[str, Any] = {
         "configured": browser_paths().config.is_file(),
         "running": running,
-        "pid": pid if running else None,
-        "port": port,
+        "ownership_hold": hold,
+        "pid": state.get("pid") if running else None,
+        "port": port if type(port) is int and 0 < port <= 65535 else None,
         "mode": state.get("mode") if running else config.get("resolved_mode"),
         "profile_dir": str(browser_paths().profile),
         "browser_binary": config.get("browser_binary"),
-        "authenticated": bool(config.get("authenticated")),
+        "authenticated": running and not verify_session and config.get("authenticated") is True,
         "session_ready": None,
         "auth_required": bool(config.get("auth_required")),
     }
+    if hold:
+        result.update(error=_BROWSER_HOLD, session_ready=False)
     if running and verify_session:
         try:
-            _, probe = wait_for_authenticated(port, chat_url=CHATGPT_URL, timeout=8.0)
-            result["session_ready"] = True
-            result["chat_url"] = probe.get("url")
+            target = _find_chatgpt_target(port)
+            if target is None:
+                result["error"] = "No open ChatGPT tab to inspect"
+                return result
+            wait_for_authenticated(port, target=target, timeout=8.0)
+            if load_state() != state or not _owns_endpoint(state):
+                result.update(running=False, pid=None, ownership_hold=True, session_ready=False, error=_BROWSER_HOLD)
+            else:
+                result.update(session_ready=True, authenticated=True)
         except BrowserAuthRequired as exc:
-            result["session_ready"] = False
-            result["auth_required"] = True
+            result.update(session_ready=False, authenticated=False, auth_required=True)
             result["error"] = str(exc)
-        except Exception as exc:
-            result["session_ready"] = False
-            result["error"] = f"{type(exc).__name__}: {exc}"
+        except (BrowserError, OSError):
+            result.update(session_ready=False, error="Unable to verify the current ChatGPT tab")
     return result
 
 
@@ -524,176 +669,110 @@ def _normal_mode(config: dict[str, Any]) -> str:
 
 @_shared_operation
 def ensure_browser_running(*, verify_auth: bool = True) -> dict[str, Any]:
-    with _startup_lock():
-        status = browser_status(verify_session=False)
-        config = load_config()
-        if verify_auth and config.get("auth_required"):
-            raise BrowserAuthRequired("ChatGPT authentication requires interaction; run do-again setup")
-        preferred = config.get("preferred_mode")
-        if status["running"] and preferred in {"headless", "background"} and status.get("mode") != preferred:
-            stop_browser(force=True)
-            status["running"] = False
-        if not status["running"]:
-            mode = _normal_mode(config)
-            try:
-                launch_browser(mode, config=config)
-            except BrowserError:
-                if mode != "headless" or config.get("preferred_mode") != "auto":
-                    raise
-                stop_browser(force=True)
-                launch_browser("background", config=config)
-                config["resolved_mode"] = "background"
-                save_config(config)
-        status = browser_status(verify_session=False)
-
-    if not verify_auth:
-        return status
-
-    port = int(status["port"])
-    try:
-        _, probe = wait_for_authenticated(port, chat_url=CHATGPT_URL, timeout=20.0)
-    except BrowserError as headless_exc:
-        config = load_config()
-        current_mode = str(status.get("mode") or "")
-        preferred = str(config.get("preferred_mode") or "auto")
-
-        if current_mode == "headless" and preferred == "auto":
-            # Some ChatGPT/Cloudflare sessions work in real Chrome but not in
-            # true headless. Fall back automatically without involving the
-            # user's normal browser profile or foreground applications.
-            stop_browser(force=True)
-            with _startup_lock():
-                fallback = launch_browser("background", config=config)
-            try:
-                _, probe = wait_for_authenticated(
-                    int(fallback["port"]),
-                    chat_url=CHATGPT_URL,
-                    timeout=30.0,
-                )
-            except BrowserAuthRequired as background_exc:
-                config["authenticated"] = False
-                config["auth_required"] = True
-                save_config(config)
-                raise background_exc from headless_exc
+    status = browser_status(verify_session=False)
+    config = load_config()
+    if status.get("ownership_hold") and not _browser_gone(load_state(), wait=True):
+        raise BrowserError(_BROWSER_HOLD)
+    if verify_auth and config.get("auth_required"):
+        raise BrowserAuthRequired("ChatGPT authentication requires interaction; run do-again browser login")
+    preferred = config.get("preferred_mode")
+    if status["running"] and preferred in {"headless", "background"} and status.get("mode") != preferred:
+        if not stop_if_unused():
+            raise BrowserError("an active project needs the current browser mode")
+        status["running"] = False
+    if not status["running"]:
+        mode = _normal_mode(config)
+        try:
+            launch_browser(mode, config=config)
+        except BrowserError:
+            if (mode != "headless" or preferred != "auto" or active_projects()
+                    or not _browser_gone(load_state(), wait=True)):
+                raise
+            launch_browser("background", config=config)
+            config = load_config()
             config["resolved_mode"] = "background"
             save_config(config)
-            status = browser_status(verify_session=False)
-        else:
-            if isinstance(headless_exc, BrowserAuthRequired):
-                config["authenticated"] = False
-                config["auth_required"] = True
-                save_config(config)
+    status = browser_status(verify_session=False)
+    if status.get("running") is not True:
+        raise BrowserError(_BROWSER_HOLD)
+    if not verify_auth:
+        return status
+    try:
+        return _verify_login(status, timeout=20.0)
+    except BrowserAuthRequired:
+        if status.get("mode") != "headless" or preferred != "auto" or not stop_if_unused():
             raise
+        return _verify_login(launch_browser("background"))
 
+
+def _verify_login(start: dict, *, timeout: float = 30.0) -> dict[str, Any]:
+    prior = load_state()
+    try:
+        wait_for_authenticated(start["port"], timeout=timeout)
+    except BrowserAuthRequired:
+        if load_state() != prior:
+            raise BrowserError(_BROWSER_HOLD) from None
+        config = load_config()
+        config.update(authenticated=False, auth_required=True)
+        save_config(config)
+        raise
+    status = browser_status(verify_session=False)
+    if (not status.get("running") or load_state() != prior
+            or any(status.get(key) != start.get(key) for key in ("pid", "port", "mode"))):
+        raise BrowserError(_BROWSER_HOLD)
     config = load_config()
-    config["authenticated"] = True
-    config["auth_required"] = False
-    config["resolved_mode"] = status.get("mode")
-    if status.get("mode") == "headless":
-        config["last_headless_verified_utc"] = _utc_now()
-    config["last_authenticated_utc"] = _utc_now()
+    config.update(authenticated=True, auth_required=False, resolved_mode=status["mode"], last_authenticated_utc=_utc_now())
+    if status["mode"] == "headless":
+        config["last_headless_verified_utc"] = config["last_authenticated_utc"]
     save_config(config)
-    status["authenticated"] = True
-    status["session_ready"] = True
-    status["chat_url"] = probe.get("url")
+    status.update(authenticated=True, auth_required=False, session_ready=True)
     return status
-
-
-@_shared_operation
-def use_background_fallback() -> dict[str, Any]:
-    config = load_config()
-    if config.get("preferred_mode") != "auto":
-        raise BrowserError("automatic browser fallback requires auto mode")
-    stop_browser(force=True)
-    config["resolved_mode"] = "background"
-    save_config(config)
-    return ensure_browser_running(verify_auth=True)
 
 
 @_shared_operation
 def setup_browser(
     *,
     mode: str = "auto",
-    run_iteration_test: bool = True,
+    run_iteration_test: bool = False,
 ) -> dict[str, Any]:
     if mode not in {"auto", "headless", "background"}:
         raise BrowserError(f"invalid browser mode: {mode}")
-
     config = load_config()
-    config["preferred_mode"] = mode
-    config["auth_required"] = False
-    config["browser_binary"] = str(discover_browser(config))
-    config["profile_dir"] = str(browser_paths().profile)
-    save_config(config)
-
-    # Idempotent fast path: no visible browser after the first successful setup.
-    if config.get("authenticated"):
+    config.update(preferred_mode=mode, browser_binary=str(discover_browser(config)),
+                  profile_dir=str(browser_paths().profile))
+    if config.get("authenticated") and not config.get("auth_required"):
+        save_config(config)
         try:
             status = ensure_browser_running(verify_auth=True)
         except BrowserAuthRequired:
-            stop_browser(force=True)
+            pass
         else:
             if run_iteration_test:
                 browser_self_test()
             return status
 
-    stop_browser(force=True)
-    visible = launch_browser("visible", initial_url=CHATGPT_URL, config=config)
-    port = int(visible["port"])
-
-    try:
-        try:
-            wait_for_authenticated(port, timeout=6.0)
-        except BrowserAuthRequired:
-            print("")
-            print("Do Again needs one-time ChatGPT authentication.")
-            print("A dedicated automation Chrome profile is open.")
-            print("Sign into ChatGPT and complete any human verification there.")
-            print("Do Again does not read or store your username or password.")
-            print("Waiting for ChatGPT to become ready; no terminal action is required.")
-            wait_for_authenticated(port, timeout=600.0)
-
-        config = load_config()
-        config["authenticated"] = True
-        config["last_authenticated_utc"] = _utc_now()
-        save_config(config)
-    finally:
-        stop_browser(force=True)
-
-    resolved = "background"
-    if mode in {"auto", "headless"}:
-        try:
-            headless = launch_browser("headless", config=load_config())
-            wait_for_authenticated(int(headless["port"]), timeout=30.0)
-            resolved = "headless"
-            config = load_config()
-            config["last_headless_verified_utc"] = _utc_now()
-            save_config(config)
-        except Exception as exc:
-            stop_browser(force=True)
-            if mode == "headless":
-                raise BrowserError(
-                    "true headless Chrome could not preserve a usable ChatGPT session: "
-                    f"{type(exc).__name__}: {exc}"
-                ) from exc
-            resolved = "background"
-
-    config = load_config()
-    config["resolved_mode"] = resolved
-    config["authenticated"] = True
+    if not stop_if_unused():
+        raise BrowserError("finish active project browser sessions before interactive login")
+    config.update(authenticated=False, auth_required=True)
     save_config(config)
-
-    stop_browser(force=True)
-    final_state = launch_browser(resolved, config=config)
-    target, _ = wait_for_authenticated(int(final_state["port"]), timeout=30.0)
-
+    visible = launch_browser("visible", initial_url=CHATGPT_URL, config=config)
+    prior = load_state()
+    print("Sign into ChatGPT in the dedicated browser window and complete any human verification there.")
+    wait_for_authenticated(visible["port"], timeout=600.0, create=False)
+    if load_state() != prior:
+        raise BrowserError(_BROWSER_HOLD)
+    if not stop_if_unused():
+        raise BrowserError("an active project needs the current browser")
+    first = "background" if mode == "background" else "headless"
+    try:
+        status = _verify_login(launch_browser(first))
+    except BrowserAuthRequired:
+        if mode != "auto" or not stop_if_unused():
+            raise
+        status = _verify_login(launch_browser("background"))
     if run_iteration_test:
-        result = browser_self_test(target=target)
-        if "DO_AGAIN_BROWSER_OK" not in result.get("response", ""):
-            raise BrowserError("ChatGPT browser self-test returned an unexpected response")
-
-    status = browser_status(verify_session=True)
-    status["resolved_mode"] = resolved
+        browser_self_test()
+    status["resolved_mode"] = status["mode"]
     return status
 
 
@@ -706,18 +785,29 @@ def _guarded_composer(state: dict, route: dict, required: dict | None) -> None:
         raise BrowserError("guarded Chat dispatch needs a clear composer and exact visible route")
 
 
+class DisabledSubmit(BrowserError):
+    """The exact draft remained in place but the submit control never became usable."""
+
+
 def _ready_to_dispatch(target, text: str, expected: str, route: dict,
-                       required_route: dict | None, before: dict, *, guarded: bool = False) -> dict:
-    ready = _composer_state(target, text)
-    check_destination(expected, ready.get("url", ""))
-    if guarded:
-        _guarded_composer(ready, route, required_route)
-    if (not ready.get("matches") or not ready.get("focused") or ready.get("busy")
-            or ready["users"] != before["users"] or ready.get("last_user_id") != before.get("last_user_id")
-            or ready.get("matching_users") != before.get("matching_users")
-            or observe_route(ready, required_route) != route):
-        raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
-    return ready
+                       required_route: dict | None, before: dict, *, guarded: bool = False, attempts: int = 9) -> dict:
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(0.25)
+        ready = _composer_state(target, text)
+        check_destination(expected, ready.get("url", ""))
+        if guarded:
+            _guarded_composer(ready, route, required_route)
+        if (not ready.get("matches") or not ready.get("focused") or ready.get("busy")
+                or ready["users"] != before["users"] or ready.get("last_user_id") != before.get("last_user_id")
+                or ready.get("matching_users") != before.get("matching_users")
+                or ready.get("assistants") != before.get("assistants")
+                or ready.get("last_assistant_id") != before.get("last_assistant_id")
+                or observe_route(ready, required_route) != route):
+            raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
+        if not ready.get("submit_blocked"):
+            return ready
+    raise DisabledSubmit("ChatGPT send control remains disabled or ambiguous")
 
 
 def send_message(
@@ -727,11 +817,16 @@ def send_message(
     timeout: float = 180.0,
     wait_for_response: bool = True,
     before_dispatch: Callable[[], None] | None = None,
+    before_press: Callable[[], bool] | None = None,
     expected_chat_url: str | None = None,
     required_route: dict | None = None,
     evidence: dict | None = None,
     verify_reservation: bool = False,
+    dispatch_fence=None,
+    predecessor: dict | None = None,
 ) -> dict[str, Any]:
+    if dispatch_fence is not None and (not verify_reservation or before_press is None):
+        raise BrowserError("a dispatch fence requires a checked reservation")
     baseline = _assistant_snapshot(target)
     if baseline.get("busy") is True:
         raise BrowserError("ChatGPT is still generating; retry delivery later")
@@ -753,11 +848,19 @@ def send_message(
         if before_dispatch is None or evidence is None or not valid_turn_id(getattr(target, "id", None)):
             raise BrowserError("guarded dispatch requires a reservation and evidence")
         _guarded_composer(before, route, required_route)
+    if predecessor is not None and (
+            not verify_reservation or before["users"] != predecessor["prior_user_turns"]
+            or before.get("last_user_id") != predecessor["prior_user_id"]
+            or before.get("assistants") != baseline["count"]
+            or baseline["count"] != predecessor["prior_assistant_turns"]
+            or before.get("last_assistant_id") != predecessor["prior_assistant_id"]):
+        raise BrowserSubmissionUncertain("another turn intervened in this project review")
     if not before.get("empty") or not before.get("focused") or before.get("busy"):
         raise BrowserError("ChatGPT composer is unavailable or contains an existing draft")
     if expected == CHATGPT_URL and (before["users"] or baseline.get("count")):
         raise BrowserError("new ChatGPT destination already contains messages")
     dispatch_started = False
+    reservation_started = False
     try:
         cdp.insert_text(target, text)
         time.sleep(0.15)
@@ -767,15 +870,29 @@ def send_message(
                      prior_assistant_turns=baseline.get("count"),
                      prior_user_id=ready.get("last_user_id"), prior_matches=ready.get("matching_users"),
                      required_route=required_route, observed_route=route, prior_user_turns=ready["users"])
+        if predecessor is not None:
+            proof["prior_assistant_id"] = ready["last_assistant_id"]
         if evidence is not None:
             evidence.update(proof)
         if before_dispatch is not None:
+            reservation_started = True
             before_dispatch()
         if verify_reservation:
             _ready_to_dispatch(target, text, expected, route, required_route, ready, guarded=True)
-        # Exactly one gesture. Only a new matching user turn confirms acceptance.
-        dispatch_started = True
-        cdp.press_enter(target)
+        if before_press is not None:
+            if before_press() is not True:
+                raise BrowserError("project authorization changed at submission")
+        with (dispatch_fence() if dispatch_fence is not None else nullcontext()) as active:
+            if before_press is not None:
+                _ready_to_dispatch(target, text, expected, route, required_route, ready,
+                                   guarded=verify_reservation, attempts=1)
+            if dispatch_fence is not None and (not callable(active) or active() is not True):
+                raise BrowserError("embedded admission expired before dispatch")
+            dispatch_started = True
+            if dispatch_fence is None:
+                cdp.press_enter(target)
+            else:
+                cdp.press_enter(target, permit=active)
         for _ in range(20):
             time.sleep(0.1)
             sent = _composer_state(target, text)
@@ -800,7 +917,10 @@ def send_message(
                 "delivery outcome must be reconciled before another submission"
             )
         if not wait_for_response:
-            return {"response": "submitted", "chat_url": actual, "dispatch": proof}
+            sent_record = {"response": "submitted", "chat_url": actual, "dispatch": proof}
+            if verify_reservation:
+                sent_record["user_id"] = sent["last_user_id"]
+            return sent_record
 
         deadline = time.monotonic() + timeout
         previous = None
@@ -844,27 +964,35 @@ def send_message(
                 "ChatGPT submission outcome is uncertain after dispatch; "
                 "inspect the exact bound conversation before retrying"
             ) from exc
+        if reservation_started and isinstance(exc, DisabledSubmit):
+            raise BrowserSubmissionUncertain("preserve the reserved draft with an unavailable send control") from exc
         if isinstance(exc, cdp.CdpTimeoutError):
             raise BrowserError("ChatGPT composer preparation failed before submission") from exc
         raise
 
 
+@_shared_operation
 def browser_self_test(*, target: cdp.Target | None = None) -> dict[str, Any]:
     status = ensure_browser_running(verify_auth=True)
     port = int(status["port"])
     if target is None:
         target = cdp.create_target(port, CHATGPT_URL, background=True)
-        target, _ = wait_for_authenticated(port, chat_url=target.url, timeout=30.0, target=target)
-    return send_message(
-        target,
-        "Reply with exactly DO_AGAIN_BROWSER_OK and nothing else.",
-        timeout=120.0,
+        target, _ = wait_for_authenticated(port, chat_url=CHATGPT_URL, timeout=30.0, target=target)
+    evidence = {}
+    result = send_message(
+        target, "Reply with exactly DO_AGAIN_BROWSER_OK and nothing else.", timeout=120.0,
+        expected_chat_url=CHATGPT_URL, evidence=evidence,
+        before_press=lambda: verified_chat_route(evidence, None),
     )
+    if result.get("response") != "DO_AGAIN_BROWSER_OK":
+        raise BrowserSubmissionUncertain("the self-test did not receive the exact expected reply")
+    return result
 
 
 def _project_browser_dir(repo: Path) -> Path:
     path = browser_paths().root / "project_state" / _project_key(repo)
-    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.parent.is_symlink():
+        raise BrowserError("indirect Chat history directory")
     return path
 
 
@@ -950,6 +1078,14 @@ def _check_transitions(repo: Path, *, recover: bool = False) -> tuple[dict, dict
         if phase == "acknowledged":
             if not recover:
                 raise BrowserSubmissionUncertain("pending Chat transition recovery")
+            binding = _project_record_path(repo)
+            try:
+                persistence.sync_directory(binding.parent)
+            except OSError as exc:
+                raise BrowserSubmissionUncertain("Chat binding durability remains unconfirmed") from exc
+            if (request_fingerprint(_transition_record(binding)) != request_fingerprint(record)
+                    or request_fingerprint(_transition_record(path)) != request_fingerprint(tx)):
+                raise BrowserSubmissionUncertain("Chat transition changed during recovery")
             tx.update(state="bound", recovered_binding=True, updated_utc=_utc_now(),
                       archive_state="pending" if kind == "rollover" else "not_applicable")
             _atomic_json(path, tx)
@@ -990,6 +1126,8 @@ def _record_owned_chat(
     *,
     created_reason: str,
     handoff_token: str | None = None,
+    verified_from: str | None = None,
+    history: list[str] | None = None,
 ) -> dict[str, Any]:
     registry = _transition_record(_owned_chat_registry_path(repo))
     owned = archive.owned(registry, repo, _project_key(repo))
@@ -1011,6 +1149,8 @@ def _record_owned_chat(
         if handoff_token:
             existing["handoff_token"] = handoff_token
         chats.append(existing)
+    if verified_from is not None:
+        existing.update(verified_from=verified_from, historical_evidence=history, verified_utc=_utc_now())
     registry = {"schema_version": 1, "chats": chats, "updated_utc": _utc_now()}
     _atomic_json(_owned_chat_registry_path(repo), registry)
     return existing
@@ -1049,47 +1189,10 @@ def _candidate_receipt_evidence(repo: Path, chat_id: str) -> list[dict[str, Any]
     return archive.receipt_index(receipts, {chat_id}).get(chat_id, [])
 
 
-def _dedicated_browser_history_chat_ids() -> list[str]:
-    history = browser_paths().profile / "Default" / "History"
-    if not history.is_file():
-        return []
-    try:
-        with closing(sqlite3.connect(f"{history.as_uri()}?immutable=1", uri=True)) as connection:
-            urls = connection.execute(
-                "SELECT url FROM urls WHERE url LIKE ? ORDER BY last_visit_time DESC LIMIT 5000",
-                ("https://chatgpt.com/c/%",),
-            ).fetchall()
-    except (sqlite3.Error, OSError, ValueError):
-        return []
-    return list(dict.fromkeys(
-        chat_id for (url,) in urls if (chat_id := _chat_id(str(url)))
-    ))
-
-
 def _historical_chat_evidence(repo: Path) -> dict[str, list[str]]:
-    repo = repo.resolve()
-    evidence: dict[str, list[str]] = {}
-
-    def record(url: object, source: str) -> None:
-        chat_id = _chat_id(str(url or ""))
-        if chat_id and source not in evidence.setdefault(chat_id, []):
-            evidence[chat_id].append(source)
-
-    record(project_record(repo).get("previous_chat_url"), "project_previous_chat")
-    record(
-        _read_json(_rollover_transaction_path(repo)).get("predecessor_chat_url"),
-        "rollover_predecessor",
-    )
-    for path in sorted((_project_browser_dir(repo) / "checkpoints").glob("*.json")):
-        try:
-            checkpoint = _read_json(path)
-        except BrowserError:
-            continue
-        if checkpoint.get("repo") == str(repo):
-            record(checkpoint.get("active_chat_url"), f"checkpoint:{path.name}")
-    for chat_id in _dedicated_browser_history_chat_ids():
-        record(f"https://chatgpt.com/c/{chat_id}", "dedicated_browser_history")
-    return evidence
+    return archive.history(repo, project_record(repo).get("previous_chat_url"),
+                           _transition_record(_rollover_transaction_path(repo)).get("predecessor_chat_url"),
+                           _project_browser_dir(repo), browser_paths().profile)
 
 
 def chat_cleanup_inventory(
@@ -1108,54 +1211,9 @@ def chat_cleanup_inventory(
             _check_transitions(repo)
         except BrowserError:
             settled = False
-    rows = []
-    for chat_id, chat in owned.items():
-        active = chat_id in bound
-        archived = chat["archive_state"] == "archived"
-        rows.append({
-            "chat_id": chat_id, "chat_url": chat["chat_url"], "provenance": "owned_registry",
-            "ownership_verified": True, "active_bound": active, "archive_state": chat["archive_state"],
-            "eligible": settled and not active and not archived and (candidate_ids is None or chat_id in selected),
-            "reason": ("currently_bound" if active else "already_archived" if archived else
-                       "unresolved_chat_transition" if not settled else
-                       "outside_selection" if candidate_ids is not None and chat_id not in selected else "verified_owned_inactive"),
-        })
     historical = {} if candidate_ids is not None and selected <= owned.keys() else _historical_chat_evidence(repo)
-    ids = historical if candidate_ids is None else candidate_ids
-    unknown = [identity for identity in dict.fromkeys(ids) if identity not in owned]
     directory = _control_worktree_for_repo(repo) / "automation/do_again/receipts"
-    index = archive.receipt_index(directory, set(unknown))
-    for chat_id in unknown:
-        evidence = index.get(chat_id, [])
-        history = historical.get(chat_id, [])
-        active = chat_id in bound
-        rows.append(
-            {
-                "chat_id": chat_id,
-                "chat_url": f"https://chatgpt.com/c/{chat_id}",
-                "provenance": "historical_candidate",
-                "ownership_verified": False,
-                "active_bound": active,
-                "archive_state": "unverified",
-                "eligible": False,
-                "reason": (
-                    "currently_bound"
-                    if active
-                    else "needs_content_verification"
-                    if evidence or history
-                    else "no_corroborating_receipts"
-                ),
-                "evidence": evidence,
-                "historical_evidence": history,
-            }
-        )
-    return {
-        "schema_version": 1,
-        "repo": str(repo),
-        "active_bound_chat_ids": sorted(bound),
-        "candidates": rows,
-        "generated_utc": _utc_now(),
-    }
+    return archive.inventory(repo, bound, owned, settled, candidate_ids, historical, directory)
 
 
 def archive_queue_status(repo: Path) -> dict[str, Any]:
@@ -1187,55 +1245,17 @@ def queue_verified_archives(
     ):
         raise BrowserError("a predecessor fingerprint requires a single archive target")
     inventory = chat_cleanup_inventory(repo, candidate_ids=candidate_ids)
-    eligible = [row for row in inventory["candidates"] if row.get("eligible")]
+    eligible = {row["chat_id"]: row["chat_url"] for row in inventory["candidates"] if row["eligible"]}
     queue = archive_queue_status(repo)
-    items = list(queue["items"])
-    existing = {str(item.get("chat_id") or ""): item for item in items}
-    queued: list[str] = []
-
+    queued = []
     if apply:
-        for row in eligible:
-            chat_id = str(row["chat_id"])
-            prior = existing.get(chat_id)
-            if prior and prior.get("state") not in {"blocked_active", "blocked_unowned"}:
-                if (predecessor_sha256 is not None and prior.get("state") in {"pending", "retry"}
-                        and "predecessor_sha256" not in prior):
-                    prior["predecessor_sha256"] = predecessor_sha256
-                    queued.append(chat_id)
-                continue
-            item = {
-                "chat_id": chat_id,
-                "chat_url": row.get("chat_url"),
-                "project_key": _project_key(repo),
-                "state": "pending",
-                "attempts": prior.get("attempts", 0) if prior else 0,
-                "queued_utc": _utc_now(),
-                "last_error": None,
-            }
-            if prior and "predecessor_sha256" in prior:
-                item["predecessor_sha256"] = prior["predecessor_sha256"]
-            elif predecessor_sha256 is not None:
-                item["predecessor_sha256"] = predecessor_sha256
-            if prior:
-                items[items.index(prior)] = item
-            else:
-                items.append(item)
-            existing[chat_id] = item
-            queued.append(chat_id)
+        items, queued = archive.enqueue(queue["items"], eligible, _project_key(repo), predecessor_sha256)
         if queued:
             _check_transitions(repo)
-            _atomic_json(
-                _archive_queue_path(repo),
-                {"schema_version": 1, "items": items, "updated_utc": _utc_now()},
-            )
-
-    return {
-        "dry_run": not apply,
-        "eligible_chat_ids": [str(row["chat_id"]) for row in eligible],
-        "queued_chat_ids": queued,
-        "inventory": inventory,
-        "queue": archive_queue_status(repo),
-    }
+            _atomic_json(_archive_queue_path(repo), dict(schema_version=1, items=items, updated_utc=_utc_now()))
+            queue = archive_queue_status(repo)
+    return dict(dry_run=not apply, eligible_chat_ids=list(eligible), queued_chat_ids=queued,
+                inventory=inventory, queue=queue)
 
 
 def _chat_has_bootstrap_markers(
@@ -1250,6 +1270,30 @@ def _chat_has_bootstrap_markers(
     return _bootstrap_acknowledged(target, _bootstrap_header(repo, remote_url, control_branch))
 
 
+@contextmanager
+def _project_tab(repo, record, port, url, *, temporary=False):
+    from .exchange import finish_target, reserve_target
+
+    target = _find_chatgpt_target(port, url)
+    opening = None
+    if target is None:
+        revision = request_fingerprint(handoff.binding_fields(record))
+        try:
+            opening = reserve_target(_project_browser_dir(repo), record["key"], revision, url)
+            target = cdp.create_target(port, url, background=True)
+        except Exception as exc:
+            raise BrowserSubmissionUncertain("inspect the pending project tab opening") from exc
+    live, _ = wait_for_authenticated(port, chat_url=url, timeout=30.0, target=target)
+    check_destination(url, live.url)
+    if live.id != target.id or live.websocket_url != target.websocket_url or project_record(repo) != record:
+        raise BrowserSubmissionUncertain("project tab or binding changed")
+    yield live
+    if opening is not None:
+        if temporary and cdp.close_target(port, live.id) is not True:
+            raise BrowserSubmissionUncertain("inspect the historical Chat tab before retrying")
+        finish_target(*opening)
+
+
 def _verify_historical_chat_ownership(
     repo: Path,
     chat_url: str,
@@ -1261,32 +1305,10 @@ def _verify_historical_chat_ownership(
     control_branch = str(record.get("control_branch") or "operator-control")
     if not remote_url:
         raise BrowserError("project browser record is missing remote_url")
-    target = _find_chatgpt_target(port, chat_url)
-    created = False
-    if target is None:
-        target = cdp.create_target(port, chat_url, background=True)
-        created = True
-    try:
-        live, _ = wait_for_authenticated(
-            port, chat_url=chat_url, timeout=30.0, target=target
-        )
-        check_destination(chat_url, live.url)
-        if live.id != target.id:
-            raise BrowserError("historical Chat tab changed")
-        owned = _chat_has_bootstrap_markers(
-            live,
-            repo=repo,
-            remote_url=remote_url,
-            control_branch=control_branch,
-        )
-        return {
-            "owned": owned,
-            "chat_url": chat_url,
-            "evidence": "bootstrap_markers" if owned else "bootstrap_markers_missing",
-        }
-    finally:
-        if created:
-            cdp.close_target(port, target.id)
+    with _project_tab(repo, record, port, chat_url, temporary=True) as live:
+        owned = _chat_has_bootstrap_markers(live, repo=repo, remote_url=remote_url, control_branch=control_branch)
+        return {"owned": owned, "chat_url": chat_url,
+                "evidence": "bootstrap_markers" if owned else "bootstrap_markers_missing"}
 
 
 @_project_operation
@@ -1324,34 +1346,12 @@ def verify_candidate_chat(
             "receipt_evidence": evidence,
             "historical_evidence": history,
         }
-    _record_owned_chat(
-        repo,
-        f"https://chatgpt.com/c/{chat_id}",
-        created_reason="historical_verified",
-    )
-    registry = _read_json(_owned_chat_registry_path(repo))
-    chats = registry.get("chats") if isinstance(registry.get("chats"), list) else []
-    for row in chats:
-        if str(row.get("chat_id") or "") == chat_id:
-            row["verified_from"] = (
-                "bootstrap_markers_and_receipts" if evidence
-                else "bootstrap_markers_and_history"
-            )
-            row["historical_evidence"] = history
-            row["verified_utc"] = _utc_now()
-            break
-    registry["updated_utc"] = _utc_now()
-    _atomic_json(_owned_chat_registry_path(repo), registry)
-    return {
-        "chat_id": chat_id,
-        "verified": True,
-        "reason": (
-            "bootstrap_markers_and_receipts" if evidence
-            else "bootstrap_markers_and_history"
-        ),
-        "receipt_evidence": evidence,
-        "historical_evidence": history,
-    }
+    if chat_id in _all_bound_chat_ids():
+        raise BrowserError("historical Chat became active during verification")
+    reason = "bootstrap_markers_and_receipts" if evidence else "bootstrap_markers_and_history"
+    _record_owned_chat(repo, f"https://chatgpt.com/c/{chat_id}", created_reason="historical_verified",
+                       verified_from=reason, history=history)
+    return dict(chat_id=chat_id, verified=True, reason=reason, receipt_evidence=evidence, historical_evidence=history)
 
 
 class _PredecessorChanged(BrowserError):
@@ -1422,10 +1422,12 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
                 if port is None:
                     port = int(ensure_browser_running(verify_auth=True)["port"])
                 url = row["chat_url"]
+                item.update(state="opening", last_error=None)
+                persist()
                 created = cdp.create_target(port, url, background=True)
                 live, _ = wait_for_authenticated(port, chat_url=url, timeout=30.0, target=created)
                 check_destination(url, live.url)
-                if live.id != created.id:
+                if live.id != created.id or live.websocket_url != created.websocket_url:
                     raise BrowserError("archive target tab changed")
                 target = live
                 recheck()
@@ -1441,10 +1443,13 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
                 item.update(state="blocked_changed", last_error=str(exc))
             except BrowserSubmissionUncertain:
                 item.update(state="archive_uncertain", last_error="inspect the original archive action before retrying")
-            except BrowserError as exc:
-                item.update(state="retry", last_error=str(exc)[:512])
             except Exception as exc:
-                state = "archive_uncertain" if item.get("state") == "dispatching" else "retry"
+                if item["state"] == "opening" and target is None:
+                    state = "opening_uncertain"
+                elif item["state"] == "dispatching" and not isinstance(exc, BrowserError):
+                    state = "archive_uncertain"
+                else:
+                    state = "retry"
                 item.update(state=state, last_error=type(exc).__name__)
             else:
                 when = _utc_now()
@@ -1454,7 +1459,9 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
                 _atomic_json(registry_path, registry)
             finally:
                 if target is not None and item.get("state") not in {"dispatching", "archive_uncertain"}:
-                    cdp.close_target(port, target.id)
+                    closed = cdp.close_target(port, target.id)
+                    if item["state"] == "retry" and closed is not True:
+                        item.update(state="opening_uncertain", last_error="archive helper tab was not closed")
         persist()
     return archive_queue_status(repo)
 
@@ -1484,15 +1491,19 @@ def _build_rollover_checkpoint(
     return handoff.checkpoint(repo.resolve(), _control_worktree_for_repo(repo), record, token, objective, _utc_now())
 
 
-def _rollover_needed(target: cdp.Target) -> bool:
-    warning = _context_limit_warning(target)
+def _rollover_needed(target: cdp.Target, *, planned_chars: int = 0, strict: bool = False,
+                     threshold: int | None = None) -> bool:
+    warning = _context_limit_warning(target, strict=True) if strict else _context_limit_warning(target)
     if warning:
         return True
-    config = load_config()
-    threshold = int(config.get("rollover_char_threshold") or 180000)
-    if threshold < 20000:
-        threshold = 20000
-    return _conversation_pressure_chars(target) >= threshold
+    if threshold is None:
+        threshold = load_config().get("rollover_char_threshold")
+    if strict:
+        if type(threshold) is not int or threshold < 20000 or type(planned_chars) is not int or planned_chars < 0:
+            raise BrowserError("invalid review context allowance")
+        return _conversation_pressure_chars(target, strict=True) + planned_chars >= threshold
+    threshold = max(20000, int(threshold or 180000))
+    return _conversation_pressure_chars(target) + min(planned_chars, threshold // 2) >= threshold
 
 
 def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=None, revision=None, poll_head=None):
@@ -1513,7 +1524,7 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
                   checkpoint_sha256=_sha256_file(_checkpoint_path(repo, token)))
 
     stored = _transition_record(path)
-    reserved = False
+    opening = reserved = binding_started = False
 
     def verify_storage():
         if request_fingerprint(_transition_record(path)) != request_fingerprint(stored):
@@ -1535,7 +1546,7 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
     def check_binding(*, verify_source=False):
         current = project_record(repo)
         if (handoff.binding_fields(record) != handoff.binding_fields(current) or _bound_route(repo, current) != route
-                or current.get("pending_handoff_token") != (token if reserved else None)
+                or current.get("pending_handoff_token") != (token if opening else None)
                 or current.get("transition_proofs") != record.get("transition_proofs")):
             raise BrowserError("project binding changed during chat transition")
         if checkpoint is not None:
@@ -1548,10 +1559,17 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
                 handoff.verify_source(repo, control, checkpoint, revision)
         return current
 
-    check_binding()
+    current = check_binding()
     if stored.get("state") != "bound":
-        persist("prepared")
-    created = cdp.create_target(port, CHATGPT_URL, background=True)
+        persist("opening")
+    _atomic_json(_project_record_path(repo), dict(current, pending_handoff_token=token))
+    opening = True
+    check_binding()
+    verify_storage()
+    try:
+        created = cdp.create_target(port, CHATGPT_URL, background=True)
+    except Exception as exc:
+        raise BrowserSubmissionUncertain("inspect the pending Chat tab opening before retrying") from exc
     try:
         target, _ = wait_for_authenticated(port, chat_url=CHATGPT_URL, timeout=30.0, target=created)
         if target.id != created.id:
@@ -1562,16 +1580,20 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
             nonlocal reserved
             if reserved:
                 raise BrowserSubmissionUncertain("reused chat transition reservation")
-            current = check_binding(verify_source=True)
+            check_binding(verify_source=True)
             verify_storage()
             tx["successor_target_id"] = target.id
             handoff.verify_transition_dispatch(tx, dispatch)
             reserved = True
-            _atomic_json(_project_record_path(repo), dict(current, pending_handoff_token=token))
             persist("dispatching", dispatch_reserved=True, dispatch=json.loads(json.dumps(dispatch)))
             check_binding(verify_source=True)
 
-        result = send_message(target, prompt, timeout=180.0, before_dispatch=reserve,
+        def still_current():
+            check_binding(verify_source=True)
+            verify_storage()
+            return reserved and tx["state"] == "dispatching" and tx.get("dispatch") == dispatch
+
+        result = send_message(target, prompt, timeout=180.0, before_dispatch=reserve, before_press=still_current,
                               expected_chat_url=CHATGPT_URL, required_route=route,
                               evidence=dispatch, verify_reservation=True)
         if not reserved or tx["state"] != "dispatching":
@@ -1606,21 +1628,27 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
                            last_rollover_utc=_utc_now(), last_checkpoint_path=tx["checkpoint_path"])
         _verify_current_binding(repo, updated, tx, _bound_route(repo, updated))
         verify_storage()
+        binding_started = True
         _atomic_json(_project_record_path(repo), updated)
         if project_record(repo) != updated:
             raise BrowserSubmissionUncertain("Chat transition binding did not persist")
         persist("bound", archive_state="pending" if previous else "not_applicable")
         return replace(target, url=url), updated, tx
     except Exception as exc:
+        if binding_started:
+            raise BrowserSubmissionUncertain("verify the acknowledged Chat binding before retrying") from exc
         uncertain = isinstance(exc, BrowserSubmissionUncertain) or (reserved and tx["state"] != "failed")
         if tx["state"] not in {"failed", "bound"} and (uncertain or stored.get("state") != "bound"):
-            if uncertain and not reserved:
-                current = project_record(repo)
-                if handoff.binding_fields(record) == handoff.binding_fields(current):
-                    _atomic_json(_project_record_path(repo), dict(current, pending_handoff_token=token))
             persist("submission_uncertain" if uncertain else "failed", error_type=type(exc).__name__)
         if not uncertain:
-            cdp.close_target(port, created.id)
+            closed = cdp.close_target(port, created.id)
+            if not reserved:
+                if closed is not True:
+                    raise BrowserSubmissionUncertain("inspect the unconfirmed Chat tab closure") from exc
+                current = check_binding()
+                verify_storage()
+                current.pop("pending_handoff_token")
+                _atomic_json(_project_record_path(repo), current)
             raise
         if isinstance(exc, BrowserSubmissionUncertain):
             raise
@@ -1629,11 +1657,12 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
         ) from exc
 
 
-def _check_predecessor(target, previous):
+def _check_predecessor(target, previous, *, refresh=False):
     check_destination(previous, target.url)
     state = _composer_state(target, "")
     check_destination(previous, state.get("url"))
-    if state.get("busy") is not False or state.get("empty") is not True:
+    clear = state.get("empty") is True or refresh and state.get("no_editor") is True
+    if state.get("busy") is not False or not clear:
         raise BrowserError("rollover requires an idle predecessor with no draft")
     return state
 
@@ -1721,9 +1750,7 @@ def _project_key(repo: Path) -> str:
 
 
 def _project_record_path(repo: Path) -> Path:
-    paths = browser_paths()
-    paths.projects.mkdir(parents=True, exist_ok=True)
-    return paths.projects / f"{_project_key(repo)}.json"
+    return browser_paths().projects / f"{_project_key(repo)}.json"
 
 
 def project_record(repo: Path) -> dict[str, Any]:
@@ -1815,56 +1842,73 @@ def ensure_project_chat(
     port = int(ensure_browser_running(verify_auth=True)["port"])
     if not chat_url:
         return _bootstrap_new_chat(repo, record, port)
-    target = _find_chatgpt_target(port, chat_url)
-    if target is None:
-        target = cdp.create_target(port, chat_url, background=True)
-    live, _ = wait_for_authenticated(port, chat_url=chat_url, timeout=30.0, target=target)
-    check_destination(chat_url, live.url)
+    with _project_tab(repo, record, port, chat_url):
+        _check_transitions(repo)
     return record
 
 
+def _project_lease(root: Path, key: str, repo: Path | None = None) -> tuple[dict | None, int | None]:
+    from ..service.runtime import read_browser_lease
+
+    try:
+        return read_browser_lease(root, key, repo, _pid_alive)
+    except (OperatorError, OSError) as exc:
+        raise BrowserError("cannot verify project browser lease") from exc
+
+
+@_project_operation
+@_shared_operation
 def activate_project(repo: Path, *, daemon_pid: int | None = None) -> dict[str, Any]:
+    repo = repo.resolve()
+    root, key = browser_paths().root, _project_key(repo)
+    pid = os.getpid() if daemon_pid is None else daemon_pid
+    if type(pid) is not int or not 0 < pid < 2**31:
+        raise BrowserError("invalid project browser owner")
+
+    def require_available():
+        owner = _project_lease(root, key, repo)[1]
+        if owner is not None and (owner != pid or owner != os.getpid()):
+            raise BrowserError("another process owns the project browser lease")
+
+    require_available()
     value = register_project(repo)
-    value["active"] = True
-    value["daemon_pid"] = daemon_pid or os.getpid()
-    value["activated_utc"] = _utc_now()
-    with _startup_lock():
-        path = browser_paths().root / "leases" / f"{_project_key(repo)}.json"
-        _atomic_json(path, value)
+    value.update(active=True, daemon_pid=pid, activated_utc=_utc_now())
+    require_available()
+    _atomic_json(root / "leases" / f"{key}.json", value)
     return value
 
 
+@_shared_operation
 def deactivate_project(repo: Path) -> dict[str, Any]:
-    with _startup_lock():
-        path = browser_paths().root / "leases" / f"{_project_key(repo)}.json"
-        value = _read_json(path)
-        value["active"] = False
-        value["daemon_pid"] = None
-        value["deactivated_utc"] = _utc_now()
-        _atomic_json(path, value)
+    repo = repo.resolve()
+    root, key = browser_paths().root, _project_key(repo)
+    value, owner = _project_lease(root, key, repo)
+    if owner is None or value is None:
+        return {}
+    if owner != os.getpid():
+        raise BrowserError("another process owns the project browser lease")
+    value.update(active=False, daemon_pid=None, deactivated_utc=_utc_now())
+    _atomic_json(root / "leases" / f"{key}.json", value)
     return value
 
 
 @_shared_operation
 def active_projects() -> list[dict[str, Any]]:
-    paths = browser_paths()
-    if not paths.projects.is_dir():
-        return []
+    root = browser_paths().root
+    keys = set()
+    try:
+        for directory in (root / "leases", root / "projects"):
+            if control_stat(root, directory) is not None:
+                keys.update(path.stem for path in directory.iterdir() if path.name.endswith(".json"))
+    except (OperatorError, OSError) as exc:
+        raise BrowserError("cannot enumerate project browser leases") from exc
     active: list[dict[str, Any]] = []
-    lease_paths = list((paths.root / "leases").glob("*.json"))
-    seen = {path.name for path in lease_paths}
-    lease_paths.extend(path for path in paths.projects.glob("*.json") if path.name not in seen)
-    for path in sorted(lease_paths):
-        value = _read_json(path)
-        if not value.get("active"):
-            continue
-        pid = int(value.get("daemon_pid") or 0)
-        if not _pid_alive(pid):
-            value["active"] = False
-            value["daemon_pid"] = None
-            _atomic_json(path, value)
-            continue
-        active.append(value)
+    for key in sorted(keys):
+        value, owner = _project_lease(root, key)
+        if value is None:
+            raise BrowserError("project browser lease disappeared during inspection")
+        if owner is not None:
+            active.append(value)
     return active
 
 
@@ -1876,17 +1920,32 @@ def stop_if_unused() -> bool:
     return True
 
 
+def running_port() -> int | None:
+    """Observe the owned browser without starting, switching or closing it."""
+    status = browser_status(verify_session=False)
+    if status.get("running") is not True or status.get("auth_required") is not False:
+        return None
+    port = status.get("port")
+    if type(port) is not int or not 0 < port < 65536:
+        raise BrowserError("missing owned browser port")
+    return port
+
+
 @_project_operation
 def notify_receipts(
     repo: Path,
     receipts: list[dict[str, Any]],
     *,
     before_dispatch: Callable[[str], None] | None = None,
+    before_open: Callable[[str], None] | None = None,
+    before_press: Callable[[], bool] | None = None,
+    reuse_only: bool = False,
     evidence: dict | None = None,
     reservation_id: str | None = None,
     poll_head: handoff.PollHead | None = None,
 ) -> dict[str, Any]:
     return _notify(repo, receipts, single=False, before_dispatch=before_dispatch,
+                   before_open=before_open, before_press=before_press, reuse_only=reuse_only,
                    evidence=evidence, reservation_id=reservation_id, poll_head=poll_head)
 
 
@@ -1897,6 +1956,8 @@ def notify_receipt(repo: Path, receipt: dict[str, Any]) -> dict[str, Any]:
 
 def _notify(repo: Path, receipts: list[dict], *, single: bool,
             before_dispatch: Callable[[str], None] | None = None,
+            before_open: Callable[[str], None] | None = None, reuse_only: bool = False,
+            before_press: Callable[[], bool] | None = None,
             evidence: dict | None = None, reservation_id: str | None = None,
             poll_head: handoff.PollHead | None = None) -> dict:
     if not receipts:
@@ -1910,14 +1971,22 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
     if reservation_id is None:
         marker, message = compatibility(receipts, control_branch, single=single)
     else:
-        if before_dispatch is None or evidence is None:
+        if before_dispatch is None or before_press is None or evidence is None:
             raise BrowserSubmissionUncertain("missing durable receipt reservation")
         marker = marker_for([row["request_id"] for row in receipts])
         message, _ = challenge(receipts, control_branch, reservation_id, "notification")
-    status = ensure_browser_running(verify_auth=True)
-    port = int(status["port"])
+    port = running_port() if reuse_only else int(ensure_browser_running(verify_auth=True)["port"])
+    if port is None:
+        raise BrowserError("waiting for the owned browser to recover")
     target = _find_chatgpt_target(port, chat_url)
     if target is None:
+        if reuse_only:
+            raise BrowserError("waiting for the bound conversation")
+        if reservation_id is not None:
+            if before_open is None:
+                raise BrowserError("opening a receipt target needs a durable reservation")
+            check_project_target(repo, chat_url, route)
+            before_open(chat_url)
         target = cdp.create_target(port, chat_url, background=True)
     reserved = False
 
@@ -1939,7 +2008,7 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
         return send_message(
             target, message, timeout=180.0, wait_for_response=False,
             expected_chat_url=record["chat_url"], required_route=route,
-            before_dispatch=record_dispatch, evidence=evidence,
+            before_dispatch=record_dispatch, before_press=before_press, evidence=evidence,
             verify_reservation=reservation_id is not None,
         )
 

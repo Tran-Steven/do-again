@@ -9,8 +9,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from do_again.core.agent import Agent
-from do_again.core.executor import LocalExecutor
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now, validate_request
+
+from . import completed_status
 
 
 class RequestFingerprintTests(unittest.TestCase):
@@ -28,7 +29,7 @@ class RequestFingerprintTests(unittest.TestCase):
         self.agents = []
 
     def agent(self):
-        agent = Agent(repo=self.repo, control_worktree=self.control, branch="operator-control", policy_path=self.policy, state_dir=self.state, executor=LocalExecutor(repo=self.repo, policy_path=self.policy, state_dir=self.state), )
+        agent = Agent(repo=self.repo, control_worktree=self.control, branch="operator-control", policy_path=self.policy, state_dir=self.state, executor=Mock())
         agent.publish_json = lambda relative, value, message: atomic_json(self.control / relative, value)
         # This fixture models the control store with local JSON rather than Git.
         # Explicitly mock synchronization when exercising conflict publishing.
@@ -40,7 +41,7 @@ class RequestFingerprintTests(unittest.TestCase):
             self.executions.append(request)
             ledger = agent.local_ledger(request["request_id"])
             self.assertEqual(ledger["request_fingerprint"], request_fingerprint(request))
-            return {"request_fingerprint": request_fingerprint(request), "result": {"returncode": 0}}
+            return completed_status(request)
 
         agent.executor.execute = Mock(side_effect=execute)
         self.agents.append(agent)
@@ -162,14 +163,18 @@ class RequestFingerprintTests(unittest.TestCase):
         self.assertFalse(agent.process_path(path))
 
     def test_executor_uses_omitted_optional_defaults(self):
-        from do_again.core.executor import LocalExecutor
+        from do_again.core.broker_executor import BrokerExecutor
+
         atomic_json(self.policy, {"schema_version": 1, "allowed_operations": ["status"]})
-        executor = LocalExecutor(repo=self.repo, policy_path=self.policy, state_dir=self.state)
+        executor = BrokerExecutor(repo=self.repo, policy_path=self.policy, state_dir=self.state)
         request = self.request()
-        with patch.object(executor, "authority_snapshot", return_value={}), patch.object(executor, "_status", return_value={"ready": True}):
+        status = dict(operator_intent="active", production_ready=True, enforcement_verified=True,
+                      epoch=1, authority={"repo_head": "a" * 40, "repo_branch": "main"})
+        with patch("do_again.core.broker_executor.sys.platform", "darwin"), patch(
+                "do_again.core.broker_executor.broker_request", return_value=status):
             result = executor.execute(request)
         self.assertEqual(result["request_fingerprint"], request_fingerprint(request))
-        self.assertEqual(result["result"], {"ready": True})
+        self.assertEqual(result["result"], status)
 
     def test_continuation_waiting_for_ci_is_normalized_and_fingerprinted(self):
         request = self.request()

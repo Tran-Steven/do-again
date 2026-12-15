@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from receipt_fixture import transition_sender
-from do_again.browser import cdp
+from do_again import cli
+from do_again.browser import cdp, runtime
 from do_again.browser.runtime import (
     BrowserAuthRequired,
     BrowserError,
@@ -92,6 +93,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     "do_again.browser.runtime.browser_status",
                     return_value={
                         "running": True,
+                        "pid": 102, "port": 9223,
                         "authenticated": True,
                         "mode": "headless",
                         "session_ready": True,
@@ -100,7 +102,7 @@ class BrowserRuntimeTests(unittest.TestCase):
             ):
                 value = setup_browser(mode="auto", run_iteration_test=False)
 
-            self.assertEqual(launches, ["visible", "headless", "headless"])
+            self.assertEqual(launches, ["visible", "headless"])
             self.assertEqual(value["resolved_mode"], "headless")
             with patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}):
                 saved = load_config()
@@ -136,6 +138,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     "do_again.browser.runtime.browser_status",
                     return_value={
                         "running": True,
+                        "pid": 103, "port": 9223,
                         "authenticated": True,
                         "mode": "background",
                         "session_ready": True,
@@ -293,23 +296,25 @@ class BrowserRuntimeTests(unittest.TestCase):
                 launches.append(mode)
                 return {"pid": 100 + len(launches), "port": 9223, "mode": mode}
 
-            auth_results = [
-                BrowserAuthRequired("login required"),
-                (fake_target, {"prompt": True, "url": "https://chatgpt.com/"}),
-                (fake_target, {"prompt": True, "url": "https://chatgpt.com/"}),
-                (fake_target, {"prompt": True, "url": "https://chatgpt.com/"}),
-            ]
+            def fake_auth(*args, **kwargs):
+                self.assertTrue(load_config()["auth_required"])
+                self.assertFalse(load_config()["authenticated"])
+                if launches == ["visible"]:
+                    self.assertFalse(kwargs["create"])
+                    self.assertEqual(kwargs["timeout"], 600)
+                return fake_target, {"prompt": True, "url": fake_target.url}
 
             with (
                 patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}),
                 patch("do_again.browser.runtime.discover_browser", return_value=fake_binary),
                 patch("do_again.browser.runtime.stop_browser"),
                 patch("do_again.browser.runtime.launch_browser", side_effect=fake_launch),
-                patch("do_again.browser.runtime.wait_for_authenticated", side_effect=auth_results),
+                patch("do_again.browser.runtime.wait_for_authenticated", side_effect=fake_auth),
                 patch(
                     "do_again.browser.runtime.browser_status",
                     return_value={
                         "running": True,
+                        "pid": 102, "port": 9223,
                         "authenticated": True,
                         "mode": "headless",
                         "session_ready": True,
@@ -321,7 +326,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     run_iteration_test=False,
                 )
 
-            self.assertEqual(launches, ["visible", "headless", "headless"])
+            self.assertEqual(launches, ["visible", "headless"])
             self.assertEqual(value["resolved_mode"], "headless")
 
 
@@ -350,6 +355,81 @@ class BrowserRuntimeTests(unittest.TestCase):
                 wait_for_authenticated(9223, timeout=30.0)
         self.assertIn("closed before ChatGPT authentication completed", str(error.exception))
 
+    def test_authentication_requires_current_socket_and_the_listed_and_observed_chat(self):
+        tab = cdp.Target("bound", "https://chatgpt.com/c/bound", "", "ws://127.0.0.1/bound")
+        foreign = cdp.Target(tab.id, "https://example.invalid/login", "", tab.websocket_url)
+        other = cdp.Target(tab.id, tab.url + "-other", "", tab.websocket_url)
+        replaced = cdp.Target(tab.id, tab.url, "", tab.websocket_url + "-new")
+        for listed, observed in (([], tab.url), ([replaced], tab.url), ([foreign], foreign.url),
+                                 ([other], other.url), ([tab], other.url), ([tab], None)):
+            with (self.subTest(listed=listed, observed=observed), patch.object(runtime, "time") as clock,
+                  patch.object(cdp, "targets", return_value=listed),
+                  patch.object(runtime, "page_status", return_value={
+                      "prompt": True, "login": False, "challenge": False, "busy": False, "limited": False, "binding_notice": "", "url": observed,
+                  }) as probe, self.assertRaises(BrowserError)):
+                clock.monotonic.side_effect = [0, 0, 2]
+                wait_for_authenticated(9223, chat_url=tab.url, timeout=1, target=tab)
+            if listed != [tab] and listed != [other]:
+                probe.assert_not_called()
+        with (patch.object(cdp, "targets", side_effect=[[foreign], [tab]]),
+              patch.object(runtime.time, "sleep"), patch.object(runtime, "page_status", return_value={
+                  "prompt": True, "login": False, "challenge": False, "busy": False, "limited": False, "binding_notice": "", "url": tab.url,
+              }) as probe):
+            self.assertEqual(wait_for_authenticated(9223, target=tab)[0], tab)
+        probe.assert_called_once_with(tab)
+
+    def test_a_rate_limit_with_a_visible_editor_cannot_trigger_login_or_mode_changes(self):
+        tab = cdp.Target("bound", "https://chatgpt.com/c/bound", "", "ws://127.0.0.1/bound")
+        state = dict(prompt=True, limited=True, login=False, challenge=False, url=tab.url, binding_notice="")
+        with (patch.object(cdp, "targets", return_value=[tab]), patch.object(runtime, "page_status", return_value=state),
+              self.assertRaisesRegex(BrowserError, "temporarily limited") as problem):
+            wait_for_authenticated(9223, target=tab)
+        self.assertNotIsInstance(problem.exception, runtime.BrowserAuthRequired)
+
+    def test_unresolved_owner_is_not_a_successful_stopped_or_authenticated_status(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp),
+              patch.object(cdp, "targets", side_effect=AssertionError),
+              patch.object(runtime, "launch_browser", side_effect=AssertionError)):
+            save_config(dict(load_config(), authenticated=True))
+            claim = {"pid": None, "instance": "a" * 32, "launching": True, "port": 9223}
+            runtime.save_state(claim)
+            with patch("builtins.print") as output:
+                self.assertEqual(cli._browser_action("status"), 2)
+            output.assert_any_call("ownership_hold=True")
+            output.assert_any_call("authenticated=False")
+            self.assertEqual(runtime.load_state(), claim)
+            self.assertTrue(load_config()["authenticated"])
+            runtime.save_state({"pid": None, "stopped_utc": "2026-01-01T00:00:00Z"})
+            with patch("builtins.print"):
+                self.assertEqual(cli._browser_action("status"), 0)
+
+    def test_observation_never_creates_tabs_or_reveals_another_project(self):
+        tab = cdp.Target("abc", "https://chatgpt.com/c/example", "", "ws://127.0.0.1:9223/devtools/page/abc")
+        with (patch.object(runtime, "load_state", return_value={"pid":1234, "port":9223}),
+              patch.object(runtime, "load_config", return_value={"authenticated": True}),
+              patch.object(runtime, "_owns_endpoint", return_value=True),
+              patch.object(cdp, "create_target", side_effect=AssertionError),
+              patch.object(cdp, "targets", side_effect=[[], [tab], [tab]]),
+              patch.object(runtime, "page_status", return_value={"prompt":True, "login":False, "challenge":False, "busy": False, "limited": False, "binding_notice": "", "url": tab.url})):
+            empty = browser_status(verify_session=True)
+            self.assertIsNone(empty["session_ready"])
+            self.assertFalse(empty["authenticated"])
+            self.assertFalse(empty["auth_required"])
+            present = browser_status(verify_session=True)
+            self.assertTrue(present["session_ready"])
+            self.assertTrue(present["authenticated"])
+            self.assertNotIn(tab.url, json.dumps(present))
+
+    def test_browser_test_rejects_a_misleading_acknowledgment(self):
+        tab = cdp.Target("abc", runtime.CHATGPT_URL, "", "ws://127.0.0.1:9223/devtools/page/abc")
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp),
+              patch.object(runtime, "ensure_browser_running", return_value={"port":9223}),
+              patch.object(runtime, "send_message", return_value={"response":"error DO_AGAIN_BROWSER_OK"}) as send):
+            with self.assertRaises(BrowserError):
+                runtime.browser_self_test(target=tab)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs["expected_chat_url"], runtime.CHATGPT_URL)
+
     def test_auth_expiry_is_reported_in_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}):
@@ -362,6 +442,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     patch("do_again.browser.runtime._pid_alive", return_value=True),
                     patch("do_again.browser.runtime.cdp.endpoint_ready", return_value=True),
                     patch("do_again.browser.runtime._owns_endpoint", return_value=True),
+                    patch.object(runtime, "_find_chatgpt_target", return_value=object()),
                     patch(
                         "do_again.browser.runtime.wait_for_authenticated",
                         side_effect=BrowserAuthRequired("sign in again"),
@@ -371,6 +452,7 @@ class BrowserRuntimeTests(unittest.TestCase):
             self.assertTrue(value["running"])
             self.assertFalse(value["session_ready"])
             self.assertTrue(value["auth_required"])
+            self.assertFalse(value["authenticated"])
             self.assertIn("sign in again", value["error"])
 
     def test_multiple_projects_share_browser_until_last_project_stops(self) -> None:
@@ -438,6 +520,49 @@ class BrowserRuntimeTests(unittest.TestCase):
             self.assertEqual(saved["rollover_count"], 1)
             close_mock.assert_not_called()
 
+    def test_start_does_not_probe_an_endpoint_after_losing_ownership(self):
+        rows = [dict(running=True, port=9223, mode="headless"), dict(running=False, port=9223)]
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp),
+              patch.object(runtime, "browser_status", side_effect=rows),
+              patch.object(runtime, "wait_for_authenticated") as probe, self.assertRaises(BrowserError)):
+            ensure_browser_running()
+        probe.assert_not_called()
+
+    def test_automatic_recovery_preserves_network_errors_leases_and_replacement_owners(self):
+        status = dict(running=True, pid=22, port=9223, mode="headless")
+        for failure, leases, changed in ((BrowserError("offline"), [], False),
+                                          (BrowserAuthRequired("login"), [{}], False),
+                                          (BrowserAuthRequired("login"), [], True)):
+            with (self.subTest(failure=failure, leases=leases, changed=changed),
+                  tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp),
+                  patch.object(runtime, "browser_status", return_value=status.copy()),
+                  patch.object(runtime, "active_projects", return_value=leases),
+                  patch.object(runtime, "wait_for_authenticated", side_effect=failure),
+                  patch.object(runtime, "load_state", side_effect=[status, dict(status, pid=99) if changed else status]),
+                  patch.object(runtime, "stop_browser") as stop, patch.object(runtime, "launch_browser") as launch):
+                save_config(dict(load_config(), authenticated=True))
+                with self.assertRaises(BrowserError):
+                    ensure_browser_running()
+                self.assertEqual(bool(load_config().get("auth_required")), bool(leases))
+                if leases:
+                    save_config(dict(load_config(), preferred_mode="background"))
+                    with self.assertRaises(BrowserError):
+                        ensure_browser_running(verify_auth=False)
+                stop.assert_not_called()
+                launch.assert_not_called()
+
+    def test_failed_final_setup_probe_never_clears_auth_hold_or_launches_again(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp),
+              patch.object(runtime, "discover_browser", return_value=Path("browser")),
+              patch.object(runtime, "stop_browser"),
+              patch.object(runtime, "launch_browser", return_value={"port": 9223}) as launch,
+              patch.object(runtime, "wait_for_authenticated", side_effect=[None, BrowserError("offline")])):
+            with self.assertRaisesRegex(BrowserError, "offline"):
+                setup_browser()
+            self.assertEqual([call.args[0] for call in launch.call_args_list], ["visible", "headless"])
+            self.assertTrue(load_config()["auth_required"])
+            self.assertFalse(load_config()["authenticated"])
+
     def test_runtime_headless_failure_falls_back_to_background(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_target = cdp.Target(
@@ -452,7 +577,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                 statuses = [
                     {"running": True, "port": 9223, "mode": "headless"},
                     {"running": True, "port": 9223, "mode": "headless"},
-                    {"running": True, "port": 9223, "mode": "background"},
+                    {"running": True, "pid": 22, "port": 9223, "mode": "background"},
                 ]
                 with (
                     patch("do_again.browser.runtime.browser_status", side_effect=statuses),
@@ -657,7 +782,7 @@ class BrowserRuntimeTests(unittest.TestCase):
             self.assertEqual(send_mock.call_args.args[0], new_target)
             self.assertEqual(value["chat_url"], "https://chatgpt.com/c/new")
 
-    def test_stale_project_lease_is_cleaned(self) -> None:
+    def test_stale_project_lease_is_observed_without_rewriting_the_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
@@ -667,10 +792,65 @@ class BrowserRuntimeTests(unittest.TestCase):
                 value["active"] = True
                 value["daemon_pid"] = 999999999
                 path.write_text(json.dumps(value), encoding="utf-8")
+                prior = path.read_bytes()
                 with patch("do_again.browser.runtime._pid_alive", return_value=False):
                     self.assertEqual(active_projects(), [])
-                saved = json.loads(path.read_text(encoding="utf-8"))
-                self.assertFalse(saved["active"])
+                    self.assertEqual(deactivate_project(repo), {})
+                    self.assertEqual(path.read_bytes(), prior)
+                    replacement = activate_project(repo)
+                self.assertEqual(active_projects(), [replacement])
+                deactivate_project(repo)
+                self.assertEqual(active_projects(), [])
+                self.assertEqual(project_record(repo)["daemon_pid"], value["daemon_pid"])
+
+    def test_live_or_uncertain_dedicated_lease_protects_browser_without_projects(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}),
+              patch.object(runtime, "stop_browser") as stop):
+            repo = Path(tmp)
+            row = activate_project(repo)
+            paths = browser_paths()
+            name = row["key"] + ".json"
+            (paths.projects / name).unlink()
+            paths.projects.rmdir()
+            self.assertEqual(active_projects(), [row])
+            self.assertFalse(stop_if_unused())
+            lease = paths.root / "leases" / name
+            for invalid in (dict(row, active=1), dict(row, daemon_pid=True), dict(row, repo=str(repo / "other")), {}):
+                runtime._atomic_json(lease, invalid)
+                prior = lease.read_bytes()
+                for action in (stop_if_unused, lambda: deactivate_project(repo), lambda: activate_project(repo)):
+                    with self.subTest(row=invalid, action=action), self.assertRaises(BrowserError):
+                        action()
+                self.assertEqual(lease.read_bytes(), prior)
+                self.assertFalse(paths.projects.exists())
+            lease.unlink()
+            lease.parent.rmdir()
+            lease.parent.write_text("unreadable lease directory")
+            with self.assertRaises(BrowserError):
+                stop_if_unused()
+            stop.assert_not_called()
+
+    def test_replacement_during_browser_owner_probe_survives_cleanup_and_reacquisition(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}):
+            repo = Path(tmp)
+            row = activate_project(repo)
+            lease = browser_paths().root / "leases" / (row["key"] + ".json")
+            replacement = dict(row, daemon_pid=os.getpid() + 1)
+
+            def replace(pid):
+                self.assertEqual(pid, os.getpid())
+                runtime._atomic_json(lease, replacement)
+                return True
+
+            with patch.object(runtime, "_pid_alive", side_effect=replace), self.assertRaises(BrowserError):
+                deactivate_project(repo)
+            with patch.object(runtime, "_pid_alive", return_value=True):
+                with self.assertRaises(BrowserError):
+                    deactivate_project(repo)
+                with self.assertRaises(BrowserError):
+                    activate_project(repo)
+                self.assertEqual(active_projects(), [replacement])
+            self.assertEqual(json.loads(lease.read_text()), replacement)
 
 
 if __name__ == "__main__":

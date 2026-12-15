@@ -14,6 +14,11 @@ REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,160}$")
 OPERATION_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 
 
+def valid_record_id(value: object) -> bool:
+    """Allow safe short historical receipt names without widening executable request IDs."""
+    return isinstance(value, str) and value not in {".", ".."} and re.fullmatch(r"[A-Za-z0-9._-]{1,160}", value) is not None
+
+
 class OperatorError(RuntimeError):
     pass
 
@@ -215,19 +220,3 @@ def validate_request(
     if normalized_continuation is not None:
         normalized["continuation"] = normalized_continuation
     return normalized
-
-
-def expand_path(value: str, *, repo: Path) -> Path:
-    text = str(value).replace("$REPO", str(repo)).replace("$HOME", str(Path.home()))
-    return Path(os.path.expanduser(text)).resolve()
-
-
-def path_within(path: Path, roots: list[Path]) -> bool:
-    resolved = path.resolve()
-    for root in roots:
-        try:
-            resolved.relative_to(root.resolve())
-            return True
-        except ValueError:
-            continue
-    return False

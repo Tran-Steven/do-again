@@ -7,11 +7,14 @@
 [![License](https://img.shields.io/github/license/Tran-Steven/do-again)](https://github.com/Tran-Steven/do-again/blob/main/LICENSE)
 [![npm downloads](https://img.shields.io/npm/dw/do-again)](https://www.npmjs.com/package/do-again)
 
-Do Again is a developer-alpha local execution bridge for AI coding workflows. An agent writes a scoped request to a dedicated Git control branch, a local policy-controlled runner executes it, and a durable receipt comes back through Git. Optional browser automation connects that loop to a dedicated ChatGPT conversation without embedding an inference API key in the project.
+Do Again is a developer preview for controlled local work. A project can send a scoped request over Git and reconcile the result through a durable receipt. Projects that already have a controller can instead use the same ordinary Chat delivery code and keep their own rules for evidence, budgets and decisions.
+
+**Start with inspection.** The macOS production migration and installed one-read exercise remain on hold. Package tests use disconnected data and loopback browsers. An installation, a successful send and a useful outcome each need separate evidence.
 
 | If you need to… | Start here |
 | --- | --- |
-| Check a delivery or a stalled goal | [Recovery rules](docs/delivery-qualification.md#recovery-evidence-on-december-14) |
+| Check a delivery or a stalled goal | [Recurring failures](docs/delivery-qualification.md#field-failures-through-128) · [Recovery rules](docs/delivery-qualification.md#recovery-evidence-on-december-14) |
+| Connect an existing project controller | [Embedded review](docs/delivery-qualification.md#embedded-review) · [Mac restrictions](docs/macos-execution.md#delivery-only-projects) |
 | Understand what can run on a Mac | [Maintenance and native qualification](docs/macos-execution.md) |
 | Reproduce the isolated read exercise | [Fixture and evidence boundaries](docs/isolated-read-fixture.md) |
 | Review unused branches or disk usage | [Branch inventory](docs/branch-cleanup.md) · [Storage inventory](docs/storage-cleanup.md) |
@@ -66,16 +69,9 @@ With a separately admitted project and a running service, an explicit `do-again 
 
 Use `do-again status` or `do-again list` to inspect local state. Use `do-again stop` when you intend to stop a project.
 
-The stop command prints a short **work recap** and saves a local Markdown
-snapshot in the project's private Do Again state directory under
-`session_reports/`. It covers the current daemon session when the startup
-timestamp is known; otherwise it explicitly falls back to the last 24 hours.
-It shows successful, failed, and unfinished requests, project Git commits,
-watchdog state, and browser-delivery warnings. A successful request is **not**
-automatically labeled a shipped feature, and local commits may include work
-outside Do Again. Recaps are never posted to GitHub or ChatGPT.
+A stop saves a private recap in `session_reports/latest.md` and `session_reports/latest.json`. It covers the current session or, when the startup time is unknown, the past 24 hours. It separates verified results, unbound records, unknown outcomes and repeated blockers. Local commits can include unrelated changes. A wake records activity. Only a separate assessment can establish progress. Closing the tab leaves the service running.
 
-To view a digest without ending the session:
+Read a recap without stopping the project.
 
 ~~~bash
 do-again summary
@@ -83,23 +79,13 @@ do-again summary --hours 8
 do-again summary --json
 ~~~
 
-After a stop, `session_reports/latest.md` and `session_reports/latest.json` contain the recap. Closing a tab does not stop the service. The report separates verified terminal results, unbound records, unknown outcomes and repeated blockers. A wake count records activity. Only a separate verified decision can demonstrate progress.
-
 An upgrade preflight inspects the execution ledger, pending deliveries, claims and executor state. An offline preflight still respects the installation gate. Keep incomplete records until their effects can be reconciled. Setup without a service can still configure the control branch and open a project conversation. Treat it as an explicit action, never as a health probe.
 
 ## Request and receipt safety
 
 Requests and receipts live under `automation/do_again/{requests,receipts}/<request-id>.json` on the control branch.
 
-Core invariants:
-
-- request IDs are fingerprinted against their content;
-- changed content under a reused request ID is a conflict;
-- Git-backed claims prevent two agents from both executing one request;
-- a durable local started ledger is written before execution;
-- ambiguous started state is never silently replayed;
-- ambiguous replay becomes blocked_ambiguous_replay;
-- terminal receipts can be republished from the local ledger without re-execution.
+Each ID is bound to the request content. Changed content under the same ID is a conflict. The runner takes a Git claim and records a local start before execution. Missing terminal evidence yields `blocked_ambiguous_replay`. A known terminal receipt can be published again from the ledger without re-executing the work.
 
 ### Operator acknowledgement and goal progress
 
@@ -115,9 +101,11 @@ A project may restrict browser delivery with a tracked `do-again-chat-route.json
 {"surface":"Chat","model":"GPT-6.2","effort":"High"}
 ```
 
-The pin grants no permission to launch a browser or service. It checks the existing UI selection. It does not operate the picker. A pinned project requires positive evidence of the selected Chat control and the exact model and effort in visible controls outside message history. Unknown controls, automatic model labels, ambiguity and mismatches stop the send. The private project checkout must contain the pin. If the current Git revision contains a pin, its file must be present and byte-identical. Without a pin, guarded sends still require an unambiguous ordinary Chat selection and a visible model and effort. The source does not choose a fallback. Browser setup's standalone self-test has no project binding. UI observations cannot attest provider model internals or billing.
+The pin grants no permission to launch a browser or service. It checks the existing UI selection. It does not operate the picker. A pinned project requires positive evidence of the selected Chat control and the exact model and effort in visible controls outside message history. Unknown controls, automatic model labels, ambiguity and mismatches stop the send. The private project checkout must contain the pin. If the current Git revision contains a pin, its file must be present and byte-identical. Without a pin, guarded sends still require an unambiguous ordinary Chat selection and a visible model and effort. The source does not choose a fallback. The optional browser self-test has no project binding. UI observations cannot attest provider model internals or billing.
 
 Project messages require the intended conversation, an empty focused editor and the exact inserted text before Enter. Acceptance requires a new matching user turn in the same destination. Only a new-chat bootstrap or rollover can acquire a new conversation ID. A changed destination, a missing turn or a timeout after Enter requires reconciliation. Never resend an uncertain turn. The private journal records the prompt digest, target and selection evidence for the isolated planner, its receipt, the successor handoff and receipt batches. The bounded rollover packet uses the same request order as the watchdog and retains the latest receipts by finish time. Local recaps count observed model and effort selections separately for pinned and unpinned wakes. A readiness token alone cannot prove the agent retrieved additional context.
+
+A controller that owns its own scheduling and decisions can opt into an exclusive [embedded role](docs/delivery-qualification.md#embedded-review). That role has no ordinary service, executor or Git publication capability. `status` and `doctor` identify the role and leave native approval unchecked.
 
 ### Interrupted isolated work
 
@@ -181,23 +169,17 @@ Success, cancellation, ambiguous replay, incomplete evidence and a prior unverif
 
 ## Browser runtime
 
-Do Again uses a dedicated automation profile rather than the user's normal Chrome profile. CDP is loopback-only.
-
-Default browser mode is auto:
-
-1. initial authentication may be visible;
-2. the saved profile is tested in modern Chromium headless mode;
-3. if that authenticated session is unreliable headless, Do Again falls back to a real background browser process;
-4. later operation reuses the verified mode without normal foreground interaction.
-
-Useful controls:
+Do Again uses a dedicated profile and a local connection to Chromium. `browser status` and `doctor` inspect an existing tab. With none open, the current session is unverified. `browser login` signs in without sending a message. The old `--skip-test` option remains accepted. Automatic mode can check headless access or reuse a verified background process. Keep the visible model and effort selection under operator control.
 
 ~~~bash
 do-again browser status
-do-again browser test
 do-again browser login
 do-again browser stop
 ~~~
+
+Each new launch records a private instance identifier. The browser must confirm the same process, profile, arguments and local connection before use or shutdown. If a prior launch cannot be identified, preserve the state and inspect the dedicated browser before any restart. An interrupted launch without a recorded process ID needs manual reconciliation.
+
+Only request `do-again browser test` when explicitly authorized to send a real test prompt to a new conversation. An incorrect or partial acknowledgment fails. Preserve an uncertain turn and inspect the original tab before considering another test.
 
 The durable outbox retains a receipt until the exact reserved turn is acknowledged. An interrupted submission requires reconciliation.
 
@@ -235,9 +217,10 @@ Each project has a private runtime, control worktree, state directory, policy an
 
 ## Continuous development and stall reporting
 
-The following settings describe a separately admitted project. Continuous development is opt-in. Configuration alone cannot open a closed runtime.
+Continuous development is opt-in for separately admitted services. These settings belong in the project's `[do_again]` section. An embedded controller owns its own schedule.
 
 ~~~toml
+[do_again]
 continuous = true
 idle_seconds = 1800
 recovery_seconds = 900

@@ -51,6 +51,47 @@ class IsolatedPreDispatchRetryTests(unittest.TestCase):
         self.assertEqual(after["request_id"], before["request_id"])
         self.assertEqual(sender.call_count, 2)
 
+    def test_browser_startup_failures_spend_the_same_durable_budget(self):
+        sender, create = self.fixture.mocks(self._completed)
+
+        def offline(**kwargs):
+            self.assertEqual(self._intent()[1]["state"], "reserved")
+            raise runtime.BrowserError("browser offline")
+
+        with patch.object(runtime, "ensure_browser_running", side_effect=offline) as start:
+            for attempt in range(1, 4):
+                with self.assertRaisesRegex(runtime.BrowserError, "browser offline"):
+                    plan_isolated_request(**self.fixture.task)
+                self.assertEqual(self._intent()[1]["pre_dispatch_attempts"], attempt)
+            with self.assertRaisesRegex(OperatorError, "retry budget"):
+                plan_isolated_request(**self.fixture.task)
+        self.assertEqual(start.call_count, 3)
+        create.assert_not_called()
+        sender.assert_not_called()
+
+    def test_lost_target_creation_can_reuse_but_never_reopen_the_tab(self):
+        sender, create = self.fixture.mocks(self._completed)
+        create.side_effect = runtime.cdp.CdpTimeoutError("lost reply")
+        with patch.object(runtime, "_find_chatgpt_target", return_value=None):
+            with self.assertRaisesRegex(runtime.cdp.CdpTimeoutError, "lost reply"):
+                plan_isolated_request(**self.fixture.task)
+            self.assertIs(self._intent()[1]["preflight_only"], True)
+            with self.assertRaisesRegex(runtime.BrowserError, "previous target"):
+                plan_isolated_request(**self.fixture.task)
+        sender.assert_not_called()
+        self.assertEqual(plan_isolated_request(**self.fixture.task)["state"], "model_declared_complete")
+        create.assert_called_once()
+        sender.assert_called_once()
+        self.assertEqual(self._intent()[1]["pre_dispatch_attempts"], 3)
+
+    def test_protocol_error_at_composer_never_reuses_the_setup_exception(self):
+        sender, _ = self.fixture.mocks(runtime.cdp.CdpTimeoutError("unknown composer outcome"))
+        with self.assertRaises(runtime.cdp.CdpTimeoutError):
+            plan_isolated_request(**self.fixture.task)
+        with self.assertRaisesRegex(OperatorError, "uncertain"):
+            plan_isolated_request(**self.fixture.task)
+        sender.assert_called_once()
+
     def test_pre_dispatch_attempt_budget_survives_repeated_invocations(self):
         sender, _ = self.fixture.mocks(runtime.send_message)
         with patch.object(runtime, "_assistant_snapshot", return_value={"busy": True}), patch.object(

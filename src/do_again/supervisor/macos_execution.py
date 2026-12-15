@@ -9,6 +9,7 @@ import re
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .authority import AuthorityDenied, AuthorityRegistry, project_identity
-from ..core.schema import OperatorError, canonical_json
+from ..core.schema import OperatorError, canonical_json, unique_object
 
 INSTALL_ROOT = Path('/Library/Application Support/DoAgainSupervisor')
 EXECUTION_ROOT = Path('/private/var/do-again-execution')
@@ -88,15 +89,17 @@ def load_configuration(path: Path) -> dict[str, Any]:
     if sys.platform != 'darwin' or os.geteuid() != 0:
         raise ExecutionBlocked('root macOS helper is required; no fallback')
     private_root_file(path)
-    config = json.loads(path.read_text())
-    if config.get('schema_version') != 1 or config.get('operator_uid', 0) <= 0:
+    try:
+        config = json.loads(path.read_text(), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
+        raise ExecutionBlocked('invalid sealed supervisor configuration') from exc
+    if (not isinstance(config, dict) or type(config.get('schema_version')) is not int
+            or config['schema_version'] != 1 or type(config.get('operator_uid')) is not int or config['operator_uid'] <= 0):
         raise ExecutionBlocked('invalid sealed supervisor configuration')
-    projects = config.get('projects', [])
-    if not projects or len({p['uid'] for p in projects}) != len(projects):
-        raise ExecutionBlocked('each project requires its own execution identity')
+    projects = project_routes(config)
     approvals = config.get('dependency_artifacts', {})
     from .dependencies import approved_artifact
-    if not isinstance(approvals, dict) or set(approvals) - {p['key'] for p in projects}:
+    if not isinstance(approvals, dict) or set(approvals) - projects.keys():
         raise ExecutionBlocked('dependency approval includes an excluded project')
     for key, entries in approvals.items():
         if not isinstance(entries, list) or len(entries) > 64:
@@ -107,9 +110,7 @@ def load_configuration(path: Path) -> dict[str, Any]:
     operator = pwd.getpwuid(config['operator_uid'])
     if operator.pw_gid != config['operator_gid'] or operator.pw_dir != config['operator_home']:
         raise ExecutionBlocked('operator identity changed')
-    for item in projects:
-        project = project_from_dict(item)
-        project.validate(config['operator_uid'])
+    for project in projects.values():
         account = pwd.getpwuid(project.uid)
         if (account.pw_name, account.pw_gid, account.pw_dir, account.pw_shell) != (project.account, project.gid, '/var/empty', '/usr/bin/false'):
             raise ExecutionBlocked('dedicated account identity changed')
@@ -119,9 +120,51 @@ def load_configuration(path: Path) -> dict[str, Any]:
 
 
 def project_from_dict(item: dict[str, Any]) -> ProjectExecution:
-    return ProjectExecution(Path(item['repo']), int(item['uid']), int(item['gid']),
-                            item['account'], Path(item['worktree']),
-                            tuple(Path(p) for p in item['executables']))
+    if (not isinstance(item, dict) or type(item.get('uid')) is not int or type(item.get('gid')) is not int
+            or not isinstance(item.get('account'), str) or not isinstance(item.get('executables'), list)):
+        raise ExecutionBlocked('invalid project identity')
+    try:
+        project = ProjectExecution(Path(item['repo']), item['uid'], item['gid'], item['account'],
+                                   Path(item['worktree']), tuple(Path(p) for p in item['executables']))
+        canonical = str(project.repo.resolve()), str(project.worktree.resolve()), project.key
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+        raise ExecutionBlocked('invalid project path') from exc
+    if canonical != (item['repo'], item['worktree'], item.get('key')):
+        raise ExecutionBlocked('project paths or key do not match the canonical identity')
+    return project
+
+
+def project_routes(config: dict) -> dict[str, ProjectExecution]:
+    """Resolve every operator and socket destination before constructing the first broker."""
+    projects = config.get('projects')
+    if not isinstance(projects, list) or not projects:
+        raise ExecutionBlocked('missing project routes')
+    routes, sockets, users, accounts, directories = {}, set(), set(), set(), set()
+    for item in projects:
+        project = project_from_dict(item)
+        project.validate(config['operator_uid'])
+        key = item['key']
+        if key in routes or key[:24] in sockets:
+            raise ExecutionBlocked('duplicate project or broker socket identity')
+        if project.uid in users or project.account in accounts:
+            raise ExecutionBlocked('each project requires its own execution identity')
+        try:
+            info = project.repo.lstat()
+        except FileNotFoundError as exc:
+            if config.get("production_ready") is not False:
+                raise ExecutionBlocked("missing project directory") from exc
+        except OSError as exc:
+            raise ExecutionBlocked('cannot check project directory identity') from exc
+        else:
+            identity = info.st_dev, info.st_ino
+            if not stat.S_ISDIR(info.st_mode) or identity in directories:
+                raise ExecutionBlocked('invalid or aliased project directory')
+            directories.add(identity)
+        routes[key] = project
+        sockets.add(key[:24])
+        users.add(project.uid)
+        accounts.add(project.account)
+    return routes
 
 
 def profile(project: ProjectExecution, scratch: Path, cache: Path) -> str:
@@ -164,7 +207,7 @@ def profile(project: ProjectExecution, scratch: Path, cache: Path) -> str:
 
 def launch_spec(project: ProjectExecution, packet: dict[str, Any], scratch: Path, cache: Path) -> dict[str, Any]:
     fields = {'operation', 'request_id', 'argv', 'cwd', 'timeout'}
-    optional = {'request_fingerprint', 'expected_head', 'expected_authority'}
+    optional = {'request_fingerprint', 'expected_head', 'expected_epoch', 'expected_authority'}
     if not fields <= set(packet) or set(packet) - fields - optional or packet['operation'] != 'execute':
         raise ExecutionBlocked('unknown broker operation or administrative fields')
     request_id = packet['request_id']
@@ -211,11 +254,36 @@ class ExecutionLedger:
             db.execute('CREATE TABLE IF NOT EXISTS capability_intent (project TEXT, request TEXT, '
                        'payload TEXT NOT NULL, PRIMARY KEY(project,request))')
 
+            db.execute("CREATE TABLE IF NOT EXISTS chat_permit(project TEXT NOT NULL, assignment TEXT NOT NULL, "
+                       "turn TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(project,turn))")
+
+    @staticmethod
+    def _spent(db, project, assignment):
+        return db.execute("SELECT count(*) FROM chat_permit WHERE project=? AND assignment=?",
+                          (project, assignment)).fetchone()[0]
+
+    def chat_remaining(self, project, assignment, limit):
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            return limit - self._spent(db, project, assignment)
+
     def intent(self, project: str, request: str) -> dict[str, Any] | None:
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute('SELECT payload FROM capability_intent WHERE project=? AND request=?',
                              (project,request)).fetchone()
         return None if row is None else json.loads(row[0])
+
+    def spend_chat_permit(self, project, assignment, turn, evidence, limit):
+        """Consume one permission, independently of whether the external gesture is later confirmed."""
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            used = self._spent(db, project, assignment)
+            if used >= limit or db.execute("SELECT 1 FROM execution WHERE project=? AND state='started'",
+                                           (project,)).fetchone():
+                raise ExecutionBlocked("delivery allowance exhausted or project unresolved")
+            try:
+                db.execute("INSERT INTO chat_permit VALUES(?,?,?,?)", (project, assignment, turn, evidence))
+            except sqlite3.IntegrityError:
+                raise ExecutionBlocked("delivery permission was already consumed") from None
 
     def pending(self, project: str) -> list[dict[str, str]]:
         with closing(sqlite3.connect(self.path)) as db:
@@ -259,23 +327,38 @@ class ExecutionLedger:
                        ('terminal', json.dumps(result), project, request, 'started'))
 
 
-def receive_packet(connection: socket.socket) -> dict[str, Any]:
-    connection.settimeout(10)
+def receive_packet(connection: socket.socket, *, deadline=None, limit=MAX_PACKET) -> dict[str, Any]:
+    """Read one bounded request or response. Partial reads never renew its deadline."""
+    if deadline is None:
+        deadline = time.monotonic() + 10
     data = bytearray()
-    while b'\n' not in data:
-        part = connection.recv(min(65536, MAX_PACKET + 1 - len(data)))
-        if not part:
-            raise ExecutionBlocked('incomplete broker packet')
+    while True:
+        connection.settimeout(remaining_time(deadline))
+        part = connection.recv(min(65536, limit + 1 - len(data)))
+        if not part or time.monotonic() >= deadline:
+            raise ExecutionBlocked("incomplete or late broker packet")
         data.extend(part)
-        if len(data) > MAX_PACKET:
-            raise ExecutionBlocked('broker packet exceeds limit')
-    head, tail = bytes(data).split(b'\n', 1)
-    if tail:
-        raise ExecutionBlocked('one request per authenticated connection')
-    packet = json.loads(head)
+        if len(data) > limit:
+            raise ExecutionBlocked("broker packet exceeds limit")
+        end = part.find(b"\n")
+        if end != -1:
+            if end != len(part) - 1:
+                raise ExecutionBlocked("one packet per authenticated connection")
+            break
+    try:
+        packet = json.loads(data, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
+        raise ExecutionBlocked("ambiguous or malformed broker packet") from exc
     if not isinstance(packet, dict):
-        raise ExecutionBlocked('broker request must be an object')
+        raise ExecutionBlocked("broker packet must be an object")
     return packet
+
+
+def remaining_time(deadline):
+    remaining = deadline - time.monotonic()
+    if not 0 < remaining < math.inf:
+        raise ExecutionBlocked("broker packet deadline exceeded")
+    return remaining
 
 
 def capture(spec: dict[str, Any], timeout: float, *, processes: Any = None, process: Any = None, start_guard: Any = None) -> dict[str, Any]:

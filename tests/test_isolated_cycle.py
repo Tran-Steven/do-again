@@ -197,6 +197,20 @@ class IsolatedCycleTests(unittest.TestCase):
             _limited_output(command, limit=4096, timeout=10)
         self.assertEqual(len(_limited_output(command, limit=4100, timeout=10).stdout.strip()), 4096)
 
+    def test_bounded_git_input_closes_at_eof_even_with_a_full_output_pipe(self):
+        data = (b"a" * 64 + b"\n") * 5
+        script = ("import sys; sys.stdout.buffer.write(b'x' * 131072); sys.stdout.buffer.flush(); "
+                  "sys.stdout.buffer.write(sys.stdin.buffer.read())")
+        command = [sys.executable, "-ISB", "-c", script]
+        expected = b"x" * 131072 + data
+        result = _limited_output(command, stdin=data, limit=len(expected), timeout=10)
+        self.assertEqual(result.stdout, expected)
+        with self.assertRaisesRegex(OperatorError, "output limit"):
+            _limited_output(command, stdin=data, limit=len(expected) - 1, timeout=10)
+        with patch("subprocess.Popen") as launch, self.assertRaisesRegex(OperatorError, "input limit"):
+            _limited_output(command, stdin=data + b"x", limit=len(expected), timeout=10)
+        launch.assert_not_called()
+
     def test_timeout_is_bounded_even_when_a_descendant_holds_the_output_pipe(self):
         script = ("import subprocess,sys,time; "
                   "subprocess.Popen([sys.executable, '-ISB', '-c', 'import time; time.sleep(3)']); "

@@ -11,6 +11,7 @@ from ..browser.errors import BrowserError
 from ..core.control import read_journal
 from ..core.schema import OperatorError
 from ..service.isolated_cycle import FIXED_TEST_SUITES
+from ..service.runtime import require_ordinary_project
 
 
 _ISOLATED_SERVICES = (
@@ -94,6 +95,15 @@ def _isolated_json(label, operation, /, *values, completed=None,
 
 
 def run_isolated(args: argparse.Namespace) -> int:
+    if args.command in ("isolated-plan", "isolated-report", "isolated-once", "isolated-auto",
+                        "isolated-enroll", "isolated-run-enrolled", "isolated-install",
+                        "isolated-start", "isolated-service-run"):
+        try:
+            require_ordinary_project(getattr(args, "source", None) or args.repo)
+        except OperatorError as exc:
+            print(f"do-again: isolated automation blocked: {exc}", file=sys.stderr)
+            return 1
+
     def workspace():
         return dict(control_worktree=args.control_worktree, state_dir=args.state_dir,
                     branch=args.branch, image=args.image)
@@ -113,7 +123,7 @@ def run_isolated(args: argparse.Namespace) -> int:
         from ..service.isolated_planner import plan_isolated_request
         return _isolated_json("plan", plan_isolated_request, repo=args.repo, **workspace(), **selection())
     if args.command == "isolated-report":
-        from ..service.isolated_receipts import report_isolated_receipt
+        from ..service.isolated_flow import report_isolated_receipt
         return _isolated_json("receipt", report_isolated_receipt, repo=args.repo, **workspace(),
                               request_id=args.request_id)
     if args.command == "isolated-once":

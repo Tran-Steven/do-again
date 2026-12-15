@@ -15,7 +15,7 @@ from typing import Any
 
 from ..core.persistence import exclusive_guard, replace_bytes
 from ..core.schema import unique_object
-from ..platforms.process import pid_alive
+from ..platforms import pid_alive
 from .errors import BrowserError
 
 

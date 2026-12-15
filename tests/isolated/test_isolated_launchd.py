@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from do_again.core.schema import OperatorError
 from do_again.service.isolated_launchd import (
-    install_isolated_service, isolated_service_status,
+    _service_layout, install_isolated_service, isolated_service_status,
     serve_isolated_enrollment, start_isolated_service, stop_isolated_service,
 )
 
@@ -35,7 +35,7 @@ class IsolatedLaunchdTests(unittest.TestCase):
         layout = patch(
             "do_again.service.isolated_launchd._service_layout",
             return_value=(self.layout, self.config, self.label, self.plist))
-        layout.start()
+        self.layout_call = layout.start()
         self.addCleanup(layout.stop)
         domain = patch(
             "do_again.service.isolated_launchd._domain",
@@ -47,10 +47,15 @@ class IsolatedLaunchdTests(unittest.TestCase):
         self.addCleanup(binding.stop)
 
     def install_fixture(self):
-        with patch(
-            "do_again.service.isolated_launchd._service_loaded", return_value=False
-        ), patch("do_again.service.isolated_launchd._launchctl"):
+        with patch("do_again.service.isolated_launchd._launchctl",
+                   side_effect=[self.absent(), self.running(), self.running()]):
             install_isolated_service(self.project)
+
+    def absent(self):
+        return subprocess.CompletedProcess([], 113, "", f'Could not find service "{self.label}" in domain')
+
+    def running(self, pid=456):
+        return subprocess.CompletedProcess([], 0, f"state = running\npid = {pid}\n", "")
 
     def assert_launch_blocked(self, reason):
         with patch("do_again.service.isolated_launchd._launchctl") as ctl:
@@ -67,14 +72,8 @@ class IsolatedLaunchdTests(unittest.TestCase):
         self.assertFalse(self.plist.exists())
 
     def test_install_uses_only_separate_user_label_and_bounded_python_entry(self):
-        states = [False, True]
-        with patch(
-            "do_again.service.isolated_launchd._service_loaded",
-            side_effect=lambda label: states.pop(0) if states else True
-        ), patch(
-            "do_again.service.isolated_launchd._launchctl",
-            return_value=subprocess.CompletedProcess([], 0, "pid = 456\n", "")
-        ) as ctl:
+        with patch("do_again.service.isolated_launchd._launchctl",
+                   side_effect=[self.absent(), self.running(), self.running()]) as ctl:
             result = install_isolated_service(self.project)
         self.assertTrue(result["installed"])
         self.assertTrue(result["launchd_loaded"])
@@ -98,17 +97,48 @@ class IsolatedLaunchdTests(unittest.TestCase):
 
     def test_start_does_not_interrupt_a_running_browser_send(self):
         self.install_fixture()
-        with patch(
-            "do_again.service.isolated_launchd._service_loaded",
-            return_value=True
-        ), patch(
-            "do_again.service.isolated_launchd._launchctl",
-            return_value=subprocess.CompletedProcess([], 0, "pid = 987\n", "")
-        ) as ctl:
+        with patch("do_again.service.isolated_launchd._launchctl", return_value=self.running(987)) as ctl:
             current = start_isolated_service(self.project)
         self.assertTrue(current["process_running"])
         self.assertEqual(current["pid"], 987)
         self.assertTrue(all(call.args[0] == "print" for call in ctl.call_args_list))
+
+    def test_failed_launchd_inspection_cannot_claim_stop_or_restart(self):
+        self.install_fixture()
+        for failure in (subprocess.CompletedProcess([], 1, "", "permission denied"),
+                        subprocess.CompletedProcess([], 113, "", 'Could not find service "other"')):
+            for action in (start_isolated_service, stop_isolated_service):
+                with self.subTest(action=action, failure=failure.returncode), patch(
+                        "do_again.service.isolated_launchd._launchctl", return_value=failure) as ctl:
+                    with self.assertRaisesRegex(OperatorError, "could not verify"):
+                        action(self.project)
+                    ctl.assert_called_once()
+                    self.assertEqual(ctl.call_args.args[0], "print")
+        with patch("do_again.service.isolated_launchd._launchctl", return_value=self.running()):
+            with self.assertRaisesRegex(OperatorError, "not confirmed"):
+                stop_isolated_service(self.project)
+
+    def test_damaged_enrollment_does_not_hide_the_stop_identity(self):
+        with (patch("do_again.service.isolated_launchd._private_layout", return_value=self.layout),
+              patch("do_again.service.isolated_launchd.enrolled_config", side_effect=OperatorError("damaged")) as load,
+              patch("do_again.service.isolated_launchd.sys.platform", "darwin"),
+              patch("do_again.service.isolated_launchd.os.getuid", return_value=501, create=True),
+              patch("do_again.service.isolated_launchd.os.geteuid", return_value=501, create=True),
+              patch("do_again.service.isolated_launchd.service_definition_path", return_value=self.plist)):
+            self.assertEqual(_service_layout(self.project), (self.layout, {}, self.label, self.plist))
+            load.assert_not_called()
+            with self.assertRaisesRegex(OperatorError, "damaged"):
+                _service_layout(self.project, activating=True)
+
+    def test_changed_enrollment_between_preparation_and_launch_stops_activation(self):
+        self.install_fixture()
+        initial = self.layout_call.return_value
+        self.layout_call.side_effect = [initial, (self.layout, self.config | {"cycles": 1}, self.label, self.plist)]
+        with patch("do_again.service.isolated_launchd._launchctl", return_value=self.absent()) as ctl:
+            with self.assertRaisesRegex(OperatorError, "authorization changed"):
+                start_isolated_service(self.project)
+            ctl.assert_called_once()
+            self.assertEqual(ctl.call_args.args[0], "print")
 
     def test_tampered_installation_is_not_executed(self):
         self.install_fixture()
@@ -152,20 +182,15 @@ class IsolatedLaunchdTests(unittest.TestCase):
         marker = self.isolated / "state" / "resume.json"
         marker.parent.mkdir()
         marker.write_text('{"state":"uncertain"}')
-        with patch(
-            "do_again.service.isolated_launchd._service_loaded",
-            side_effect=[False, True, False]
-        ), patch(
-            "do_again.service.isolated_launchd._launchctl",
-            return_value=subprocess.CompletedProcess([], 0, "", "")
-        ) as ctl:
+        with patch("do_again.service.isolated_launchd._launchctl",
+                   side_effect=[self.absent(), self.running(), self.running(), self.absent()]) as ctl:
             self.assertTrue(isolated_service_status(self.project)["installed"])
             stopped = stop_isolated_service(self.project)
         self.binding.assert_not_called()
         self.assertFalse(stopped["launchd_loaded"])
         self.assertEqual(json.loads(marker.read_text())["state"], "uncertain")
         self.assertTrue(self.plist.exists())
-        self.assertEqual(ctl.call_args.args[0], "bootout")
+        self.assertEqual([call.args[0] for call in ctl.call_args_list].count("bootout"), 1)
 
     def test_missing_enrollment_does_not_restart_background_process(self):
         with patch(

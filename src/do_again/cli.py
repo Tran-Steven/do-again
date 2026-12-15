@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 from .browser import (
@@ -30,26 +31,29 @@ from .browser import (
     stop_browser,
     stop_if_unused,
 )
-from .browser.errors import BrowserSubmissionUncertain
 from .browser.handoff import repository_marker
-from .platforms.detect import detect_platform
-from .browser.runtime import use_background_fallback, _find_chatgpt_target
+from .platforms import detect_platform
+from .browser.runtime import _find_chatgpt_target
 from .commands.control import cancel_request, retry_request, verify_project
 from .commands.isolated import add_isolated_commands, run_isolated
-from .core.control import read_journal
-from .core.schema import OperatorError
+from .core.control import CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, control_stat, read_journal
+from .core.persistence import replace_bytes, reserve_bytes
+from .core.control import read_record_bytes
+from .core.progress import receipt_status
+from .core.schema import OperatorError, valid_record_id
 from .supervisor import admission
 from .service.rollout import staged_upgrade
 from .service.session_summary import build_summary, render_summary, save_summary, session_start
 from .service.runtime import (
     ServiceError,
+    _check_control_worktree,
     _control_address,
     _default_policy,
     _ensure_control_worktree,
     _ensure_remote_control_branch,
+    browser_lease_pid,
     find_repo,
-    install_service,
-    restart_service,
+    require_ordinary_project,
     run_foreground,
     runtime_layout,
     service_status,
@@ -79,7 +83,13 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
         checks["repo"] = False
         actions.append(f"project: {exc}")
 
-    if layout is not None:
+    if layout is not None and layout.embedded_chat:
+        print("delivery_role=embedded_chat")
+        print("embedded_admission=not_checked")
+        if fix:
+            checks["ordinary_repairs"] = False
+            actions.append("Ordinary service repairs are disabled for embedded Chat projects.")
+    elif layout is not None:
         service: dict[str, object] = {}
         try:
             service = service_status(repo)
@@ -102,24 +112,16 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
             checks["runtime_dirs"] = True
 
         control_ok = False
-        if layout.control_worktree.exists():
-            probe = subprocess.run(
-                ["git", "-C", str(layout.control_worktree), "rev-parse", "--show-toplevel"],
-                text=True,
-                capture_output=True,
-            )
-            if probe.returncode == 0:
-                dirty = subprocess.run(
-                    ["git", "-C", str(layout.control_worktree), "status", "--porcelain"],
-                    text=True,
-                    capture_output=True,
-                )
-                control_ok = dirty.returncode == 0 and not dirty.stdout.strip()
-                if not control_ok:
-                    actions.append("control_worktree: existing control worktree is dirty or unhealthy")
+        present = os.path.lexists(layout.control_worktree)
+        if present:
+            try:
+                _check_control_worktree(layout)
+                control_ok = True
+            except (ServiceError, OSError):
+                actions.append("control_worktree: existing control worktree is dirty or unhealthy")
         checks["control_worktree"] = control_ok
 
-        if fix and not control_ok and not layout.control_worktree.exists():
+        if fix and not present:
             try:
                 head = _ensure_remote_control_branch(layout, create=False)
                 _ensure_control_worktree(layout, head=head)
@@ -127,7 +129,7 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
                 checks["control_worktree"] = True
             except ServiceError as exc:
                 actions.append(f"control_worktree: {exc}")
-        elif not control_ok and not layout.control_worktree.exists():
+        elif not present:
             actions.append("control_worktree: run do-again doctor --fix to create it")
 
         if service:
@@ -135,11 +137,8 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
             running = bool(service.get("running"))
             checks["service_installed"] = installed
             checks["service_running"] = running
-            if not installed:
-                actions.append("service: run do-again install")
-            elif not running:
-                actions.append("service: run do-again start")
-            # Never auto-install/restart here: those copy/replace runtime and are explicit lifecycle actions.
+            if not installed or not running:
+                actions.append("Keep the service stopped pending guarded migration. Legacy activation is disabled.")
 
         if layout.browser_enabled:
             try:
@@ -153,16 +152,14 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
 
             if browser_binary is not None:
                 try:
-                    shared = browser_status(verify_session=False)
-                    if shared.get("running"):
-                        session = browser_status(verify_session=True)
-                        authenticated = bool(session.get("authenticated"))
-                        checks["browser_auth"] = authenticated
-                        if not authenticated:
-                            actions.append("browser_auth: run do-again browser login")
-                    else:
-                        checks["browser_auth"] = False
-                        actions.append("browser_auth: browser is stopped; run do-again browser start")
+                    session = browser_status(verify_session=True)
+                    checks["browser_auth"] = session.get("session_ready") is True and not session.get("auth_required")
+                    if not session.get("running"):
+                        actions.append("browser_auth: browser is stopped, run do-again browser start")
+                    elif session.get("auth_required"):
+                        actions.append("browser_auth: run do-again browser login")
+                    elif not checks["browser_auth"]:
+                        actions.append("browser_auth: no live authenticated ChatGPT composer was observed")
                 except BrowserError as exc:
                     checks["browser_auth"] = False
                     actions.append(f"browser_auth: {exc}")
@@ -195,6 +192,8 @@ def _print_service_status(value: dict[str, object]) -> None:
         "label",
         "installed",
         "running",
+        "stopped",
+        "runtime_retained",
         "pid",
         "runtime_dir",
         "control_worktree",
@@ -219,10 +218,12 @@ def status(path: str = ".") -> int:
         return 1
 
     _print_service_status(value)
+    if layout.embedded_chat:
+        print("delivery_role=embedded_chat")
+        print("embedded_admission=not_checked")
     print(f"browser_enabled={layout.browser_enabled}")
     if layout.browser_enabled:
-        shared = browser_status(verify_session=False)
-        browser = browser_status(verify_session=bool(shared.get("running")))
+        browser = browser_status(verify_session=True)
         record = project_record(repo)
         print(f"browser_running={browser.get('running')}")
         print(f"browser_mode={browser.get('mode')}")
@@ -230,87 +231,77 @@ def status(path: str = ".") -> int:
         print(f"browser_session_ready={browser.get('session_ready')}")
         if record.get("chat_url"):
             print(f"automation_chat={record.get('chat_url')}")
-        delivery_path = layout.state_dir / "browser_status.json"
-        if delivery_path.is_file():
+        for name, fields in (
+            ("browser_status", {"state": "browser_delivery_state", "pending_receipts": "browser_pending_receipts",
+                                "error": "browser_delivery_error"}),
+            ("liveness", {"state": "liveness_state", "progress_at": "liveness_last_progress",
+                          "attempts": "liveness_recovery_attempts", "issue_report": "liveness_issue_report",
+                          "issue_number": "liveness_issue_number"}),
+            ("stale_request_blocked", {"request_id": "stale_request_id", "reason": "stale_request_reason"}),
+        ):
             try:
-                delivery = json.loads(delivery_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                delivery = {}
-            if isinstance(delivery, dict):
-                print(f"browser_delivery_state={delivery.get('state')}")
-                print(f"browser_pending_receipts={delivery.get('pending_receipts', 0)}")
-                if delivery.get("error"):
-                    print(f"browser_delivery_error={delivery.get('error')}")
-        liveness_path = layout.state_dir / "liveness.json"
-        if liveness_path.is_file():
-            try:
-                liveness = json.loads(liveness_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                liveness = {}
-            if isinstance(liveness, dict):
-                print(f"liveness_state={liveness.get('state', 'unknown')}")
-                print(f"liveness_last_progress={liveness.get('progress_at')}")
-                print(f"liveness_recovery_attempts={liveness.get('attempts', 0)}")
-                if liveness.get("issue_report"):
-                    print(f"liveness_issue_report={liveness['issue_report']}")
-                if liveness.get("issue_number"):
-                    print(f"liveness_issue_number={liveness['issue_number']}")
-        stale_path = layout.state_dir / "stale_request_blocked.json"
-        if stale_path.is_file():
-            try:
-                stale = json.loads(stale_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                stale = {}
-            if isinstance(stale, dict) and stale.get("request_id"):
+                record = _journal_entry(layout.root, layout.state_dir / (name + ".json"))
+            except OperatorError:
+                print(f"{name}_evidence=unreadable")
+                continue
+            if record is None:
+                continue
+            if name == "stale_request_blocked" and record.get("request_id"):
                 print("stale_request_blocked=true")
-                print(f"stale_request_id={stale['request_id']}")
-                print(f"stale_request_reason={stale.get('reason', 'unknown')}")
+            for field, output in fields.items():
+                if field in record and record[field] is not None:
+                    print(f"{output}={record[field]}")
         if browser.get("auth_required"):
-            print("browser_action=run do-again setup")
+            print("browser_action=run do-again browser login")
     return 0
 
 
 def init_project(path: str) -> int:
     target = Path(path).expanduser().resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    config = target / "do-again.toml"
-    policy = target / "do-again-policy.json"
-
-    if not policy.exists():
-        policy.write_text(
-            json.dumps(_default_policy(), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-    if not config.exists():
-        config.write_text(
-            '[do_again]\n'
-            'control_branch = "operator-control"\n'
-            'remote = "origin"\n'
-            'policy = "do-again-policy.json"\n'
-            'browser = true\n',
-            encoding="utf-8",
-        )
+    config, policy = target / "do-again.toml", target / "do-again-policy.json"
+    try:
+        require_ordinary_project(target)
+        target.mkdir(parents=True, exist_ok=True)
+        if control_stat(target, policy) is None:
+            reserve_bytes(policy, (json.dumps(_default_policy(), indent=2, sort_keys=True) + "\n").encode())
+        if control_stat(target, config) is None:
+            reserve_bytes(config, b'[do_again]\ncontrol_branch = "operator-control"\nremote = "origin"\n'
+                                  b'policy = "do-again-policy.json"\nbrowser = true\n')
+    except (OperatorError, OSError) as exc:
+        print(f"do-again: init blocked: {exc}", file=sys.stderr)
+        return 1
     print(str(config))
     return 0
 
 
 def _set_browser_enabled(repo: Path, enabled: bool) -> None:
+    require_ordinary_project(repo)
     config = repo / "do-again.toml"
-    text = config.read_text(encoding="utf-8")
-    value = "true" if enabled else "false"
-    if re.search(r"(?m)^browser\s*=\s*(?:true|false)\s*$", text):
-        text = re.sub(
-            r"(?m)^browser\s*=\s*(?:true|false)\s*$",
-            f"browser = {value}",
-            text,
-            count=1,
-        )
-    else:
-        marker = "[do_again]\n"
-        if marker not in text:
-            raise ServiceError("do-again.toml is missing [do_again]")
-        text = text.replace(marker, marker + f"browser = {value}\n", 1)
-    config.write_text(text, encoding="utf-8")
+    original = read_record_bytes(config)
+    text = original.decode()
+    settings = tomllib.loads(text)
+    section = settings.get("do_again", {})
+    if section.get("embedded_chat") or config.lstat().st_nlink != 1:
+        raise ServiceError("browser setup requires an ordinary unaliased project")
+    if section.get("browser") is enabled:
+        return
+    header = re.search(r"(?m)^[ \t]*\[do_again\][ \t]*(?:#.*)?(?:\r?\n|$)", text)
+    if not header:
+        raise ServiceError("do-again.toml is missing [do_again]")
+    body = text[header.end():]
+    boundary = re.search(r"(?m)^[ \t]*\[", body)
+    segment = body[:boundary.start()] if boundary else body
+    value = str(enabled).lower()
+    edited, changed = re.subn(r"(?m)^([ \t]*browser[ \t]*=[ \t]*)(?:true|false)\b",
+                              r"\g<1>" + value, segment, count=1)
+    if not changed:
+        newline = "\r\n" if "\r\n" in text else "\n"
+        edited = ("" if header[0].endswith("\n") else newline) + f"browser = {value}" + newline + segment
+    updated = text[:header.end()] + edited + body[len(segment):]
+    section["browser"] = enabled
+    if tomllib.loads(updated) != settings or read_record_bytes(config) != original:
+        raise ServiceError("configuration changed or requires a manual browser setting")
+    replace_bytes(config, updated.encode())
 
 
 def setup_project(
@@ -323,14 +314,14 @@ def setup_project(
     try:
         repo = find_repo(path)
         if install_background:
-            # Never log in, create chats, mutate project configuration or
-            # claim setup success when the shipped background executor is
-            # intentionally disabled. This is a readiness check, not a
-            # fallback to the unsafe legacy runner.
             admission.reject_legacy_runtime(repo)
-        init_project(str(repo))
+            raise ServiceError("background installation is disabled")
+        if init_project(str(repo)):
+            return 1
         _set_browser_enabled(repo, browser)
         layout = runtime_layout(repo)
+        if layout.embedded_chat or layout.browser_enabled is not browser:
+            raise ServiceError("project browser setting changed during setup")
         remote_url = _control_address(layout)
         _ensure_remote_control_branch(layout, address=remote_url)
 
@@ -341,29 +332,15 @@ def setup_project(
                 mode=browser_mode,
                 run_iteration_test=False,
             )
-            try:
-                chat_info = ensure_project_chat(repo, remote_url=remote_url, control_branch=layout.branch)
-            except BrowserSubmissionUncertain:
-                raise
-            except BrowserError:
-                if browser_mode != "auto" or browser_info.get("mode") != "headless":
-                    raise
-                browser_info = use_background_fallback()
-                chat_info = ensure_project_chat(repo, remote_url=remote_url, control_branch=layout.branch)
+            chat_info = ensure_project_chat(repo, remote_url=remote_url, control_branch=layout.branch)
 
-        if install_background:
-            value = install_service(repo)
-            if not value.get("installed") or not value.get("running"):
-                raise ServiceError("background service did not start; run do-again status for diagnostics")
-            if browser:
-                browser_info = ensure_browser_running(verify_auth=True)
-        else:
-            value = service_status(repo)
+        value = service_status(repo)
     except (
         ServiceError,
         BrowserError,
-        BrowserAuthRequired,
         OperatorError,
+        OSError,
+        ValueError,
         subprocess.TimeoutExpired,
     ) as exc:
         print(f"do-again: setup failed: {exc}", file=sys.stderr)
@@ -384,38 +361,25 @@ def setup_project(
         print(f"browser_authenticated={browser_info.get('authenticated')}")
     if chat_info is not None:
         print(f"automation_chat={chat_info.get('chat_url')}")
-    if install_background:
-        print(f"background_installed={value.get('installed')}")
-        print(f"background_running={value.get('running')}")
-        print("next=do-again status")
-    else:
-        print("background_installed=false")
-        print("next=do-again run")
+    print(f"background_installed={value.get('installed')}")
+    print(f"background_running={value.get('running')}")
+    print("next=do-again status")
     return 0
 
 
-def _ensure_project_browser(repo: Path) -> None:
-    layout = runtime_layout(repo)
-    if not layout.browser_enabled:
-        return
-    record = project_record(repo)
-    if not record.get("chat_url"):
-        raise BrowserError(
-            "this project has no automation chat yet; run do-again setup first"
-        )
-    try:
-        ensure_browser_running(verify_auth=True)
-    except BrowserError as exc:
-        print(f"do-again: browser unavailable; local execution will continue: {exc}", file=sys.stderr)
+def _journal_files(root: Path, directory: Path) -> list[Path]:
+    if control_stat(root, directory) is None:
+        return []
+    return sorted(path for path in directory.iterdir() if path.suffix == ".json")
 
-def _read_json_if_file(path: Path) -> dict[str, object] | None:
-    if not path.is_file():
+
+def _journal_entry(root: Path, path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> dict | None:
+    info = control_stat(root, path)
+    if info is None:
         return None
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return value if isinstance(value, dict) else None
+    if info.st_nlink != 1:
+        raise OperatorError("aliased request evidence")
+    return read_journal(path, "request evidence", limit=limit)
 
 
 def request_history(path: str = ".", *, limit: int = 20) -> int:
@@ -423,17 +387,21 @@ def request_history(path: str = ".", *, limit: int = 20) -> int:
         repo = find_repo(path)
         layout = runtime_layout(repo)
         control = layout.control_worktree
+        root = layout.root.parent.parent
         requests_dir = control / "automation/do_again/requests"
         receipts_dir = control / "automation/do_again/receipts"
         rows: list[dict[str, object]] = []
-        ids: set[str] = set()
-        if requests_dir.is_dir():
-            ids.update(p.stem for p in requests_dir.glob("*.json"))
-        if receipts_dir.is_dir():
-            ids.update(p.stem for p in receipts_dir.glob("*.json"))
-        for request_id in ids:
-            request = _read_json_if_file(requests_dir / f"{request_id}.json") or {}
-            receipt = _read_json_if_file(receipts_dir / f"{request_id}.json") or {}
+        ids = {p.stem for folder in (requests_dir, receipts_dir) for p in _journal_files(root, folder)}
+        for request_id in sorted(ids):
+            if not valid_record_id(request_id):
+                raise OperatorError("unsafe history record identity")
+            saved = _journal_entry(root, requests_dir / f"{request_id}.json")
+            result = _journal_entry(root, receipts_dir / f"{request_id}.json")
+            if saved is not None and saved.get("request_id", request_id) != request_id:
+                raise OperatorError("history request identity mismatch")
+            if result is not None and receipt_status(request_id, saved, result) == "conflict":
+                raise OperatorError("conflicting history receipt")
+            request, receipt = saved or {}, result or {}
             stamp = str(
                 receipt.get("finished_at_utc")
                 or receipt.get("started_at_utc")
@@ -453,32 +421,35 @@ def request_history(path: str = ".", *, limit: int = 20) -> int:
             rows = rows[:limit]
         print(json.dumps({"repo": str(repo), "history": rows}, indent=2, sort_keys=True))
         return 0
-    except ServiceError as exc:
+    except (ServiceError, OperatorError, OSError) as exc:
         print(f"do-again: history: {exc}", file=sys.stderr)
         return 1
 
 
 def trace_request(request_id: str, path: str = ".") -> int:
     try:
+        if not valid_record_id(request_id):
+            raise OperatorError("invalid request identity")
         repo = find_repo(path)
         layout = runtime_layout(repo)
         control = layout.control_worktree
+        root = layout.root.parent.parent
         base = control / "automation/do_again"
         ledger_path = layout.state_dir / "ledger" / f"{request_id}.json"
         conflicts_dir = base / "conflicts"
         conflicts = []
-        if conflicts_dir.is_dir():
-            for p in sorted(conflicts_dir.glob(f"{request_id}-*.json")):
-                value = _read_json_if_file(p)
-                if value is not None:
+        for entry in _journal_files(root, conflicts_dir):
+            if entry.stem.startswith(request_id + "-"):
+                value = _journal_entry(root, entry)
+                if value is not None and value.get("request_id", request_id) == request_id:
                     conflicts.append(value)
         payload = {
             "repo": str(repo),
             "request_id": request_id,
-            "request": _read_json_if_file(base / "requests" / f"{request_id}.json"),
-            "claim": _read_json_if_file(base / "claims" / f"{request_id}.json"),
-            "ledger": _read_json_if_file(ledger_path),
-            "receipt": _read_json_if_file(base / "receipts" / f"{request_id}.json"),
+            "request": _journal_entry(root, base / "requests" / f"{request_id}.json"),
+            "claim": _journal_entry(root, base / "claims" / f"{request_id}.json"),
+            "ledger": _journal_entry(root, ledger_path, limit=LEDGER_RECORD_BYTES),
+            "receipt": _journal_entry(root, base / "receipts" / f"{request_id}.json"),
             "conflicts": conflicts,
         }
         for receipt in (payload["receipt"], (payload["ledger"] or {}).get("receipt")):
@@ -493,7 +464,7 @@ def trace_request(request_id: str, path: str = ".") -> int:
             return 2
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
-    except ServiceError as exc:
+    except (ServiceError, OperatorError, OSError) as exc:
         print(f"do-again: trace: {exc}", file=sys.stderr)
         return 1
 
@@ -561,51 +532,41 @@ def show_logs(
 
 
 def _service_action(action: str, path: str) -> int:
+    report_since = layout = None
     try:
         repo = find_repo(path)
-        layout = runtime_layout(repo)
-        report_since = session_start(layout) if action == "stop" else None
-
         if action in {"install", "start", "restart"}:
             admission.reject_legacy_runtime(repo)
-            _ensure_project_browser(repo)
-
-        if action == "install":
-            value = install_service(repo)
-        elif action == "start":
-            current = service_status(repo)
-            if current.get("running"):
-                value = current
-            elif current.get("installed"):
-                value = restart_service(repo)
-            else:
-                value = install_service(repo)
-        elif action == "stop":
-            value = stop_service(repo)
-            if layout.browser_enabled:
-                deactivate_project(repo)
-                stop_if_unused()
-        elif action == "restart":
-            value = restart_service(repo)
-        elif action == "uninstall":
-            value = uninstall_service(repo)
-            if layout.browser_enabled:
-                deactivate_project(repo)
-                stop_if_unused()
-        else:
+            raise ServiceError("legacy service activation is disabled")
+        if action not in {"stop", "uninstall"}:
             raise ServiceError(f"unsupported service action: {action}")
-    except (ServiceError, BrowserError, BrowserAuthRequired, OperatorError) as exc:
+        try:
+            layout = runtime_layout(repo)
+            if action == "stop" and not layout.embedded_chat:
+                report_since = session_start(layout)
+        except (ServiceError, OperatorError, ValueError, OSError) as exc:
+            print(f"do-again: optional project details unavailable: {exc}", file=sys.stderr)
+        value = stop_service(repo) if action == "stop" else uninstall_service(repo)
+        if (value.get("running") is not False or value.get("stopped") is not True or value.get("pid") is not None
+                or action == "uninstall" and value.get("installed") is not False):
+            raise ServiceError("service change is unconfirmed, retaining the project browser lease")
+        if layout is not None and layout.browser_enabled:
+            if browser_lease_pid(layout) is not None:
+                raise ServiceError("a live browser owner remains, retaining the project lease")
+            deactivate_project(repo)
+            stop_if_unused()
+    except (ServiceError, BrowserError, OperatorError, OSError) as exc:
         print(f"do-again: {exc}", file=sys.stderr)
         return 1
     _print_service_status(value)
-    if action == "stop" and report_since is not None:
+    if layout is not None and report_since is not None:
         try:
             data = build_summary(layout, since=report_since)
             content = render_summary(data)
+            require_ordinary_project(repo)
             saved = save_summary(layout, data, content)
             print("\n" + content + f"Saved recap: {saved}")
-        except (OSError, ValueError) as exc:
-            # Stopping safely always takes priority over a best-effort recap.
+        except (OSError, ValueError, OperatorError, ServiceError) as exc:
             print(f"do-again: session recap unavailable: {exc}", file=sys.stderr)
     return 0
 
@@ -632,13 +593,15 @@ def list_projects() -> int:
     ).expanduser().resolve()
     projects_root = home / "projects"
     rows: list[tuple[str, str, str, str]] = []
-    if projects_root.is_dir():
-        for metadata_path in sorted(projects_root.glob("*/runtime.json")):
-            try:
-                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+    if not projects_root.is_symlink() and projects_root.is_dir():
+        for project in sorted(projects_root.iterdir()):
+            if project.is_symlink() or not project.is_dir():
                 continue
-            if not isinstance(metadata, dict):
+            try:
+                metadata = _journal_entry(home, project / "runtime.json")
+            except OperatorError:
+                continue
+            if not metadata:
                 continue
             repo_text = str(metadata.get("repo") or "")
             if not repo_text:
@@ -648,8 +611,10 @@ def list_projects() -> int:
             service = "missing"
             try:
                 value = service_status(repo)
-                if value.get("running"):
+                if value.get("running") is True:
                     service = "running"
+                elif value.get("stopped", True) is not True:
+                    service = "unconfirmed"
                 elif value.get("installed"):
                     service = "stopped"
                 else:
@@ -687,20 +652,21 @@ def list_projects() -> int:
     return 0
 
 
-def _browser_action(action: str, *, mode: str = "auto", run_test: bool = True) -> int:
+def _browser_action(action: str, *, mode: str = "auto") -> int:
     try:
         if action == "status":
             value = browser_status(verify_session=True)
             for key in (
-                "configured", "running", "pid", "port", "mode",
+                "configured", "running", "ownership_hold", "pid", "port", "mode",
                 "profile_dir", "browser_binary", "authenticated",
                 "session_ready", "auth_required", "chat_url", "error",
             ):
                 if key in value:
                     print(f"{key}={value.get(key)}")
-            return 0 if not value.get("auth_required") else 2
+            blocked = value.get("auth_required") or value.get("ownership_hold")
+            return 2 if blocked or value.get("running") and value.get("session_ready") is not True else 0
         if action == "login":
-            value = setup_browser(mode=mode, run_iteration_test=run_test)
+            value = setup_browser(mode=mode, run_iteration_test=False)
             print(f"browser_mode={value.get('mode') or value.get('resolved_mode')}")
             print(f"browser_running={value.get('running')}")
             print(f"browser_authenticated={value.get('authenticated')}")
@@ -771,7 +737,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         prog="do-again",
         description="Policy-controlled local execution for AI coding agents.",
-        epilog="Start here: do-again setup",
+        epilog="Start here: do-again doctor",
     )
     sub = parser.add_subparsers(
         dest="command",
@@ -790,13 +756,13 @@ def main() -> int:
 
     setup_parser = sub.add_parser(
         "setup",
-        help="Set up the project, ChatGPT browser runtime, and background agent",
+        help="Configure the project with --no-service. The background installer is held",
     )
     setup_parser.add_argument("path", nargs="?", default=".")
     setup_parser.add_argument(
         "--no-service",
         action="store_true",
-        help="Configure the project without installing a background service",
+        help="Configure the Git branch and open a project conversation unless --no-browser is set",
     )
     setup_parser.add_argument(
         "--no-browser",
@@ -830,18 +796,18 @@ def main() -> int:
     summary_parser.add_argument("--json", action="store_true", help="Machine-readable local report")
     upgrade_parser = sub.add_parser(
         "upgrade",
-        help="Safely stage and roll out this project's copied service runtime",
+        help="Inspect the copied service runtime and unresolved execution evidence",
     )
     upgrade_parser.add_argument("path", nargs="?", default=".")
     upgrade_parser.add_argument(
         "--apply",
         action="store_true",
-        help="Apply only when the project is provably quiescent; otherwise defer without restart",
+        help="Report upgrade blockers. Legacy runtime changes remain disabled",
     )
     upgrade_parser.add_argument(
         "--offline",
         action="store_true",
-        help="Stage only a stopped project's runtime, preserving unstarted queued requests without starting service",
+        help="Assess a stopped service while preserving unclaimed requests",
     )
     history_parser = sub.add_parser(
         "history", help="Show recent durable Do Again request history"
@@ -878,17 +844,18 @@ def main() -> int:
     init_parser.add_argument("path", nargs="?", default=".")
 
     for name, help_text in (
-        ("start", "Start this project's Do Again runtime"),
+        ("start", "Legacy start is disabled"),
         ("stop", "Stop this project's Do Again runtime"),
-        ("restart", "Restart this project's Do Again runtime"),
+        ("restart", "Legacy restart is disabled"),
     ):
         command = sub.add_parser(name, help=help_text)
         command.add_argument("path", nargs="?", default=".")
 
     sub.add_parser("list", help="Show all configured Do Again projects")
 
-    for name in ("install", "uninstall"):
-        command = sub.add_parser(name)
+    for name, help_text in (("install", "Legacy installer held for guarded migration"),
+                            ("uninstall", "Remove this project's service registration and preserve its runtime")):
+        command = sub.add_parser(name, help=help_text)
         command.add_argument("path", nargs="?", default=".")
 
     chats_parser = sub.add_parser(
@@ -942,14 +909,14 @@ def main() -> int:
     browser_sub.add_parser("test", help="Run a one-message ChatGPT browser self-test")
     browser_login = browser_sub.add_parser(
         "login",
-        help="Open the dedicated profile for interactive authentication",
+        help="Sign in to the dedicated profile without sending a message",
     )
     browser_login.add_argument(
         "--mode",
         choices=("auto", "headless", "background"),
         default="auto",
     )
-    browser_login.add_argument("--skip-test", action="store_true")
+    browser_login.add_argument("--skip-test", action="store_true", help=argparse.SUPPRESS)
 
     cycle = sub.add_parser("isolated-cycle", help="Explicit offline patch+test experiment (not autonomous planning)")
     cycle.add_argument("manifest", type=Path)
@@ -1020,11 +987,7 @@ def main() -> int:
     if args.command in {"start", "stop", "restart", "install", "uninstall"}:
         return _service_action(args.command, args.path)
     if args.command == "browser":
-        return _browser_action(
-            args.browser_command,
-            mode=getattr(args, "mode", "auto"),
-            run_test=not getattr(args, "skip_test", False),
-        )
+        return _browser_action(args.browser_command, mode=getattr(args, "mode", "auto"))
     if args.command == "chats":
         return _chat_cleanup_action(
             args.chats_command,

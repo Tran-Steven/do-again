@@ -48,31 +48,31 @@ class RolloverControlTests(unittest.TestCase):
         new = cdp.Target("new", browser.CHATGPT_URL, "", "offline")
         self.create = self.enterContext(patch.object(cdp, "create_target", return_value=new))
         self.enterContext(patch.object(browser, "wait_for_authenticated", return_value=(new, {})))
-        self.enterContext(patch.object(cdp, "close_target"))
+        self.enterContext(patch.object(cdp, "close_target", return_value=True))
         self.enterContext(patch.object(browser.secrets, "token_hex", return_value="fixed-token"))
         self.send = self.enterContext(patch.object(browser, "send_message",
                                       side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixed-token")))
 
     def test_live_outbox_requires_a_successful_poll_even_with_a_local_tracking_ref(self):
         state = self.control.parent / "state"
+        (self.repo / "do-again.toml").write_text("[do_again]\nbrowser=true\n")
         queued = daemon._queue_receipt(state, terminal("receipt-handoff", state))
         agent = Mock(repo=self.repo, control_worktree=self.control, branch="operator-control",
                      state_dir=state, remote="origin", stop_requested=False)
         agent.synced_control_head.return_value = None
         with (
-            patch.object(daemon.admission, "require_active"), patch.object(daemon, "activate_project"),
-            patch.object(daemon, "ensure_browser_running"),
+            patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}), patch.object(daemon, "activate_project"),
             patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
             patch.object(browser, "_page_contains", return_value=False),
             patch.object(browser, "_composer_state", return_value=dict(url=self.old.url, busy=False, empty=True)),
         ):
-            with self.assertRaisesRegex(browser.BrowserError, "synchronized control"):
+            with self.assertRaisesRegex(browser.BrowserError, "successful control synchronization"):
                 daemon._drain_browser_outbox_locked(self.repo, state, agent=agent)
             agent.synced_control_head.return_value = self.head
             self.control.rename(self.control.with_name("removed"))
-            with self.assertRaisesRegex(browser.BrowserError, "rollover control"):
+            with self.assertRaisesRegex(browser.BrowserError, "missing or unrelated control checkout"):
                 daemon._drain_browser_outbox_locked(self.repo, state, agent=agent)
         self.assertTrue(queued.exists())
         self.assertFalse(daemon._uncertain_delivery_path(state).exists())
@@ -107,7 +107,7 @@ class RolloverControlTests(unittest.TestCase):
 class HandoffRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(browser.handoff, "rollover_head", return_value="a"*40))
-        self.enterContext(patch.object(daemon.admission, "require_active"))
+        self.enterContext(patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -134,7 +134,7 @@ class HandoffRecoveryTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(daemon, "activate_project"))
-        stack.enter_context(patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}))
+        stack.enter_context(patch.object(browser, "running_port", return_value=9224))
         stack.enter_context(patch.object(browser, "ensure_browser_running", return_value={"port": 9224}))
         stack.enter_context(patch.object(
             browser, "_find_chatgpt_target",
@@ -156,7 +156,7 @@ class HandoffRecoveryTests(unittest.TestCase):
         contains = stack.enter_context(patch.object(browser, "_page_contains", return_value=False))
         stack.enter_context(patch.object(cdp, "evaluate", side_effect=lambda tab, js, **kw: dict(
             url=tab.url, users=0, focused=True, empty=kw["user_gesture"] or tab == self.old,
-            matches=not kw["user_gesture"],
+            matches=not kw["user_gesture"], submit_blocked=False,
             surfaces=["Chat"], controls=["GPT-6.2 High"], matching_users=0, busy=False,
         )))
         insert = stack.enter_context(patch.object(cdp, "insert_text"))
@@ -543,7 +543,6 @@ class HandoffRecoveryTests(unittest.TestCase):
 
         with (
             patch.object(daemon, "activate_project"),
-            patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
@@ -600,7 +599,6 @@ class HandoffRecoveryTests(unittest.TestCase):
 
         with (
             patch.object(daemon, "activate_project"),
-            patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
@@ -634,20 +632,23 @@ class HandoffRecoveryTests(unittest.TestCase):
     def test_rollover_crash_after_handoff_ack_never_replays_handoff(self):
         self.assert_rollover_result_is_not_replayed("acknowledged", SimulatedCrash())
 
-    def simulate_rollover(self, record, *, before_reserve=None, after_reserve=None):
+    def simulate_rollover(self, record, *, before_reserve=None, after_reserve=None, after_send=None):
         submit = transition_sender("DO_AGAIN_HANDOFF_READY fixed-token", after_reserve=after_reserve)
 
         def send(*args, **kwargs):
             if before_reserve:
                 before_reserve()
-            return submit(*args, **kwargs)
+            sent = submit(*args, **kwargs)
+            if after_send:
+                after_send(sent)
+            return sent
 
         with (
             patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
             patch.object(cdp, "create_target", return_value=self.new),
             patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
             patch.object(browser, "send_message", side_effect=send),
-            patch.object(cdp, "close_target"),
+            patch.object(cdp, "close_target", return_value=True),
         ):
             browser._rollover_project_chat(self.repo, record, port=9224)
 
@@ -675,6 +676,22 @@ class HandoffRecoveryTests(unittest.TestCase):
                 self.assertNotIn("dispatch_reserved", transaction)
                 self.assertEqual(browser.project_record(self.repo), record)
 
+    def test_pause_after_reservation_prevents_the_successor_gesture(self):
+        record = self.bind(self.old)
+        request = browser._control_worktree_for_repo(self.repo) / "automation/do_again/requests/pause-now.json"
+        def pause(_):
+            browser._atomic_json(request, dict(request_id="pause-now", continuation={"goal_state": "paused"}))
+        accepted = []
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.simulate_rollover(record, after_reserve=pause, after_send=accepted.append)
+        self.assertFalse(accepted)
+        tx = browser._read_json(browser._rollover_transaction_path(self.repo))
+        self.assertEqual(tx["state"], "submission_uncertain")
+        self.assertIsNone(tx["successor_chat_url"])
+        self.assertEqual(browser.project_record(self.repo)["chat_url"], self.old.url)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            browser.project_route(self.repo)
+
     def test_pause_after_dispatch_holds_the_successor_without_replay(self):
         record = self.bind(self.old)
         request = browser._control_worktree_for_repo(self.repo) / "automation/do_again/requests/pause-now.json"
@@ -683,7 +700,7 @@ class HandoffRecoveryTests(unittest.TestCase):
             browser._atomic_json(request, dict(request_id="pause-now", continuation={"goal_state": "paused"}))
 
         with self.assertRaises(BrowserSubmissionUncertain):
-            self.simulate_rollover(record, after_reserve=pause)
+            self.simulate_rollover(record, after_send=pause)
         transaction = browser._read_json(browser._rollover_transaction_path(self.repo))
         self.assertEqual(transaction["state"], "submission_uncertain")
         self.assertEqual(transaction["successor_chat_url"], self.new.url)
@@ -788,6 +805,39 @@ class HandoffRecoveryTests(unittest.TestCase):
     def test_rollover_persistence_error_after_handoff_ack_preserves_uncertainty(self):
         self.assert_rollover_result_is_not_replayed("acknowledged", OSError("handoff state write failed"))
 
+    def test_recovery_requires_a_durable_binding_after_the_replace_succeeded(self):
+        record = self.bind(self.old)
+        binding = browser._project_record_path(self.repo)
+        transaction = browser._rollover_transaction_path(self.repo)
+        sync = browser.persistence.sync_directory
+        failed = []
+
+        def interrupt(directory):
+            if directory == binding.parent and browser.project_record(self.repo).get("chat_url") == self.new.url:
+                failed.append(directory)
+                raise OSError("interrupted binding directory sync")
+            sync(directory)
+
+        with patch.object(browser.persistence, "sync_directory", side_effect=interrupt):
+            with self.assertRaises(BrowserSubmissionUncertain):
+                self.simulate_rollover(record)
+            published = binding.read_bytes()
+            acknowledged = transaction.read_bytes()
+            self.assertEqual(json.loads(acknowledged)["state"], "acknowledged")
+            with self.assertRaises(BrowserSubmissionUncertain):
+                browser._check_transitions(self.repo, recover=True)
+            self.assertEqual(transaction.read_bytes(), acknowledged)
+            self.assertEqual(failed, [binding.parent, binding.parent])
+        with patch.object(browser, "send_message") as send, patch.object(cdp, "create_target") as create:
+            restored, _ = browser._check_transitions(self.repo, recover=True)
+            self.assertEqual(restored["chat_url"], self.new.url)
+            self.assertEqual(binding.read_bytes(), published)
+            settled = browser._read_json(transaction)
+            self.assertEqual((settled["state"], settled["recovered_binding"]), ("bound", True))
+            self.assertEqual(browser._check_transitions(self.repo)[0], restored)
+            send.assert_not_called()
+            create.assert_not_called()
+
 
 class DeliveryFinalizationTests(unittest.TestCase):
     def setUp(self):
@@ -878,7 +928,7 @@ class DeliveryFinalizationTests(unittest.TestCase):
         self.assertTrue(self.paths[1].exists())
         self.surface.notify.assert_called_once()
         with (
-            patch.object(daemon, "ensure_browser_running") as ensure,
+            patch.object(browser, "running_port") as ensure,
             patch.object(daemon, "notify_receipts") as resend,
         ):
             self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 2)

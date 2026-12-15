@@ -29,7 +29,7 @@ class LocalSessionRecapTests(unittest.TestCase):
         self.state = root / "state"
         self.state.mkdir()
         self.layout = SimpleNamespace(repo=self.repo, control_worktree=self.control,
-                                      state_dir=self.state, browser_enabled=False)
+                                      state_dir=self.state, browser_enabled=False, embedded_chat=False)
         self.now = datetime(2026, 10, 8, 5, 0, tzinfo=timezone.utc)
         self.since = self.now - timedelta(hours=2)
         self.requests = self.control / "automation/do_again/requests"
@@ -214,17 +214,19 @@ class LocalSessionRecapTests(unittest.TestCase):
         route = dict(surface="Chat", model="GPT-6.2", effort="High")
         project = str(self.repo.resolve())
         url = "https://chatgpt.com/c/private"
-        for i, required in enumerate((route, None, route)):
+        for i, required in enumerate((route, None, route, route)):
             identity = dict(kind="idle", project=project, goal_revision="bound", event={"progress": str(i)})
             binding = dict(project=project, goal_revision="bound", branch="control", chat_url=url, route=required)
             proof = dict(chat_url=url, prior_matches=0, required_route=required, prompt_sha256="a" * 64,
-                         observed_route=route if i < 2 else dict(route, effort="Low"))
+                         observed_route=dict(route, effort="Low") if i == 2 else route)
+            if i != 3:
+                proof.update(target_id="bound", prior_user_turns=0, prior_assistant_turns=0, prior_user_id=None)
             row = dict(version=1, identity=identity, phase="uncertain", reserved_at=self.now.timestamp() - 5,
                        marker=wakes.marker_for(identity), binding=binding, dispatch=proof, prompt_sha256="a" * 64)
             atomic_json(self.state / "wake-history" / f"idle-{request_fingerprint(identity)}.json", row)
         report = build_summary(self.layout, since=self.since, now=self.now)
         self.assertEqual(report["wake_evidence"]["verified_routes"], 2)
-        self.assertEqual(report["wake_evidence"]["invalid"], 1)
+        self.assertEqual(report["wake_evidence"]["invalid"], 2)
         self.assertEqual(report["chat_route_evidence"], [
             dict(model="GPT-6.2", effort="High", pinned=value, checks=1) for value in (False, True)
         ])
@@ -290,7 +292,11 @@ class LocalSessionRecapTests(unittest.TestCase):
         self.write_request("done-local-request-01", state="succeeded")
         output = io.StringIO()
         self.layout.browser_enabled = False
-        with patch.object(cli, "find_repo", return_value=self.repo),              patch.object(cli, "runtime_layout", return_value=self.layout),              patch.object(cli, "stop_service", return_value={"running":False, "repo":str(self.repo)}) as stop,              redirect_stdout(output):
+        stopped = {"running": False, "stopped": True, "pid": None, "repo": str(self.repo)}
+        with (patch.object(cli, "find_repo", return_value=self.repo),
+              patch.object(cli, "runtime_layout", return_value=self.layout),
+              patch.object(cli, "stop_service", return_value=stopped) as stop,
+              redirect_stdout(output)):
             result = cli._service_action("stop", str(self.repo))
         self.assertEqual(result, 0)
         self.assertIn("Saved recap:", output.getvalue())

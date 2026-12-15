@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import json
 import os
 import platform
+import re
 import socket
 import stat
 import sys
@@ -15,9 +16,9 @@ from pathlib import Path
 from .authority import AuthorityRegistry
 from .macos_execution import (
     EXECUTION_ROOT, INSTALL_ROOT, SOCKET_ROOT, ExecutionBlocked, ExecutionLedger,
-    capture, launch_spec, load_configuration, peer_uid, project_from_dict, receive_packet,
+    capture, launch_spec, load_configuration, peer_uid, project_from_dict, project_routes, receive_packet,
 )
-from ..core.schema import canonical_json
+from ..core.schema import canonical_json, request_fingerprint
 
 
 def machine_identity(config: dict) -> dict:
@@ -45,7 +46,6 @@ def verify_installation(config: dict) -> None:
 
 def worktree_authority(worktree: Path) -> dict:
     """Read only Git identity files; never execute worktree Git configuration."""
-    import re
     git = worktree / '.git'
     if not git.is_dir() or git.is_symlink():
         raise ExecutionBlocked('assigned Git directory cannot be attested')
@@ -76,8 +76,13 @@ def worktree_authority(worktree: Path) -> dict:
 
 
 class ProjectBroker:
+    chat_assignment = None
+
     def __init__(self, config: dict, project: dict):
         self.config = config
+        if "chat_assignment" in project:
+            from .admission import _registered_assignment
+            self.chat_assignment = _registered_assignment(config, project)
         self.project = project_from_dict(project)
         self.project.validate(config['operator_uid'])
         self.registry = AuthorityRegistry(Path(config['authority_path']), owner_uid=0)
@@ -91,7 +96,12 @@ class ProjectBroker:
             raise ExecutionBlocked('peer is not the trusted operator identity')
         if packet == {'operation': 'status'}:
             status = self.registry.status(self.project.repo)
-            return {'operator_intent': status['intent'], 'epoch': status['epoch'],
+            scope = {}
+            if self.chat_assignment is not None:
+                digest = request_fingerprint(self.chat_assignment)
+                scope.update(chat_assignment=digest, chat_remaining=self.ledger.chat_remaining(
+                    self.project.key, digest, self.chat_assignment["limit"]))
+            return {**scope, 'operator_intent': status['intent'], 'epoch': status['epoch'],
                     'source_sha': self.config['source_sha'], 'uid': self.project.uid,
                     'worktree': str(self.project.worktree),
                     'production_ready': self.config.get('production_ready', False),
@@ -101,6 +111,8 @@ class ProjectBroker:
                     'enforcement_verified': self._verified(),
                     'enforcement_blocker': self._probe_blocker(),
                     'unresolved_executions': self.ledger.pending(self.project.key)}
+        if self.chat_assignment is not None:
+            raise ExecutionBlocked("embedded delivery does not grant worker capabilities")
         if packet == {'operation': 'probe'}:
             if self.registry.status(self.project.repo)['intent'] != 'maintenance':
                 raise ExecutionBlocked('installation probes require maintenance intent')
@@ -140,16 +152,22 @@ class ProjectBroker:
         if packet.get('operation') != 'execute':
             raise ExecutionBlocked('no administrative operations are exposed')
         with self.lock:
-            if self.registry.status(self.project.repo)['intent'] != 'active':
+            status = self.registry.status(self.project.repo)
+            if status['intent'] != 'active':
                 from .authority import AuthorityDenied
                 raise AuthorityDenied('operator intent blocks new execution')
+            epoch = packet.get('expected_epoch')
+            if type(epoch) is not int or epoch < 1 or epoch != status['epoch']:
+                raise ExecutionBlocked('stale or missing authority epoch')
+            expected = packet.get('expected_authority')
+            if (not isinstance(expected, dict) or not isinstance(packet.get('expected_head'), str)
+                    or not re.fullmatch('[0-9a-f]{40}', packet['expected_head'])
+                    or not isinstance(packet.get('request_fingerprint'), str)
+                    or not re.fullmatch('[0-9a-f]{64}', packet['request_fingerprint'])):
+                raise ExecutionBlocked('invalid request or worktree identity')
             verify_installation(self.config)
             if not self._verified():
                 raise ExecutionBlocked('native enforcement has not been verified for this OS/runtime')
-            if 'request_fingerprint' in packet:
-                import re
-                if not isinstance(packet['request_fingerprint'], str) or not re.fullmatch('[0-9a-f]{64}', packet['request_fingerprint']):
-                    raise ExecutionBlocked('invalid original request fingerprint')
             request_id = packet.get('request_id', '')
             from .macos_execution import REQUEST_ID
             if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
@@ -166,24 +184,26 @@ class ProjectBroker:
             # Pause and spawn share the same project admission fence.
             # Existing execution may drain; the lock is not held during capture.
             with self.admission():
-                if self.registry.status(self.project.repo)['intent'] != 'active':
+                current = self.registry.status(self.project.repo)
+                if current['intent'] != 'active' or current['epoch'] != epoch:
                     raise ExecutionBlocked('operator authority changed before launch')
-                if not self.config.get('production_ready', False):
+                if self.config.get('production_ready') is not True:
                     raise ExecutionBlocked('production entrypoint migration is incomplete')
-                if 'expected_head' in packet or 'expected_authority' in packet:
-                    actual = worktree_authority(self.project.worktree)
-                    expected = packet.get('expected_authority', {})
-                    if not isinstance(expected, dict) or any(key not in actual or actual[key] != value for key, value in expected.items()):
-                        raise ExecutionBlocked('assigned worktree authority changed before launch')
-                    if 'expected_head' in packet and packet['expected_head'] != actual['repo_head']:
-                        raise ExecutionBlocked('assigned worktree head changed before launch')
-                recovered = self.ledger.reserve(self.project.key, request_id, fingerprint)
+                actual = worktree_authority(self.project.worktree)
+                if any(key not in actual or actual[key] != value for key, value in expected.items()):
+                    raise ExecutionBlocked('assigned worktree authority changed before launch')
+                if packet['expected_head'] != actual['repo_head']:
+                    raise ExecutionBlocked('assigned worktree head changed before launch')
+                recovered = self.ledger.lookup(self.project.key, request_id, fingerprint)
                 if recovered is not None:
                     return recovered
                 from .macos_execution import MacOSProcesses
                 processes = MacOSProcesses()
                 if processes.owned(self.project.uid):
                     raise ExecutionBlocked('unclassified dedicated processes already exist')
+                recovered = self.ledger.reserve(self.project.key, request_id, fingerprint)
+                if recovered is not None:
+                    return recovered
                 import subprocess
                 # Started marker is durable before this effect. Operator pause uses
                 # the same file fence and cannot slip between final check and spawn.
@@ -192,6 +212,27 @@ class ProjectBroker:
             result.update({'execution_uid': self.project.uid, 'source_sha': self.config['source_sha']})
             self.ledger.finish(self.project.key, request_id, result)
             return result
+
+    def chat_permit(self, packet, uid, connection):
+        from .admission import check_assignment
+        if (self.chat_assignment is None or uid != self.config["operator_uid"]
+                or set(packet) != {"operation", "assignment", "turn", "evidence"} or packet["operation"] != "reserve_chat"
+                or any(not isinstance(packet[k], str) or not re.fullmatch("[a-f0-9]{64}", packet[k])
+                       for k in ("assignment", "turn", "evidence"))
+                or packet["assignment"] != request_fingerprint(self.chat_assignment)):
+            raise ExecutionBlocked("invalid embedded permission request")
+        with self.admission():
+            status = self.dispatch({"operation": "status"}, uid)
+            check_assignment(self.chat_assignment, self.project.key, status)
+            self.ledger.spend_chat_permit(self.project.key, packet["assignment"], packet["turn"],
+                                          packet["evidence"], self.chat_assignment["limit"])
+            connection.settimeout(6)
+            result = dict(permit=request_fingerprint(packet), expires=self.chat_assignment["expires"])
+            connection.sendall(canonical_json(dict(ok=True, result=result)) + b"\n")
+            try:
+                connection.recv(1)
+            except OSError:
+                pass
 
     @contextmanager
     def admission(self):
@@ -217,10 +258,17 @@ class ProjectBroker:
             if intent == 'active' and (not self.config.get('production_ready',False) or not self._verified()):
                 raise ExecutionBlocked('resume requires migrated entrypoints and verified native enforcement')
             status = self.registry.status(self.project.repo)
+            if intent == "active" and self.chat_assignment is not None:
+                from .admission import check_assignment
+                future = self.dispatch({"operation": "status"}, self.config["operator_uid"])
+                future.update(operator_intent=intent, epoch=status["epoch"] + 1)
+                check_assignment(self.chat_assignment, self.project.key, future)
             epoch = self.registry.set_intent(self.project.repo, intent, goal_revision=status['goal_revision'])
             return {'intent':intent,'epoch':epoch}
 
     def operator_github_token(self, token: str) -> dict:
+        if self.chat_assignment is not None:
+            raise ExecutionBlocked("no publication credentials for embedded delivery")
         from .github import GitHubRepository
         project_config = next(p for p in self.config['projects'] if p['key']==self.project.key)
         GitHubRepository(project_config.get('github_repository'),token)
@@ -259,77 +307,84 @@ class ProjectBroker:
 
 
 def serve_project(config: dict, project: dict, broker: ProjectBroker) -> None:
-    path = SOCKET_ROOT / f'{broker.project.key[:24]}.sock'
+    key = project.get("key")
+    if key != broker.project.key or project_from_dict(project) != broker.project:
+        raise ExecutionBlocked("broker identity changed before socket binding")
+    _serve(config, SOCKET_ROOT / f"{key[:24]}.sock", broker=broker)
+
+
+def serve_operator(config: dict, brokers: dict) -> None:
+    _serve(config, SOCKET_ROOT / "operator.sock", operators=brokers)
+
+
+def _operator_action(brokers, packet):
+    broker = brokers.get(packet.get("project"))
+    if broker is None:
+        raise ExecutionBlocked("project is excluded or unregistered")
+    if set(packet) == {"operation", "project", "intent"} and packet["operation"] == "set_intent":
+        return broker.operator_intent(packet["intent"])
+    if set(packet) == {"operation", "project", "token"} and packet["operation"] == "set_github_token":
+        return broker.operator_github_token(packet["token"])
+    raise ExecutionBlocked("unknown operator operation")
+
+
+def _serve(config, path, *, broker=None, operators=None):
+    if (operators is None) == (broker is None):
+        raise ExecutionBlocked("one socket role is required")
     if path.exists() or path.is_symlink():
-        if path.is_symlink() or not stat.S_ISSOCK(path.lstat().st_mode) or path.lstat().st_uid != config['operator_uid']:
-            raise ExecutionBlocked('unexpected socket path; refusing replacement')
-        probe = socket.socket(socket.AF_UNIX)
-        try:
-            probe.connect(str(path))
-        except ConnectionRefusedError:
-            path.unlink()
-        else:
-            raise ExecutionBlocked('existing broker is live')
-        finally:
-            probe.close()
+        original = path.lstat()
+        if not stat.S_ISSOCK(original.st_mode) or original.st_uid != config["operator_uid"]:
+            raise ExecutionBlocked("unexpected socket path, refusing replacement")
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(2)
+            try:
+                probe.connect(str(path))
+            except ConnectionRefusedError:
+                if not os.path.samestat(original, path.lstat()):
+                    raise ExecutionBlocked("socket changed during liveness check")
+                path.unlink()
+            else:
+                raise ExecutionBlocked("existing broker is live")
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
-        os.chown(path, config['operator_uid'], config['operator_gid'])
+        os.chown(path, config["operator_uid"], config["operator_gid"])
         os.chmod(path, 0o600)
-        listener.listen(8)
+        listener.listen(4 if operators is not None else 8)
         while True:
             connection, _ = listener.accept()
             with connection:
                 try:
                     uid = peer_uid(connection)
-                    if uid != config['operator_uid']:
-                        raise ExecutionBlocked('untrusted broker peer')
-                    result = broker.dispatch(receive_packet(connection), uid)
-                    response = {'ok': True, 'result': result}
+                    if uid != config["operator_uid"]:
+                        raise ExecutionBlocked("untrusted broker peer")
+                    packet = receive_packet(connection)
+                    if operators is not None:
+                        result = _operator_action(operators, packet)
+                    elif packet.get("operation") == "reserve_chat" and isinstance(broker, ProjectBroker):
+                        broker.chat_permit(packet, uid, connection)
+                        continue
+                    else:
+                        result = broker.dispatch(packet, uid)
+                    response = {"ok": True, "result": result}
                 except Exception as exc:
-                    response = {'ok': False, 'blocked': True, 'error': str(exc)}
+                    response = {"ok": False, "blocked": True, "error": str(exc)}
                 try:
-                    connection.sendall(canonical_json(response) + b'\n')
+                    connection.settimeout(10)
+                    connection.sendall(canonical_json(response) + b"\n")
                 except OSError:
-                    pass  # Durable execution ledger survives a lost client.
+                    pass
 
 
-def serve_operator(config: dict, brokers: dict) -> None:
-    path = SOCKET_ROOT / 'operator.sock'
-    if path.exists() or path.is_symlink():
-        if path.is_symlink() or not stat.S_ISSOCK(path.lstat().st_mode) or path.lstat().st_uid != config['operator_uid']:
-            raise ExecutionBlocked('unexpected operator socket path; refusing replacement')
-        probe = socket.socket(socket.AF_UNIX)
-        try:
-            probe.connect(str(path))
-        except ConnectionRefusedError:
-            path.unlink()
-        else:
-            raise ExecutionBlocked('existing operator broker is live')
-        finally:
-            probe.close()
-    with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind(str(path));os.chown(path,config['operator_uid'],config['operator_gid']);os.chmod(path,0o600)
-        listener.listen(4)
-        while True:
-            connection,_ = listener.accept()
-            with connection:
-                try:
-                    if peer_uid(connection) != config['operator_uid']:
-                        raise ExecutionBlocked('untrusted administrative peer')
-                    packet=receive_packet(connection)
-                    broker=brokers.get(packet['project'])
-                    if broker is None:raise ExecutionBlocked('project is excluded or unregistered')
-                    if set(packet)=={'operation','project','intent'} and packet['operation']=='set_intent':
-                        result=broker.operator_intent(packet['intent'])
-                    elif set(packet)=={'operation','project','token'} and packet['operation']=='set_github_token':
-                        result=broker.operator_github_token(packet['token'])
-                    else:raise ExecutionBlocked('unknown operator operation')
-                    response={'ok':True,'result':result}
-                except Exception as exc:
-                    response={'ok':False,'blocked':True,'error':str(exc)}
-                try:connection.sendall(canonical_json(response)+b'\n')
-                except OSError:pass
+def load_brokers(config: dict) -> dict[str, ProjectBroker]:
+    routes = project_routes(config)
+    brokers = {}
+    for row in config["projects"]:
+        broker = ProjectBroker(config, row)
+        key = row["key"]
+        if broker.project != routes[key] or broker.project.key != key:
+            raise ExecutionBlocked("project identity changed before broker startup")
+        brokers[key] = broker
+    return brokers
 
 
 def main() -> None:
@@ -340,7 +395,7 @@ def main() -> None:
         raise ExecutionBlocked('unexpected supervisor socket directory')
     SOCKET_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
     os.chmod(SOCKET_ROOT, 0o755)
-    brokers={project['key']:ProjectBroker(config,project) for project in config['projects']}
+    brokers = load_brokers(config)
     threads = [threading.Thread(target=serve_project, args=(config,project,brokers[project['key']]))
                for project in config['projects']]
     threads.append(threading.Thread(target=serve_operator,args=(config,brokers)))

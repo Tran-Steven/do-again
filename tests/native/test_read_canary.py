@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,7 +15,7 @@ from receipt_fixture import ReceiptSurface
 from do_again.browser import runtime as browser
 from do_again.core import read_canary
 from do_again.core.agent import Agent
-from do_again.core.schema import atomic_json, request_fingerprint
+from do_again.core.schema import OperatorError, atomic_json, request_fingerprint
 from do_again.service import canary_agent, daemon
 
 
@@ -63,7 +64,7 @@ class ReadCanaryTests(unittest.TestCase):
                              (daemon, "check_liveness"), (daemon, "_drain_browser_outbox"),
                              (browser, "_rollover_project_chat"), (browser, "_bootstrap_new_chat"),
                              (browser.cdp, "create_target"), (daemon, "activate_project"),
-                             (daemon, "_start_probe"), (daemon, "ensure_browser_running")):
+                             (daemon, "_start_probe"), (browser, "ensure_browser_running")):
             self.enterContext(patch.object(module, name, side_effect=AssertionError(name)))
         self.args = ["--repo", str(self.repo), "--control-worktree", str(self.control), "--branch", self.layout.branch,
                      "--state-dir", str(self.state), "--policy", str(self.layout.policy_path)]
@@ -110,6 +111,20 @@ class ReadCanaryTests(unittest.TestCase):
         self.assertEqual(rc, expected, output.getvalue())
         return output.getvalue()
 
+    def test_clean_alternate_checkout_cannot_hide_a_dirty_read_fixture(self):
+        other = self.root / "other"
+        other.mkdir()
+        self.init_git(other, "main")
+        (other / read_canary.NAME).write_bytes(read_canary.DATA)
+        git(other, "add", read_canary.NAME)
+        git(other, "commit", "-qm", "other")
+        self.assertEqual(canary_agent.fixture_head(self.repo), self.head)
+        (self.repo / "unexpected").write_text("local edits")
+        with patch.dict(os.environ, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other)):
+            with self.assertRaisesRegex(OperatorError, "exact clean"):
+                canary_agent.fixture_head(self.repo)
+        self.issue.assert_not_called()
+
     def test_exact_remote_claim_terminal_ack_and_reopen_have_one_gesture_total(self):
         self.invoke(0)
         tip = self.tip()
@@ -125,6 +140,15 @@ class ReadCanaryTests(unittest.TestCase):
         self.issue.assert_called_once()
         self.ui.enter.assert_called_once()
         self.ui.notify.assert_not_called()
+
+    def test_shared_publisher_cannot_skip_the_canary_post_push_check(self):
+        with patch.object(canary_agent.CanaryAgent, "_observe_publication",
+                          side_effect=OperatorError("fixture publication unverified")) as verify:
+            self.invoke(2)
+        verify.assert_called_once()
+        self.assertEqual(self.remote_record("claims")["request_id"], self.rid)
+        self.issue.assert_not_called()
+        self.ui.enter.assert_not_called()
 
     def test_changed_terminal_ledger_blocks_publication_until_exact_recovery(self):
         ledger = self.state / "ledger" / (self.rid + ".json")
@@ -185,6 +209,25 @@ class ReadCanaryTests(unittest.TestCase):
         self.invoke(2)
         self.assertFalse(self.ui.messages)
         self.ui.enter.assert_called_once()
+
+    def test_epoch_change_after_notice_reservation_prevents_enter_and_preserves_original_claim(self):
+        original = self.ui.admission.side_effect
+
+        def changed(repo, **kwargs):
+            status = original(repo, **kwargs)
+            if (self.history / "gesture.json").exists():
+                return status | {"epoch": status["epoch"] + 2}
+            return status
+
+        self.ui.admission.side_effect = changed
+        self.invoke(2)
+        saved = (self.history / "gesture.json").read_bytes()
+        self.ui.admission.side_effect = original
+        self.ui.draft = ""
+        self.invoke(2)
+        self.assertEqual((self.history / "gesture.json").read_bytes(), saved)
+        self.ui.enter.assert_not_called()
+        self.issue.assert_called_once()
 
     def test_route_drift_during_persistence_stops_before_enter_and_preserves_uncertainty(self):
         def composer(target, text, **kwargs):

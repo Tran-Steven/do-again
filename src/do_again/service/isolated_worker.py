@@ -15,7 +15,7 @@ import re
 import stat
 
 from ..core.agent import Agent
-from ..core.control import read_journal
+from ..core.control import control_stat, read_journal
 from ..core.schema import OperatorError, atomic_json, request_fingerprint
 from .isolated_cycle import FIXED_TEST_SUITES, IMAGE_RE, TEST_COMMANDS, run_isolated_cycle
 
@@ -91,6 +91,9 @@ def _load_verified_receipt(agent, request_id: str, *, refresh: bool = True) -> d
             or receipt.get("state") not in ("succeeded", "failed", "blocked", "blocked_ambiguous_replay",
                                             "cancelled", "error")):
         raise OperatorError("Git receipt does not match the original isolated request")
+    ledger = agent.state_dir / "ledger" / (request_id + ".json")
+    if control_stat(agent.state_dir, ledger) is not None and agent.matching_receipt_ledger(request, receipt) is None:
+        raise OperatorError("isolated receipt differs from its local execution ledger")
     if receipt["state"] == "succeeded":
         args = request.get("args")
         _verified_patch(agent, receipt, args.get("manifest") if isinstance(args, dict) else None)
@@ -130,14 +133,8 @@ class IsolatedPatchExecutor:
         }
 
 
-def create_isolated_worker(*, repo: Path, control_worktree: Path, state_dir: Path,
-                           branch: str, image: str, remote: str = "origin") -> Agent:
-    """Build patch-only Agent without the disabled unrestricted runtime path.
-
-    Requires an already configured isolated control worktree, deliberately
-    separate from the legacy operator-control branch. No daemon installation,
-    root permissions, browser session, or initial remote branch creation.
-    """
+def _worker_paths(repo: Path, control_worktree: Path, state_dir: Path, branch: str,
+                  remote: str = "origin", *, initialize: bool = False) -> tuple[Path, Path, Path, Path]:
     inputs = [Path(repo), Path(control_worktree), Path(state_dir)]
     # Resolve only AFTER checking the provided final path component. A
     # caller-selected alias must not redirect private worker state.
@@ -162,7 +159,8 @@ def create_isolated_worker(*, repo: Path, control_worktree: Path, state_dir: Pat
         raise OperatorError("worker requires a dedicated non-production control branch")
     if remote != "origin":
         raise OperatorError("experimental worker only accepts origin remote")
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if initialize:
+        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = state_dir.stat()
     if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o077):
         raise OperatorError("worker state must be private to the current user")
@@ -176,12 +174,25 @@ def create_isolated_worker(*, repo: Path, control_worktree: Path, state_dir: Pat
         "request_lock_stale_seconds": 7200,
         "remote_claims": True,
     }
-    if policy_file.exists() or policy_file.is_symlink():
-        if read_journal(policy_file, "isolated policy") != policy:
+    if not initialize or policy_file.exists() or policy_file.is_symlink():
+        if request_fingerprint(read_journal(policy_file, "isolated policy")) != request_fingerprint(policy):
             raise OperatorError("existing isolated-worker policy differs; no overwrite")
     else:
         atomic_json(policy_file, policy)
         os.chmod(policy_file, stat.S_IRUSR | stat.S_IWUSR)
+    return repo, control_worktree, state_dir, policy_file
+
+
+def create_isolated_worker(*, repo: Path, control_worktree: Path, state_dir: Path,
+                           branch: str, image: str, remote: str = "origin") -> Agent:
+    """Build patch-only Agent without the disabled unrestricted runtime path.
+
+    Requires an already configured isolated control worktree, deliberately
+    separate from the legacy operator-control branch. No daemon installation,
+    root permissions, browser session, or initial remote branch creation.
+    """
+    repo, control_worktree, state_dir, policy_file = _worker_paths(
+        repo, control_worktree, state_dir, branch, remote, initialize=True)
     return Agent(
         repo=repo, control_worktree=control_worktree, branch=branch,
         remote=remote, policy_path=policy_file, state_dir=state_dir,

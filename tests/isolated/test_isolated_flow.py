@@ -12,6 +12,7 @@ from receipt_fixture import isolated_sender, offline_pass
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain
 from do_again.core.schema import OperatorError
+from do_again.service import isolated_flow
 from do_again.service.isolated_flow import run_isolated_once
 
 
@@ -64,7 +65,7 @@ class IsolatedFullCycleTests(unittest.TestCase):
         from contextlib import ExitStack
         stack = ExitStack()
         self.addCleanup(stack.close)
-        target = SimpleNamespace(url=chat)
+        target = SimpleNamespace(id="synthetic-tab", url=chat)
         stack.enter_context(patch(
             "do_again.browser.runtime.project_record",
             return_value={"chat_url": chat}))
@@ -117,6 +118,57 @@ class IsolatedFullCycleTests(unittest.TestCase):
                 }),
             }
         return answer
+
+    def test_remote_receipt_replacement_before_reporting_blocks_the_initial_attempt_and_restart(self):
+        task, git, head, before, chat = self.fixture("ReceiptRace")
+        sent, tested = self.browser(chat, self.reply(task, head, before, chat))
+        checked = isolated_flow._load_verified_receipt
+        publisher = task["state_dir"].parent / "publisher"
+
+        def replace_control_receipt(agent, rid, *, refresh=True):
+            receipt = checked(agent, rid, refresh=refresh)
+            if not refresh and not publisher.exists():
+                self.assertEqual(receipt["state"], "succeeded")
+                local = git("-C", str(agent.control_worktree), "rev-parse", "HEAD")
+                git("worktree", "add", "--detach", str(publisher), local)
+                path = publisher / agent.receipt_relative(rid)
+                path.write_text(json.dumps(dict(receipt, state="failed", result=None)))
+                git("-C", str(publisher), "commit", "-qam", "contradict the first result")
+                git("-C", str(publisher), "push", "origin", "HEAD:refs/heads/" + task["branch"])
+            return receipt
+
+        with patch.object(isolated_flow, "_load_verified_receipt", side_effect=replace_control_receipt):
+            with self.assertRaisesRegex(OperatorError, "local execution ledger"):
+                run_isolated_once(**task)
+        with self.assertRaisesRegex(OperatorError, "local execution ledger"):
+            run_isolated_once(**task)
+        self.assertFalse((task["state_dir"] / "receipt-reports").exists())
+        sent.assert_called_once()
+        tested.assert_called_once()
+
+    def test_report_lock_rechecks_the_original_plan_and_typed_worker_policy(self):
+        checked = isolated_flow._load_verified_receipt
+        for mutate in ("plan", "policy"):
+            with self.subTest(mutate=mutate):
+                task, _, head, before, chat = self.fixture("DispatchDrift")
+                sent, tested = self.browser(chat, self.reply(task, head, before, chat))
+
+                def drift(agent, rid, *, refresh=True):
+                    receipt = checked(agent, rid, refresh=refresh)
+                    if not refresh:
+                        if mutate == "policy":
+                            path, change = agent.policy_path, {"schema_version": True}
+                        else:
+                            path = agent.state_dir / "planning-intents" / (rid + ".json")
+                            change = {"task_sha256": "f" * 64}
+                        path.write_text(json.dumps(json.loads(path.read_bytes()) | change))
+                    return receipt
+
+                with patch.object(isolated_flow, "_load_verified_receipt", side_effect=drift):
+                    with self.assertRaisesRegex(OperatorError, "verified plan or receipt changed|policy differs"):
+                        run_isolated_once(**task)
+                sent.assert_called_once()
+                tested.assert_called_once()
 
     def test_busy_before_receipt_gesture_reuses_execution_and_cannot_skip_to_new_goal(self):
         from do_again.browser.errors import BrowserError

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from do_again.core.executor import LocalExecutor
-
 import json
 import subprocess
 import tempfile
@@ -15,6 +13,8 @@ from pathlib import Path
 from do_again.core.agent import Agent
 from do_again.core.control import CONTROL_RECORD_BYTES
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
+
+from . import completed_status
 
 
 def git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -397,7 +397,7 @@ class DistributedClaimTests(unittest.TestCase):
                     remote="origin",
                     policy_path=policy,
                     state_dir=root / f"state-{index}",
-                    executor=LocalExecutor(repo=repo, policy_path=policy, state_dir=root / f"state-{index}"),
+                    executor=Mock(),
                 )
                 for index, control in enumerate(controls)
             ]
@@ -409,7 +409,7 @@ class DistributedClaimTests(unittest.TestCase):
                 with execution_lock:
                     executions.append(1)
                 time.sleep(0.25)
-                return {"result": {"returncode": 0}}
+                return completed_status(_request)
 
             for agent in agents:
                 agent.executor.execute = execute

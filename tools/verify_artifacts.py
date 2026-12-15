@@ -68,6 +68,8 @@ def verify_archive(archive, prefix, expected, *, npm=False):
     with tarfile.open(archive) as contents:
         names = []
         for item in contents.getmembers():
+            if item.name.endswith("/legacy_executor.py") or item.name.startswith(prefix.split("/")[0] + "/tests/"):
+                raise SystemExit("Offline regression fixtures must not ship")
             if item.name.startswith(prefix + "do_again/") and not item.isdir():
                 if not item.isfile():
                     raise SystemExit("Unexpected package entry")
@@ -93,6 +95,8 @@ def main():
     expected = sources(root)
     verify_sealed_source(root, expected)
     with zipfile.ZipFile(wheel) as archive:
+        if any(n.startswith("tests/") or n.endswith("/legacy_executor.py") for n in archive.namelist()):
+            raise SystemExit("Offline regression fixtures must not ship")
         names = [n for n in archive.namelist() if n.startswith("do_again/") and not n.endswith("/")]
         verify_package(expected, names, archive.read)
     verify_archive(sdist, f"do_again-{version}/src/", expected)
@@ -108,6 +112,11 @@ def main():
             scripts = target / ("Scripts" if os.name == "nt" else "bin")
             python = scripts / ("python.exe" if os.name == "nt" else "python")
             run([python, "-m", "pip", "install", artifact], cwd=base, env=env)
+            run([python, "-I", "-B", "-c",
+                 "from unittest import TestCase; from do_again.core.executor import LocalExecutor; "
+                 "from do_again.core.schema import OperatorError; "
+                 "TestCase().assertRaises(OperatorError, LocalExecutor, repo=None, policy_path=None, state_dir=None)"],
+                cwd=base, env=env)
             run([scripts / ("do-again.exe" if os.name == "nt" else "do-again"), "--help"], cwd=base, env=env)
             run([python, "-m", "unittest", "discover", "-s", tests / "chat", "-t", tests], cwd=base, env=env)
         node_target = base / "npm"

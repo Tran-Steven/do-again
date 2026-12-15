@@ -101,6 +101,77 @@ class DedicatedExecutionTests(unittest.TestCase):
             boundary.load_configuration(self.root/'config.json')
 
 
+@unittest.skipUnless(os.name == "posix", "native project routing uses POSIX identities")
+class BrokerRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(boundary, "EXECUTION_ROOT", self.root / "assigned"))
+        self.repos = (self.root / "first", self.root / "second")
+        for repo in self.repos:
+            repo.mkdir()
+
+    def row(self, repo, uid):
+        key = boundary.project_identity(repo)
+        return dict(repo=str(repo), key=key, uid=uid, gid=uid, account=f"_doagain_{uid}",
+                    worktree=str(boundary.EXECUTION_ROOT / key / "worktree"), executables=[sys.executable])
+
+    def test_invalid_project_map_is_rejected_before_creating_any_broker(self):
+        from do_again.supervisor import macos_server
+        first, other = [self.row(repo, uid) for repo, uid in zip(self.repos, (431, 432))]
+        config = dict(operator_uid=501, projects=[first, other])
+        self.assertEqual(list(boundary.project_routes(config)), [first["key"], other["key"]])
+        alias = self.root / "alias"
+        alias.symlink_to(self.repos[1], target_is_directory=True)
+        with patch.object(macos_server, "ProjectBroker") as create:
+            for row in (self.row(self.repos[0], 432), self.row(alias, 432),
+                        dict(other, repo=other["repo"] + "/."), dict(other, key=first["key"]),
+                        dict(other, uid="432"), dict(other, uid=431, gid=431),
+                        dict(other, account=first["account"])):
+                with self.subTest(row=row), self.assertRaises(boundary.ExecutionBlocked):
+                    macos_server.load_brokers(dict(config, projects=[first, row]))
+            create.assert_not_called()
+
+    def test_uncreated_fixture_path_is_eligible_only_for_closed_preparation(self):
+        row = self.row(self.root / "not-created", 432)
+        config = dict(operator_uid=501, projects=[row])
+        self.assertEqual(list(boundary.project_routes(dict(config, production_ready=False))), [row["key"]])
+        for active in (config, dict(config, production_ready=True)):
+            with self.assertRaisesRegex(boundary.ExecutionBlocked, "missing project"):
+                boundary.project_routes(active)
+
+    def test_project_changed_after_load_stops_before_socket_access(self):
+        from do_again.supervisor import macos_server
+        first, other = [self.row(repo, uid) for repo, uid in zip(self.repos, (431, 432))]
+        config = dict(operator_uid=501, projects=[first, other])
+        with patch.object(macos_server, "ProjectBroker",
+                          side_effect=lambda _, row: Mock(project=boundary.project_from_dict(row))):
+            brokers = macos_server.load_brokers(config)
+        with patch.object(macos_server, "SOCKET_ROOT", self.root / "sockets"), \
+                patch.object(macos_server.socket, "socket") as socket_factory:
+            with self.assertRaisesRegex(boundary.ExecutionBlocked, "before socket"):
+                macos_server.serve_project(config, other, brokers[first["key"]])
+            socket_factory.assert_not_called()
+
+    def test_distinct_full_project_keys_cannot_share_a_broker_socket(self):
+        from do_again.supervisor import macos_server
+        keys = {repo: "a"*24 + suffix*40 for repo, suffix in zip(self.repos, ("b", "c"))}
+        with patch.object(boundary, "project_identity", side_effect=keys.__getitem__), \
+                patch.object(macos_server, "ProjectBroker") as create:
+            rows = [self.row(repo, uid) for repo, uid in zip(self.repos, (431, 432))]
+            with self.assertRaisesRegex(boundary.ExecutionBlocked, "socket"):
+                macos_server.load_brokers(dict(operator_uid=501, projects=rows))
+            create.assert_not_called()
+
+    def test_ambiguous_config_fields_are_rejected_before_native_lookup(self):
+        path = self.root / "config.json"
+        path.write_text('{"schema_version":1,"operator_uid":501,"projects":[],"projects":[]}')
+        with patch.object(boundary.sys, "platform", "darwin"), patch.object(boundary.os, "geteuid", return_value=0), \
+                patch.object(boundary, "private_root_file"), patch.object(boundary, "project_routes") as routes:
+            with self.assertRaisesRegex(boundary.ExecutionBlocked, "invalid sealed"):
+                boundary.load_configuration(path)
+            routes.assert_not_called()
+
+
 class BrokerAdmissionTests(unittest.TestCase):
     def test_paused_operator_intent_prevents_process_launch(self):
         from do_again.supervisor.macos_server import ProjectBroker
@@ -141,16 +212,33 @@ class BrokerAdmissionTests(unittest.TestCase):
             def capture(*args,**kwargs):
                 started.set();release.wait(3)
                 return {'returncode':0}
+            packet = dict(operation="execute", request_id="request-123", argv=[sys.executable], cwd=".", timeout=1,
+                          expected_epoch=registry.status(repo)["epoch"], expected_head="a" * 40,
+                          expected_authority={}, request_fingerprint="b" * 64)
             def execute():
-                try:broker.dispatch({'operation':'execute','request_id':'request-123','argv':[sys.executable],'cwd':'.','timeout':1},501)
+                try:broker.dispatch(packet,501)
                 except Exception as exc:errors.append(exc)
-            with patch('do_again.supervisor.macos_server.EXECUTION_ROOT',root),patch('do_again.supervisor.macos_server.os.chown'),patch('do_again.supervisor.macos_server.verify_installation'),patch('do_again.supervisor.macos_server.launch_spec',return_value={}),patch.object(boundary,'MacOSProcesses') as processes,patch('subprocess.Popen'),patch('do_again.supervisor.macos_server.capture',side_effect=capture):
+            with (patch('do_again.supervisor.macos_server.EXECUTION_ROOT', root),
+                  patch('do_again.supervisor.macos_server.os.chown'),
+                  patch('do_again.supervisor.macos_server.verify_installation'),
+                  patch('do_again.supervisor.macos_server.worktree_authority', return_value={"repo_head": "a" * 40}),
+                  patch('do_again.supervisor.macos_server.launch_spec', return_value={}),
+                  patch.object(boundary,'MacOSProcesses') as processes,
+                  patch('subprocess.Popen') as spawn, patch('do_again.supervisor.macos_server.capture', side_effect=capture)):
+                processes.return_value.owned.return_value = {123: "busy"}
+                with self.assertRaisesRegex(boundary.ExecutionBlocked, "unclassified"):
+                    broker.dispatch(packet, 501)
+                self.assertEqual(broker.ledger.pending(broker.project.key), [])
+                spawn.assert_not_called()
                 processes.return_value.owned.return_value={}
                 thread=threading.Thread(target=execute);thread.start()
                 self.assertTrue(started.wait(2))
                 self.assertEqual(broker.operator_intent('paused')['intent'],'paused')
                 self.assertEqual(registry.status(repo)['intent'],'paused')
                 release.set();thread.join(3)
+                self.assertFalse(thread.is_alive())
+                spawn.assert_called_once()
+                self.assertEqual(broker.ledger.pending(broker.project.key), [])
             self.assertFalse(errors)
 
     def test_resume_cannot_bypass_incomplete_production_migration(self):

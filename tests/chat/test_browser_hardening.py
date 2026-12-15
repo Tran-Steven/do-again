@@ -34,6 +34,18 @@ class BrowserHardeningTests(unittest.TestCase):
     def bind(self):
         return browser.register_project(self.repo, remote_url="https://github.com/example/repo.git", control_branch="operator-control", chat_url=self.target.url)
 
+    def test_passive_probe_never_bootstraps_an_empty_home_or_session(self):
+        with (patch.object(browser, "launch_browser") as launch,
+              patch.object(browser, "wait_for_authenticated") as authenticate,
+              patch.object(cdp, "create_target") as create,
+              patch.object(cdp, "targets") as targets):
+            self.assertIsNone(browser.running_port())
+            self.assertFalse((self.root / "home").exists())
+            launch.assert_not_called()
+            authenticate.assert_not_called()
+            create.assert_not_called()
+            targets.assert_not_called()
+
     def test_missing_bound_tab_never_reuses_other_project(self):
         other = cdp.Target("other", "https://chatgpt.com/c/other", "", "ws://127.0.0.1/other")
         with patch.object(cdp, "targets", return_value=[other]):
@@ -42,18 +54,18 @@ class BrowserHardeningTests(unittest.TestCase):
     def test_new_target_auth_is_verified_by_id_even_with_same_root_url(self):
         first = cdp.Target("first", browser.CHATGPT_URL, "", "ws://127.0.0.1/first")
         second = cdp.Target("second", browser.CHATGPT_URL, "", "ws://127.0.0.1/second")
-        with patch.object(cdp, "targets", return_value=[first, second]), patch.object(browser, "_prompt_probe", return_value={"prompt": True}) as probe:
+        with patch.object(cdp, "targets", return_value=[first, second]), patch.object(browser, "page_status", return_value={"prompt": True, "login": False, "challenge": False, "busy": False, "limited": False, "binding_notice": "", "url": second.url}) as probe:
             target, _ = browser.wait_for_authenticated(9223, target=second)
         self.assertEqual(target.id, "second")
         probe.assert_called_once_with(second)
 
     def test_guest_composer_is_not_accepted_as_authenticated(self):
-        with patch.object(cdp, "targets", return_value=[self.target]), patch.object(browser, "_prompt_probe", return_value={"prompt": True, "login": True}), patch.object(browser.time, "sleep"):
+        with patch.object(cdp, "targets", return_value=[self.target]), patch.object(browser, "page_status", return_value={"prompt": True, "login": True}), patch.object(browser.time, "sleep"):
             with self.assertRaises(browser.BrowserAuthRequired):
                 browser.wait_for_authenticated(9223, target=self.target, timeout=0.001)
 
     def test_incomplete_page_load_is_retryable_without_latching_auth_failure(self):
-        with patch.object(cdp, "targets", return_value=[self.target]), patch.object(browser, "_prompt_probe", return_value={"prompt": False, "login": False, "challenge": False}), patch.object(browser.time, "sleep"):
+        with patch.object(cdp, "targets", return_value=[self.target]), patch.object(browser, "page_status", return_value={"prompt": False, "login": False, "challenge": False}), patch.object(browser.time, "sleep"):
             with self.assertRaises(browser.BrowserError) as error:
                 browser.wait_for_authenticated(9223, target=self.target, timeout=0.001)
         self.assertNotIsInstance(error.exception, browser.BrowserAuthRequired)
@@ -69,15 +81,25 @@ class BrowserHardeningTests(unittest.TestCase):
 
     def test_stale_pid_and_unrelated_cdp_are_never_closed(self):
         browser.save_state({"pid": os.getpid(), "port": 9223, "profile_dir": str(browser.browser_paths().profile), "browser_websocket_url": "ws://127.0.0.1:9223/devtools/browser/old"})
-        with patch.object(browser, "_owns_process", return_value=False), patch.object(cdp, "browser_websocket_url", return_value="ws://127.0.0.1:9223/devtools/browser/other"), patch.object(cdp, "close_browser") as close, patch.object(browser.os, "kill") as kill:
-            browser.stop_browser(force=True)
-        close.assert_not_called()
+        saved = browser.load_state()
+        with (patch.object(browser, "_pid_alive", return_value=True), patch.object(cdp, "WebSocket") as connect,
+              patch.object(browser.os, "kill") as kill, patch.object(browser.subprocess, "Popen") as spawn):
+            with self.assertRaises(browser.BrowserError):
+                browser.stop_browser(force=True)
+            with self.assertRaises(browser.BrowserError):
+                browser.launch_browser("headless")
+        self.assertEqual(browser.load_state(), saved)
+        connect.assert_not_called()
+        spawn.assert_not_called()
         kill.assert_not_called()
 
-    def test_reused_pid_without_dedicated_profile_is_not_owned(self):
-        state = {"pid": os.getpid(), "port": 9223, "profile_dir": str(browser.browser_paths().profile)}
-        with patch.object(browser.subprocess, "check_output", return_value="unrelated-process --remote-debugging-port=9223"):
-            self.assertFalse(browser._owns_process(state))
+    def test_missing_launch_result_blocks_second_spawn(self):
+        browser.save_state({"pid": None, "launching": True, "instance": "a" * 32, "port": 9223})
+        with patch.object(browser.subprocess, "Popen") as spawn:
+            with self.assertRaises(browser.BrowserError):
+                browser.ensure_browser_running(verify_auth=False)
+        spawn.assert_not_called()
+        self.assertTrue(browser.load_state()["launching"])
 
     def test_browser_startup_failure_terminates_spawned_process(self):
         process = Mock(pid=123, returncode=None)
@@ -199,7 +221,7 @@ class BrowserHardeningTests(unittest.TestCase):
         browser.save_config(config)
         with patch.object(browser, "discover_browser", return_value=self.root / "chrome"), patch.object(browser, "ensure_browser_running", return_value={"mode": "headless"}), patch.object(browser, "browser_self_test", side_effect=browser.BrowserError("network timeout")), patch.object(browser, "launch_browser") as launch:
             with self.assertRaises(browser.BrowserError):
-                browser.setup_browser()
+                browser.setup_browser(run_iteration_test=True)
         launch.assert_not_called()
 
     def test_assistant_text_strips_chatgpt_presentation_prefix(self):
@@ -215,6 +237,59 @@ class BrowserHardeningTests(unittest.TestCase):
             with self.assertRaises(browser.BrowserError):
                 browser.send_message(self.target, "message")
         insert.assert_not_called()
+
+    def test_lost_open_preserves_one_attempt_across_setup_and_process_exit(self):
+        for bound in (False, True):
+            for error in (SystemExit, cdp.CdpError):
+                repo = self.repo / f"{bound}-{error.__name__}"
+                repo.mkdir()
+                args = dict(remote_url="example", control_branch="control")
+                if bound:
+                    browser.register_project(repo, chat_url=self.target.url, **args)
+                with (
+                    self.subTest(bound=bound, error=error),
+                    patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+                    patch.object(browser, "_find_chatgpt_target", return_value=None) as find,
+                    patch.object(cdp, "create_target", side_effect=error("lost")) as create,
+                    patch.object(browser, "wait_for_authenticated", return_value=(self.target, {})),
+                    patch.object(browser, "send_message") as send,
+                ):
+                    with self.assertRaises(SystemExit if error is SystemExit else browser.BrowserSubmissionUncertain):
+                        browser.ensure_project_chat(repo, **args)
+                    for _ in range(2):
+                        with self.assertRaises(browser.BrowserSubmissionUncertain):
+                            browser.ensure_project_chat(repo, **args)
+                    if bound:
+                        find.return_value = self.target
+                        self.assertEqual(browser.ensure_project_chat(repo, **args)["chat_url"], self.target.url)
+                    create.assert_called_once()
+                    send.assert_not_called()
+
+    def test_verified_bound_open_can_be_repeated_after_a_later_browser_shutdown(self):
+        record = self.bind()
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+            patch.object(browser, "_find_chatgpt_target", return_value=None),
+            patch.object(cdp, "create_target", return_value=self.target) as create,
+            patch.object(browser, "wait_for_authenticated", return_value=(self.target, {})),
+            patch.object(browser, "send_message") as send,
+        ):
+            for _ in range(2):
+                browser.ensure_project_chat(self.repo, remote_url=record["remote_url"], control_branch=record["control_branch"])
+            self.assertEqual(create.call_count, 2)
+            send.assert_not_called()
+
+    def test_unconfirmed_close_after_failed_probe_blocks_another_open(self):
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+            patch.object(cdp, "create_target", return_value=self.target) as create,
+            patch.object(browser, "wait_for_authenticated", side_effect=browser.BrowserError("probe")),
+            patch.object(cdp, "close_target", return_value=False),
+        ):
+            for _ in range(2):
+                with self.assertRaises(browser.BrowserSubmissionUncertain):
+                    browser.ensure_project_chat(self.repo, remote_url="example", control_branch="control")
+            create.assert_called_once()
 
     def test_ambiguous_or_rejected_bootstrap_never_creates_another_chat(self):
         new = cdp.Target("fresh", browser.CHATGPT_URL, "", "offline")
@@ -333,7 +408,7 @@ class BrowserHardeningTests(unittest.TestCase):
         url = "https://chatgpt.com/c/continued"
         pin = dict(surface="Chat", model="GPT-6.2", effort="High")
         (self.repo / "do-again-chat-route.json").write_text(json.dumps(pin))
-        before = dict(url=home.url, users=0, empty=True, focused=True, busy=False,
+        before = dict(url=home.url, users=0, empty=True, focused=True, busy=False, submit_blocked=False,
                       matching_users=0, surfaces=["Chat"], controls=["GPT-6.2 High"])
         ready = dict(before, empty=False, matches=True)
         accepted = dict(before, users=1, accepted=True, url=url, matching_users=1, last_user_id="user-1")
@@ -358,7 +433,7 @@ class BrowserHardeningTests(unittest.TestCase):
             patch.object(browser, "_context_limit_warning", return_value=""),
             patch.object(browser.time, "sleep"),
             patch.object(cdp, "create_target", return_value=home) as create,
-            patch.object(cdp, "evaluate", side_effect=[before, ready, ready, accepted, reply, reply]),
+            patch.object(cdp, "evaluate", side_effect=[before, ready, ready, ready, accepted, reply, reply]),
             patch.object(cdp, "insert_text"),
             patch.object(cdp, "press_enter", side_effect=at_enter) as enter,
         ):
@@ -396,7 +471,7 @@ class BrowserHardeningTests(unittest.TestCase):
             patch.object(browser, "wait_for_authenticated", return_value=(home, {})),
             patch.object(browser, "queue_verified_archives"),
             patch.object(browser, "process_archive_queue", return_value={"items": []}),
-            patch.object(cdp, "close_target"),
+            patch.object(cdp, "close_target", return_value=True),
             patch.object(browser, "send_message", side_effect=transition_sender("DO_AGAIN_PROJECT_READY")) as send,
         ):
             record = browser.ensure_project_chat(self.repo, remote_url="example", control_branch="control")
@@ -487,7 +562,7 @@ class BrowserHardeningTests(unittest.TestCase):
     def test_missing_chat_does_not_drop_durable_receipt(self):
         state = self.root / "state"
         path = daemon._queue_receipt(state, terminal("req-missing", state))
-        with patch.object(daemon, "ensure_browser_running"), patch.object(daemon.admission, "require_active"):
+        with patch.object(browser, "ensure_browser_running", side_effect=AssertionError), patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}):
             with self.assertRaises(browser.BrowserError):
                 daemon._drain_browser_outbox(self.repo, state)
         self.assertTrue(path.exists())
@@ -547,15 +622,6 @@ class BrowserHardeningTests(unittest.TestCase):
         surface.enter.assert_called_once()
         self.assertGreaterEqual(surface.answers.call_count, 2)
         self.assertEqual(daemon._pending_outbox(state), [])
-
-    def test_daemon_executes_local_agent_when_browser_requires_auth(self):
-        args = ["--repo", str(self.repo), "--control-worktree", str(self.root / "control"), "--policy", str(self.root / "policy.json"), "--state-dir", str(self.root / "state"), "--once"]
-        with patch("do_again.supervisor.admission.require_active", return_value={"operator_intent":"active"}), patch.object(daemon, "runtime_layout", return_value=Mock(browser_enabled=True)), patch.object(daemon, "Agent") as agent, patch.object(daemon, "activate_project"), patch.object(daemon, "deactivate_project"), patch.object(daemon, "stop_if_unused"), patch.object(daemon, "ensure_browser_running", side_effect=browser.BrowserAuthRequired("expired")), patch.object(daemon.signal, "signal"):
-            agent.return_value.run.return_value = 0
-            self.assertEqual(daemon.main(args), 0)
-        agent.return_value.run.assert_called_once_with(once=True)
-        state = json.loads((self.root / "state/browser_status.json").read_text())
-        self.assertEqual(state["state"], "auth_required")
 
     def test_context_limit_before_dispatch_rolls_over_once(self):
         self.bind()
@@ -943,6 +1009,32 @@ class BrowserHardeningTests(unittest.TestCase):
         self.assertFalse(candidate["eligible"])
         self.assertEqual(candidate["reason"], "needs_content_verification")
 
+    def test_inspecting_an_empty_project_creates_no_browser_state(self):
+        self.assertEqual(browser.chat_cleanup_inventory(self.repo)["candidates"], [])
+        self.assertEqual(browser.archive_queue_status(self.repo)["items"], [])
+        self.assertFalse(browser.browser_paths().root.exists())
+
+    def test_lost_archive_tab_opening_cannot_repeat_on_queue_reentry(self):
+        self.bind()
+        for expected, failure in (("opening", SystemExit("crash")), ("opening_uncertain", cdp.CdpError("lost"))):
+            tab = self.archive_tab(expected)
+            scope = dict(candidate_ids=[tab.id])
+            browser.queue_verified_archives(self.repo, apply=True, **scope)
+            with (
+                patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+                patch.object(cdp, "create_target", side_effect=failure) as create,
+                patch.object(browser, "_archive_chat_via_ui") as archive,
+            ):
+                if isinstance(failure, SystemExit):
+                    with self.assertRaises(SystemExit):
+                        browser.process_archive_queue(self.repo, **scope)
+                for _ in range(2):
+                    browser.queue_verified_archives(self.repo, apply=True, **scope)
+                    item = browser.process_archive_queue(self.repo, **scope)["items"][-1]
+                    self.assertEqual((item["state"], item["attempts"]), (expected, 1))
+                create.assert_called_once()
+                archive.assert_not_called()
+
     def test_cleanup_dry_run_never_writes_queue(self):
         self.bind()
         old = "https://chatgpt.com/c/old-owned"
@@ -1115,7 +1207,7 @@ class BrowserHardeningTests(unittest.TestCase):
         ):
             queue = browser.process_archive_queue(self.repo)
         self.assertEqual({row["chat_id"]: row["state"] for row in queue["items"]},
-                         {first.id: "blocked_changed", second.id: "retry"})
+                         {first.id: "blocked_changed", second.id: "opening_uncertain"})
         create.assert_called_once_with(1, second.url, background=True)
         close.assert_not_called()
         archive.assert_not_called()
@@ -1166,7 +1258,7 @@ class BrowserHardeningTests(unittest.TestCase):
             cdp, "create_target", return_value=target
         ), patch.object(browser, "wait_for_authenticated", return_value=(target, {})), patch.object(
             browser, "_archive_chat_via_ui", side_effect=browser.BrowserError("ui changed")
-        ), patch.object(cdp, "close_target"):
+        ), patch.object(cdp, "close_target", return_value=True):
             failed = browser.process_archive_queue(self.repo)
         self.assertEqual(failed["items"][0]["state"], "retry")
         self.assertEqual(failed["items"][0]["attempts"], 1)
@@ -1189,6 +1281,198 @@ class BrowserHardeningTests(unittest.TestCase):
         self.assertEqual(again["items"][0]["state"], "archived")
         create.assert_not_called()
 
+
+
+class BrowserOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory(prefix="browser with spaces "))
+        self.enterContext(patch.dict(os.environ, DO_AGAIN_HOME=home))
+        self.enterContext(patch.dict(browser._browser_children, clear=True))
+        self.alive = self.enterContext(patch.object(browser, "_pid_alive", return_value=True))
+        self.free = self.enterContext(patch.object(browser, "_port_free", return_value=True))
+        self.spawn = self.enterContext(patch.object(browser.subprocess, "Popen"))
+        self.endpoint = "ws://127.0.0.1:9223/devtools/browser/test"
+        self.discover = self.enterContext(patch.object(cdp, "browser_websocket_url", return_value=self.endpoint))
+        self.ws = Mock(deadline=float("inf"))
+        self.connect = self.enterContext(patch.object(cdp, "WebSocket", return_value=self.ws))
+        self.state = dict(pid=123, port=9223, instance="a" * 32, browser_websocket_url=self.endpoint,
+                          profile_dir=str(browser.browser_paths().profile))
+        self.args = ["--user-data-dir=" + self.state["profile_dir"], "--remote-debugging-port=9223",
+                     "--remote-debugging-address=127.0.0.1", "--do-again-instance=" + self.state["instance"]]
+        self.rows = [{"type": "browser", "id": 123}]
+        self.methods = []
+        self.ws.recv_text.side_effect = self.respond
+
+    def respond(self):
+        request = json.loads(self.ws.send_text.call_args.args[0])
+        method = request["method"]
+        self.methods.append(method)
+        if method == "Browser.close":
+            self.assertTrue(browser.load_state()["stopping_utc"])
+            self.alive.return_value = False
+        result = {"SystemInfo.getProcessInfo": {"processInfo": self.rows},
+                  "Browser.getBrowserCommandLine": {"arguments": self.args}, "Browser.close": {}}[method]
+        return json.dumps({"id": request["id"], "result": result})
+
+    def dedicated(self):
+        base = Path(os.environ["DO_AGAIN_HOME"]).resolve()
+        binary = base / "test browser.exe"
+        binary.touch(mode=0o700)
+        self.enterContext(patch.object(browser, "browser_paths", side_effect=AssertionError("generic runtime")))
+        self.enterContext(patch.object(browser, "_select_port", side_effect=AssertionError("port fallback")))
+        self.enterContext(patch.object(browser, "_wait_endpoint"))
+
+        def spawn(argv, **kwargs):
+            self.args = argv
+            child = Mock(pid=123)
+            child.poll.return_value = None
+            return child
+
+        self.spawn.side_effect = spawn
+        return dict(root=base / "proof", profile=base / "dedicated profile", binary=binary, port=9223)
+
+    def test_dedicated_observation_never_initializes_and_setup_never_redirects(self):
+        options = self.dedicated()
+        root, profile = options["root"], options["profile"]
+        url = "https://chatgpt.com/c/fixture"
+        for invalid in (None, "", browser.CHATGPT_URL, url + "?x", url + "#x", url + "/",
+                        url.replace("/c/", "/g/test/c/"), url.replace("fixture", "local-test")):
+            with self.assertRaises(browser.BrowserError):
+                browser.dedicated_browser(**options, initial_url=invalid)
+        self.free.return_value = False
+        with self.assertRaises(browser.BrowserError):
+            browser.dedicated_browser(**options, initial_url=url)
+        self.spawn.assert_not_called()
+        self.connect.assert_not_called()
+        self.assertFalse(root.exists())
+        self.assertFalse(profile.exists())
+        self.free.return_value = True
+        self.assertEqual(browser.dedicated_browser(**options, initial_url=url), 123)
+        self.assertIn("--user-data-dir=" + str(profile), self.args)
+        self.assertEqual(self.args[-1], url)
+        self.assertEqual(self.args[0], str(options["binary"]))
+        self.assertNotIn("fixture", (root / "state.json").read_text())
+        self.free.return_value = False
+        with (patch.object(browser, "_file_lock", side_effect=AssertionError("lock during probe")),
+              patch.object(browser, "_atomic_json", side_effect=AssertionError("unexpected publication"))):
+            self.assertEqual(browser.dedicated_browser(**options), 123)
+            self.assertEqual(browser.dedicated_browser(**options, initial_url=url + "-second"), 123)
+        self.spawn.assert_called_once()
+        self.assertNotIn("Browser.close", self.methods)
+        self.assertFalse((root / "config.json").exists())
+        self.assertFalse((root.parent / "browser").exists())
+
+    def test_dedicated_probe_rejects_changed_binary_root_and_unsettled_state_without_restart(self):
+        options = self.dedicated()
+        root, profile = options["root"], options["profile"]
+        url = "https://chatgpt.com/c/fixture"
+        profile.mkdir(mode=0o700)
+        marker = profile / "SingletonLock"
+        marker.touch()
+        with self.assertRaises(browser.BrowserError):
+            browser.dedicated_browser(**options, initial_url=url)
+        self.spawn.assert_not_called()
+        marker.unlink()
+        self.assertEqual(browser.dedicated_browser(**options, initial_url=url), 123)
+        state = browser._read_json(root / "state.json")
+        self.args[0] += "-other"
+        with self.assertRaises(browser.BrowserError):
+            browser.dedicated_browser(**options)
+        self.args[0] = str(options["binary"])
+        for field in ("stopping_utc", "launching"):
+            held = {**state, field: True}
+            browser._atomic_json(root / "state.json", held)
+            with self.assertRaises(browser.BrowserError):
+                browser.dedicated_browser(**options, initial_url=url)
+            self.assertEqual(browser._read_json(root / "state.json"), held)
+        root.rename(root.with_name("former"))
+        root.mkdir(mode=0o700)
+        browser._atomic_json(root / "state.json", state)
+        for initial in (None, url):
+            with self.assertRaises(browser.BrowserError) as error:
+                browser.dedicated_browser(**options, initial_url=initial)
+            self.assertNotIn(str(profile), str(error.exception))
+            self.assertNotIn(url, str(error.exception))
+        self.spawn.assert_called_once()
+        self.assertNotIn("Browser.close", self.methods)
+
+    def test_exact_pid_profile_port_address_and_instance_are_all_required(self):
+        browser.save_state(self.state)
+        valid = self.args
+        for index, suffix in enumerate(["-copy", "0", "0", "b"]):
+            with self.subTest(index=index):
+                self.args = valid.copy()
+                self.args[index] += suffix
+                with self.assertRaises(browser.BrowserError):
+                    browser.stop_browser(force=True)
+        self.args = [*valid, "--remote-debugging-port=9000"]
+        self.assertFalse(browser._owns_endpoint(self.state))
+        self.args = valid
+        self.rows.append({"type": "browser", "id": 124})
+        self.assertFalse(browser._owns_endpoint(self.state))
+        self.rows.pop(0)
+        self.assertFalse(browser._owns_endpoint(self.state))
+        self.assertNotIn("Browser.close", self.methods)
+        self.assertEqual(browser.load_state(), self.state)
+
+    def test_endpoint_change_during_proof_preserves_state_without_closing(self):
+        browser.save_state(self.state)
+        self.discover.side_effect = [self.endpoint, self.endpoint + "-new"]
+        with self.assertRaises(browser.BrowserError):
+            browser.stop_browser(force=True)
+        self.assertEqual(self.methods, ["SystemInfo.getProcessInfo", "Browser.getBrowserCommandLine"])
+        self.assertEqual(browser.load_state(), self.state)
+        self.ws.close.assert_called_once()
+
+    def test_launch_records_claim_then_reuses_and_stops_on_one_verified_connection(self):
+        child = Mock(pid=123)
+        child.poll.return_value = None
+        child.wait.side_effect = [browser.subprocess.TimeoutExpired("browser", 0), 0]
+
+        def spawn(argv, **kwargs):
+            self.args = argv
+            claim = browser.load_state()
+            self.assertTrue(claim["launching"])
+            self.assertIsNone(claim["pid"])
+            self.assertIn("--enable-automation", argv)
+            self.assertIn("--do-again-instance=" + claim["instance"], argv)
+            return child
+
+        self.spawn.side_effect = spawn
+        with (patch.object(browser, "discover_browser", return_value=Path("browser")),
+              patch.object(browser, "_wait_endpoint")):
+            state = browser.launch_browser("headless")
+            self.assertEqual(browser.launch_browser("headless"), state)
+        self.spawn.assert_called_once()
+        self.connect.reset_mock()
+        self.methods.clear()
+        browser.stop_browser(force=True)
+        self.connect.assert_called_once_with(self.endpoint, timeout=5.0)
+        self.assertEqual(self.methods, ["SystemInfo.getProcessInfo", "Browser.getBrowserCommandLine", "Browser.close"])
+        self.assertIsNone(browser.load_state()["pid"])
+        self.assertFalse(browser._browser_children)
+
+    def test_unconfirmed_exit_holds_until_both_process_and_listener_are_gone(self):
+        browser.save_state(self.state)
+        self.free.return_value = False
+        with (patch.object(browser, "time") as clock,
+              patch.object(socket, "create_connection", side_effect=TimeoutError)):
+            clock.monotonic.side_effect = [0, 14]
+            with self.assertRaises(browser.BrowserError):
+                browser.stop_browser(force=True)
+            pending = browser.load_state()
+            self.assertEqual(pending["pid"], self.state["pid"])
+            self.assertEqual(pending["browser_websocket_url"], self.endpoint)
+            self.assertNotIn("stopped_utc", pending)
+            with self.assertRaises(browser.BrowserError):
+                browser.stop_browser(force=True)
+            with self.assertRaises(browser.BrowserError):
+                browser.launch_browser("headless")
+        self.spawn.assert_not_called()
+        self.free.return_value = True
+        browser.stop_browser()
+        self.assertEqual(self.methods.count("Browser.close"), 1)
+        self.assertTrue(browser.load_state()["stopped_utc"])
 
 
 if __name__ == "__main__":

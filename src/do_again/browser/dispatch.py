@@ -1,16 +1,14 @@
 """Fail closed on an ambiguous project destination, draft, or required UI selection."""
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 from urllib.parse import urlsplit
 
-from ..core.schema import unique_object
+from ..core.control import git_blob_id, git_environment, read_record_bytes
+from ..core.schema import OperatorError, unique_object
 from .errors import BrowserError
 
 
@@ -62,6 +60,19 @@ def valid_turn_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch("[A-Za-z0-9_-]{1,160}", value) is not None
 
 
+def verified_dispatch(proof: dict, required: dict | None, prompt_sha256: str) -> bool:
+    if not verified_chat_route(proof, required):
+        return False
+    prior = proof.get("prior_user_turns")
+    assistants = proof.get("prior_assistant_turns")
+    predecessor = proof.get("prior_user_id")
+    return (type(prior) is int and prior >= 0 and type(assistants) is int and assistants >= 0
+            and valid_turn_id(proof.get("target_id"))
+            and (valid_turn_id(predecessor) if prior else predecessor is None)
+            and type(proof.get("prior_matches")) is int and proof["prior_matches"] == 0
+            and proof.get("prompt_sha256") == prompt_sha256)
+
+
 def reply_turn(answer: dict, proof: dict) -> tuple[str, str]:
     """Bind one complete answer to the exact user turn and its predecessor."""
     prior, assistants = proof.get("prior_user_turns"), proof.get("prior_assistant_turns")
@@ -82,12 +93,13 @@ def reply_turn(answer: dict, proof: dict) -> tuple[str, str]:
     return user, assistant
 
 
-def _committed_pin(path: Path) -> str | None:
-    repo = path.parent
+def _committed_inputs(repo: Path, names: tuple, revision="HEAD") -> dict:
+    if revision != "HEAD" and not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision):
+        raise BrowserError("invalid policy revision")
     try:
         (repo / ".git").lstat()
     except FileNotFoundError:
-        return None
+        return {}
     except OSError as exc:
         raise BrowserError("unavailable project Git metadata") from exc
 
@@ -95,62 +107,70 @@ def _committed_pin(path: Path) -> str | None:
         return subprocess.run(
             ["git", "--no-lazy-fetch", "--no-replace-objects", "-C", str(repo), *args],
             capture_output=True, timeout=5,
-            env={k: v for k, v in os.environ.items() if k not in {
-                "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE",
-            }},
+            env=git_environment(),
         )
 
     try:
-        entry = inspect("ls-tree", "-z", "HEAD", "--", path.name)
+        entry = inspect("ls-tree", "-z", revision, "--", *names)
         if entry.returncode:
-            if (inspect("rev-parse", "--quiet", "--verify", "HEAD").returncode == 1
+            if (revision == "HEAD" and inspect("rev-parse", "--quiet", "--verify", "HEAD").returncode == 1
                     and inspect("symbolic-ref", "--quiet", "HEAD").returncode == 0):
-                return None
+                return {}
             raise BrowserError("unavailable committed project Chat route")
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BrowserError("cannot verify committed project Chat route") from exc
-    if not entry.stdout:
-        return None
-    match = re.fullmatch(rb"100(?:644|755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t" + re.escape(path.name.encode())
-                         + rb"\0", entry.stdout)
-    if not match:
-        raise BrowserError("unsafe committed project Chat route")
-    return match[1].decode()
+    objects = {}
+    for row in entry.stdout.split(b"\0"):
+        if not row:
+            continue
+        match = re.fullmatch(rb"100(?:644|755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t([a-z0-9.-]+)", row)
+        if not match or match[2].decode() not in names or match[2].decode() in objects:
+            raise BrowserError("unsafe committed project profile")
+        objects[match[2].decode()] = match[1].decode()
+    return objects
+
+
+def _profile_input(path: Path, pin, limit: int) -> bytes:
+    raw = read_record_bytes(path, limit=limit)
+    if pin and git_blob_id(raw, pin) != pin:
+        raise BrowserError("committed project profile was changed")
+    return raw
+
+
+def _route(path: Path, pin) -> dict:
+    policy = json.loads(_profile_input(path, pin, 1024), object_pairs_hook=unique_object)
+    if not _qualified_route(policy):
+        raise BrowserError("invalid project Chat route pin")
+    return policy
 
 
 def project_route(repo: Path) -> dict | None:
     """A pin can restrict a send. It never enables service, browser or execution access."""
     path = Path(repo) / "do-again-chat-route.json"
-    committed = _committed_pin(path)
+    pin = _committed_inputs(path.parent, (path.name,)).get(path.name)
     try:
-        original = path.lstat()
+        return _route(path, pin)
     except FileNotFoundError:
-        if committed:
-            raise BrowserError("committed project Chat route pin was removed")
+        if pin:
+            raise BrowserError("committed project Chat route pin was removed") from None
         return None
-    except OSError as exc:
-        raise BrowserError("unavailable project Chat route pin") from exc
-    if not stat.S_ISREG(original.st_mode) or not 0 < original.st_size <= 1024:
-        raise BrowserError("unsafe project Chat route pin")
-    try:
-        with path.open("rb") as stream:
-            opened = os.fstat(stream.fileno())
-            raw = stream.read(1025)
-            after = path.lstat()
-        if (not os.path.samestat(original, opened) or not os.path.samestat(opened, after)
-                or original.st_mtime_ns != after.st_mtime_ns or len(raw) != original.st_size):
-            raise BrowserError("project Chat route pin changed while reading")
-        if committed:
-            digest = hashlib.sha1 if len(committed) == 40 else hashlib.sha256
-            if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != committed:
-                raise BrowserError("committed project Chat route pin was changed")
-        policy = json.loads(raw, object_pairs_hook=unique_object)
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError, RecursionError, OperatorError) as exc:
         raise BrowserError("unreadable project Chat route pin") from exc
-    if not _qualified_route(policy):
-        raise BrowserError("invalid project Chat route pin")
-    return policy
+
+
+def embedded_profile(repo: Path, source: str, *, current: str | None = None) -> tuple[dict, dict]:
+    """Resolve identical policy at approval, current authority, checkout HEAD and local paths."""
+    from ..core.control import parse_project_settings
+    names = ("do-again.toml", "do-again-chat-route.json")
+    pins = _committed_inputs(repo, names, source)
+    if (set(pins) != set(names) or pins != _committed_inputs(repo, names)
+            or current is not None and current != source and (
+                current == "HEAD" or pins != _committed_inputs(repo, names, current))):
+        raise BrowserError("embedded policy inputs are uncommitted or stale")
+    settings = parse_project_settings(_profile_input(repo / names[0], pins[names[0]], 16384))
+    if settings["browser"] or settings.get("embedded_chat") is not True:
+        raise BrowserError("project does not select embedded Chat exclusively")
+    return _route(repo / names[1], pins[names[1]]), pins
 
 
 def observe_route(state: dict, required: dict | None) -> dict:

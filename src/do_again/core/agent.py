@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
 import re
-import signal
 import shutil
 import socket
 import stat
@@ -19,8 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ..platforms.process import pid_alive
-from .broker_executor import BrokerExecutor
+from ..platforms import pid_alive
+from .broker_executor import BrokerExecutor, BrokerOutcomeUnknown, execution_policy, execution_state
 from .control import (
     CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head, control_git,
     control_records_at, control_stat, decode_record, file_stamp, push_control, read_journal, read_record_bytes,
@@ -72,18 +70,23 @@ class Agent:
         self.control_worktree = control_worktree.resolve()
         self.branch = branch
         self.remote = remote
-        self._sync_lock = threading.Lock()
+        self._sync_lock = threading.RLock()
         self._synced_head: str | None = None
         self._request_times: dict[Path, tuple[tuple, datetime]] = {}
         self.receipt_callback = receipt_callback
-        self.policy_path = policy_path.resolve()
+        self.policy_path = policy_path.absolute()
         self.state_dir = state_dir.resolve()
-        self.policy = read_json(self.policy_path)
         self.executor = executor if executor is not None else BrokerExecutor(
             repo=self.repo,
             policy_path=self.policy_path,
             state_dir=self.state_dir,
         )
+        if isinstance(self.executor, BrokerExecutor):
+            if self.executor.repo != self.repo or self.executor.policy_path != self.policy_path:
+                raise OperatorError("agent and broker require the same project and policy")
+            self.policy = self.executor.policy
+        else:
+            self.policy = execution_policy(self.policy_path)
         requests = Path("automation/do_again/requests")
         self.requests_dir = self.control_worktree / requests
         self._configured_requests = control_worktree.absolute() / requests
@@ -445,11 +448,14 @@ class Agent:
         self._check_publication(base, relative, value)
         if target.parent == self.claims_dir and not self._claimable(target.stem, value["request_fingerprint"]):
             return False
-        push_control(self.control_worktree, self.remote, self.branch, base, commit,
-                     record=(relative, raw), git=self.git, timeout=90)
-        observed = self._observe_publication(base, commit, relative)
-        if observed == commit:
-            return True
+        with self._sync_lock:
+            self._synced_head = None
+            push_control(self.control_worktree, self.remote, self.branch, base, commit,
+                         record=(relative, raw), git=self.git, timeout=90)
+            observed = self._observe_publication(base, commit, relative)
+            if observed == commit:
+                self._synced_head = commit
+                return True
         if target.parent == self.receipts_dir and observed != base:
             _, saved = self._receipt_pair(observed, target.stem)
             if request_fingerprint(saved) == request_fingerprint(value):
@@ -903,27 +909,9 @@ class Agent:
             payload["operator_progress"] = continuation
         return payload
 
-    def result_succeeded(self, payload: dict[str, Any]) -> bool:
-        result = payload.get("result")
-        if payload.get("operation") == "git_publication_reconcile":
-            return (isinstance(result, dict)
-                    and result.get("state") == "succeeded"
-                    and result.get("returncode") == 0
-                    and result.get("reconciled_read_only") is True)
-        if not isinstance(result, dict):
-            return True
-        if "returncode" in result:
-            return result.get("returncode") == 0 and not result.get("timed_out")
-        if "retarget" in result:
-            retarget = result.get("retarget")
-            build = result.get("build")
-            return (
-                isinstance(build, dict)
-                and build.get("returncode") == 0
-                and isinstance(retarget, dict)
-                and retarget.get("returncode") == 0
-            )
-        return True
+    @staticmethod
+    def result_succeeded(payload: dict[str, Any]) -> bool:
+        return execution_state(payload) == "succeeded"
 
     def publish_receipt(self, receipt: dict[str, Any]) -> None:
         request_id = str(receipt["request_id"])
@@ -973,23 +961,6 @@ class Agent:
                     "recorded_at_utc": utc_now().isoformat(),
                 },
             )
-
-    def schedule_self_restart(self) -> None:
-        label = str(
-            self.policy.get("agent_launchd_label", "io.github.tran-steven.do-again")
-        ).strip()
-        prefixes = tuple(str(value) for value in self.policy.get("launchctl_label_prefixes", []))
-        if not prefixes or not label.startswith(prefixes):
-            raise OperatorError("agent launchd label is not approved")
-        target = f"gui/{os.getuid()}/{label}"
-        subprocess.Popen(
-            ["/bin/launchctl", "kickstart", "-k", target],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
 
     def process_path(self, path: Path, *, expected_fingerprint: str | None = None) -> bool:
         if path.parent != self.requests_dir and path.absolute().parent == self._configured_requests:
@@ -1147,13 +1118,21 @@ class Agent:
                     receipt = self._cancelled_receipt(raw, started_at)
                 else:
                     payload = self.executor.execute(raw)
-                    receipt_state = "succeeded" if self.result_succeeded(payload) else "failed"
+                    receipt_state = execution_state(payload, raw, fingerprint)
                     receipt = self.make_receipt(
                         request=raw,
                         state=receipt_state,
                         started_at=started_at,
                         result=payload,
                     )
+            except BrokerOutcomeUnknown as exc:
+                receipt = self.make_receipt(
+                    request=raw,
+                    state="blocked_ambiguous_replay",
+                    started_at=started_at,
+                    result=exc.observed,
+                    error=str(exc),
+                )
             except OperatorError as exc:
                 receipt = self.make_receipt(
                     request=raw,
@@ -1188,14 +1167,6 @@ class Agent:
                 )
             except Exception:
                 pass
-            payload_result = receipt.get("result")
-            if (
-                receipt.get("state") == "succeeded"
-                and isinstance(payload_result, dict)
-                and isinstance(payload_result.get("result"), dict)
-                and payload_result["result"].get("restart_after_receipt") is True
-            ):
-                self.schedule_self_restart()
             return True
         finally:
             self.release_request_lock(request_id)
@@ -1241,6 +1212,12 @@ class Agent:
         values.sort()
         return [path for _, _, path in values]
 
+    def _wait_for_poll(self, seconds: float) -> None:
+        while seconds > 0 and not self.stop_requested:
+            pause = min(3.0, seconds)
+            time.sleep(pause)
+            seconds -= pause
+
     def run(self, once: bool = False, *, only_request: tuple[str, str] | None = None) -> int:
         if only_request is not None and (
             not once or not REQUEST_ID_RE.fullmatch(only_request[0]) or not only_request[1]
@@ -1255,6 +1232,7 @@ class Agent:
             self.publish_status("ready")
         except Exception as exc:
             print(f"do-again initial status publish failed: {exc}", file=sys.stderr, flush=True)
+        retry = 0.0
         while not self.stop_requested:
             try:
                 if only_request is not None or self._isolated():
@@ -1274,13 +1252,17 @@ class Agent:
                         did_work = True
                 if once:
                     return 0
+                retry = 0.0
                 if not did_work:
-                    time.sleep(self.poll_seconds)
+                    self._wait_for_poll(self.poll_seconds)
             except Exception as exc:
+                with self._sync_lock:
+                    self._synced_head = None
                 print(f"do-again loop error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 if once:
                     return 1
-                time.sleep(max(3.0, self.poll_seconds))
+                retry = min(max(60.0, self.poll_seconds), max(3.0, self.poll_seconds, retry * 2))
+                self._wait_for_poll(retry)
         try:
             self.publish_status("stopped")
         except Exception:
@@ -1288,35 +1270,9 @@ class Agent:
         return 0
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--control-worktree", required=True)
-    parser.add_argument("--branch", default="operator-control")
-    parser.add_argument("--remote", default="origin")
-    parser.add_argument("--policy", required=True)
-    parser.add_argument("--state-dir", required=True)
-    parser.add_argument("--once", action="store_true")
-    return parser.parse_args()
-
-
-def main() -> int:
-    args = parse_args()
-    agent = Agent(
-        repo=Path(args.repo),
-        control_worktree=Path(args.control_worktree),
-        branch=args.branch,
-        remote=args.remote,
-        policy_path=Path(args.policy),
-        state_dir=Path(args.state_dir),
-    )
-
-    def stop_handler(signum: int, frame: Any) -> None:
-        agent.stop_requested = True
-
-    signal.signal(signal.SIGTERM, stop_handler)
-    signal.signal(signal.SIGINT, stop_handler)
-    return agent.run(once=args.once)
+def main(argv: list[str] | None = None) -> int:
+    from ..service.daemon import main as run_daemon
+    return run_daemon(argv, worker_only=True)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ from do_again.service.daemon import (
 
 class BrowserOutboxTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch("do_again.service.daemon.admission.require_active"))
+        self.enterContext(patch("do_again.service.daemon.admission.require_active", return_value={"goal_revision": "test", "epoch": 1}))
 
     def test_queue_receipt_is_durable_and_idempotent_by_request_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -48,7 +48,7 @@ class BrowserOutboxTests(unittest.TestCase):
                 terminal("req-retry", state),
             )
             with (
-                patch("do_again.service.daemon.ensure_browser_running"),
+                patch("do_again.browser.runtime.ensure_browser_running", side_effect=AssertionError),
                 patch("do_again.service.daemon.activate_project"),
                 patch(
                     "do_again.service.daemon.notify_receipts",
@@ -69,7 +69,7 @@ class BrowserOutboxTests(unittest.TestCase):
 
             with (
                 patch("do_again.service.daemon.activate_project"),
-                patch("do_again.service.daemon.ensure_browser_running"),
+                patch("do_again.browser.runtime.ensure_browser_running", side_effect=AssertionError),
                 patch(
                     "do_again.service.daemon.notify_receipts",
                     side_effect=BrowserError("ChatGPT is still generating; retry delivery later"),
@@ -117,7 +117,7 @@ class BrowserOutboxTests(unittest.TestCase):
 
             with (
                 patch("do_again.service.daemon.activate_project"),
-                patch("do_again.service.daemon.ensure_browser_running"),
+                patch("do_again.browser.runtime.ensure_browser_running", side_effect=AssertionError),
                 patch(
                     "do_again.service.daemon.notify_receipts",
                     side_effect=BrowserError("project has no bound automation chat; run do-again setup"),

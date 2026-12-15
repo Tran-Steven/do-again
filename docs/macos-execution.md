@@ -14,6 +14,22 @@ The operator journal records `active`, `paused`, `maintenance` or `stopped`, the
 
 The [original integration notes](https://github.com/Tran-Steven/do-again/blob/114de1cf48934eb73daf8d6e2abd3f019cd638b8/README.md#operator-authority-journal-integration-foundation) describe the first registry and Git primitives. For current source capabilities use the sections below. Only an authenticated installation and evidence tied to its sealed manifest can qualify that installation. Preserve the original confinement probe and start the subsequent Git exercise in fresh scratch space. Missing sealed Apple Git blocks that exercise.
 
+## Delivery-only projects
+
+The [embedded role](delivery-qualification.md#embedded-review) is a source integration. Neither the two-project installer below nor the [isolated fixture](isolated-read-fixture.md) can enroll this role. Keep the existing recovery installation intact. A future reviewed migration must preserve all enrolled identities, pending effects, operator intent and journals. It needs its own maintenance window, installation approval, enforcement evidence and explicit activation. No configuration example here grants those permissions.
+
+The sealed table must bind each canonical checkout, full project key, socket prefix, account and UID to a single project before starting any broker. A delivery role excludes generic execution, dependency approvals and publishing credentials. Its separate assignment binds the delivery and controller revisions, worktree authority, accepted goal, epoch, session and original conversation digests, visible route, interval and turn allowance. A pause changes the epoch. Reconcile earlier receipts before authorizing a fresh session. Never edit an existing grant to resume it.
+
+The broker checks active intent and production enforcement, consumes each turn at most once in SQLite and holds the pause lock through a short connection. The client rechecks the live connection and remaining time immediately before writing the key-down frame. A lost reply or expired connection leaves the spent permit intact. A zero balance prevents a new draft while still allowing the original receipt to settle. The maximum assignment is 64 permissions over ten hours. These are upper bounds for a separately approved project. The single-read fixture retains its one-gesture limit.
+
+### Offline comparison for a proposed fourth project
+
+[compare_embedded_upgrade](../src/do_again/supervisor/admission.py) compares externally supplied records only. It takes the previous config and manifest bytes, an independent manifest digest, the proposed config, the inactive embedded preflight, and per-project [recovery broker status](https://github.com/Tran-Steven/do-again/blob/00b4cf9beafa4c19ac6232a293bf5e41fb64a723/src/do_again/supervisor/macos_server.py) and [upgrade assessments](../src/do_again/service/rollout.py) keyed by full project identity. It checks the original three rows in order, including their permissions, and permits only a source revision change and one appended delivery role in the comparison. A prior scoped controller grant, active service, unsettled outbox, in-flight effect or quarantined publication blocks it.
+
+The result fingerprints the supplied inputs and always reports installation and activation as false. It cannot verify ownership, completeness, freshness, actual host collisions or a live registry. Epoch 2 models only a fresh registration entering maintenance at epoch 1 followed by its first activation. A prior registration needs separate reconciliation.
+
+Installation remains blocked. The ordinary installer accepts two projects. The [native probe](../src/do_again/supervisor/macos_probe.py) requires Git execution and a synthetic promotion under the closed production gate. The delivery proposal has no Git executable. Changing the sealed gate also changes the manifest bound to the enforcement proof. A future maintenance upgrade needs independent, credential-free delivery qualification and a separately approved activation bound to the installed identity. Preserve every original account, journal and pending effect.
+
 ## Prepare and install
 
 Use a clean, committed and CI-validated source checkout. Preparation requires no administrator access:
@@ -24,7 +40,11 @@ python3 tools/prepare_macos_supervisor.py --do-again-repo /absolute/do-again --j
 
 Preparation exports committed package objects and Git snapshots, selects unoccupied identities, packages and relocates a private Python runtime excluding host site packages, hashes every payload file, and writes the installer and native authentication script. Review the resulting manifest/configuration before invoking `osascript /absolute/private-bundle/authenticate.applescript`. The native dialog handles authentication; never supply passwords through command arguments or chat.
 
-The authenticated step verifies the wrapper checksum, copies and seals a root-owned stage, checks all payload hashes before executing installer code, rechecks maintenance and identity collisions, creates the two accounts, provisions separate worktrees under `/private/var/do-again-execution`, and loads only `io.github.tran-steven.do-again.supervisor` in the system domain. A loaded preview helper may upgrade only with the production gate false, unchanged project identities/snapshots, closed intents, no started execution records, no dedicated processes, and both admission fences held across service stop and package cutover. Production helpers are deferred to the later guarded rollout procedure. No old project service is restarted. Partial account creation is journaled and requires reconciliation rather than blind retry. A maintenance recovery bundle reuses the sealed account identities and original engineering snapshot commits. Only an operator-owned partial tree containing Git metadata alone may finish materialization; edited partial trees require reconciliation. Exact snapshot objects are explicitly fetched even when a bundle advertises only remote-tracking references.
+The authenticated installer checks the wrapper and root-owned stage against the sealed hashes. A fresh installation requires the package, installation journal, authority database and service definition all to be absent, with no prior registration or pending installation evidence. It creates two accounts, provisions separate worktrees under `/private/var/do-again-execution` and loads only `io.github.tran-steven.do-again.supervisor` in the system domain.
+
+The same checks protect loaded and unloaded previews. Both require a closed production gate, the original project rows and snapshots, matching operator and account identities, an unchanged service definition and maintenance intent for every registered project. Both admission locks stay held across package replacement. Started effects, dedicated processes, extra registrations, incomplete records and aliases stop the upgrade. A two-project stage cannot replace a three-project installation even when launchd reports no loaded helper.
+
+An unloaded preview remains unloaded after an approved update. Only a previously loaded maintenance helper is stopped and reloaded. A stopped, paused or active project needs separate reconciliation. Preserve interrupted identity creation and edited partial worktrees. Only an operator-owned partial tree containing Git metadata alone may finish materialization. The installer fetches exact snapshot objects even when the bundle advertises only remote-tracking references.
 
 ## Enforcement proof and recovery
 
@@ -41,11 +61,30 @@ scripts, unit tests and approved extended commands go to the authenticated
 project socket and use supervisor-resolved interpreters in the assigned
 engineering tree. They have no local-execution fallback. Script-supplied
 environment variables and unsupported host administrative operations are blocked.
-Original request fingerprints remain attached to broker packets; the assigned
-HEAD is rechecked under the final pause/spawn fence. The root helper reads Git
-identity files directly rather than executing writable repository configuration.
-Dirty-state or legacy control-plane fences cannot yet be attested and therefore
-block rather than being silently ignored.
+The Agent reads one bounded policy snapshot. An older grant for a retired host
+operation cannot restore its handler. Explicit scripts keep their own interpreter
+route. Extended Python requires a selected module and Git requires a selected
+read subcommand. The supervisor must also register the exact executable.
+These checks narrow the request vocabulary. The dedicated worker and OS enforce
+the execution boundary.
+
+Every script launch binds the original request fingerprint, assigned HEAD and
+operator epoch. The broker checks the epoch before staging and again under the
+pause/spawn lock. Pausing and resuming at the same HEAD invalidates the old
+packet. Upgrade the client and supervisor together. The root helper reads Git
+identity files directly. Requests requiring unavailable dirty-state or legacy
+control-plane evidence remain blocked.
+
+A lost execution reply or lost final observation yields
+`blocked_ambiguous_replay`. Reconcile the original identity against the broker
+ledger before authorizing any replacement. A missing or boolean return code
+cannot prove process completion. Both `run_tests` and extended
+`python -m unittest` need a complete successful summary with at least one pass.
+The [shared parser](../src/do_again/core/runner_evidence.py) excludes skipped
+and expected failures from passes. Broker evidence hashes nonempty stdout and
+stderr in that order with a newline between streams. It records no inferred
+runner duration. These summaries show what the runner reported. They cannot
+prove test relevance or independent verification of worker code.
 
 Foreground run, install, restart and runtime preparation reject before source
 copying, service effects or browser preparation. Legacy runtime installation
@@ -58,9 +97,78 @@ This is partial production integration. The sealed production gate remains false
 Immutable engineering-daemon deployment, atomic
 claim/publication admission and browser delivery/rollover/archive admission are
 still required. These source changes do not upgrade a legacy installed daemon.
-Legacy protocol regression fixtures explicitly inject their executor dependency;
-no configuration or environment switch enables that dependency in production.
-Native installed isolation proofs and unit protocol fixtures are separate evidence.
+### Service inspection and removal
+
+`status`, `stop` and `uninstall` remain available for existing installations.
+A loaded launch agent can be waiting to restart even with no running process.
+Only positive stop evidence permits releasing the browser lease or treating
+an offline inspection as stopped. A broken policy or edited configuration cannot prevent a stop by the
+repository's existing service identity. If optional project details are missing,
+the CLI skips the browser release and recap.
+
+`uninstall` removes only a recognized project registration after the manager
+confirms a stop. It checks the definition again before removal and verifies
+the final state. The control worktree, local edits, copied runtime, policy,
+logs, ledgers, delivery holds and recovery journals stay in place. Preserve them
+if any manager command is unavailable, ambiguous or interrupted. Inspect the
+project label and service definition before retrying. The
+[manager tests](../tests/service_state/test_service.py) use simulated responses.
+
+Legacy `install`, `start`, `restart`, foreground `run` and runtime preparation
+remain closed. The [last source with the disabled installer bodies](https://github.com/Tran-Steven/do-again/tree/aab780cf38dd56828fbc9345dbfc47b5d926cf00)
+is for isolated historical inspection. The intended replacement is the
+immutable project-bound service under the supervisor described above. That
+migration and installed qualification remain pending. The isolated worker
+still verifies its package before reuse.
+
+The historical `do_again.core.agent` module delegates its worker arguments
+to the same daemon admission and shutdown path. It cannot start a browser,
+bypass a configured monitor or claim a read canary. An embedded Chat project
+keeps its ordinary runtime directory absent. Ordinary setup, repair, retries
+and verification stay closed. The status and doctor commands can inspect
+the project without granting admission. Stopping a service remains available
+and skips creating a legacy recap for that role.
+
+### Inspecting a copied runtime
+
+`do-again upgrade` reports the existing runtime digest, unresolved execution
+and delivery records, and relevant process state. `--offline` can disregard
+queued, unclaimed requests only with a confirmed stop. A claim without a
+verified terminal receipt, a live or unreadable monitor lock, or an
+interrupted upgrade still blocks the inspection. `--apply` returns a deferred
+result and exits 2 after a successful inspection. No copied installation is
+staged, swapped, restarted or rolled back.
+
+Keep `runtime_upgrade.json`, incidents, stage, live, failed and backup packages
+in place. A prior completed transaction needs the matching project and
+current runtime digest. If either has changed, reconcile the recorded service
+state, hashes and package identities before planning any intervention.
+
+[Revision 4595ec1](https://github.com/Tran-Steven/do-again/tree/4595ec1829f8c99b45f2f93ede072d9dcacbe01e)
+retains the disabled swap code and 41 historical rollout tests for offline
+inspection. The [current suite](../tests/service_state/test_rollout.py)
+retains 26 existing cases. Eight replacements cover admission denial, dry
+inspection, stopped queues, claims, process visibility, exact browser flags,
+lock contention and recovery journals. The retired cases exercised package
+mutation and rollback by bypassing the production gate. They provide no
+installed migration evidence.
+
+### Retired executor and regression scope
+
+Importing `LocalExecutor` remains possible. Construction fails before any policy
+read or write. The package and test tree contain no runnable copy. The
+[pre-retirement revision](https://github.com/Tran-Steven/do-again/tree/7164a2ee46f230538857dfdb54cb30f7faf00bc4)
+pairs the old source with its 43 original executor checks for isolated historical
+inspection. Keep that revision out of installed services and preserve journals.
+
+| Prior cases | Current coverage |
+| --- | --- |
+| 9 request, journal and restart cases | [Agent checks](../tests/git_control/test_executor.py) cover expiry, order, malformed records, conflicting identities, concurrent claims and ambiguous restarts. The former restart success case now requires refusal. |
+| 14 authority, script and extended command cases | [Broker checks](../tests/native/test_broker_executor.py) cover the authority mismatch, repository script, five scratch cases and seven command boundaries. They inspect packets, request fingerprints and mocked outcomes. |
+| 20 retired host cases | Six file and artifact cases, inventory parsing, screenshots, four update cases and eight launcher, signal or retarget cases leave the execution suite. The broker denial table covers their retired entrypoints even under an older policy. The [sealed read fixture](../tests/native/test_read_canary.py) and [rollout checks](../tests/service_state/test_rollout.py) have narrower scopes. |
+
+The counts describe the old cases by purpose. The new checks use parameterized
+inputs. They make no claim of equivalent host execution or installed Mac proof.
 
 
 ### Local Git commit capability

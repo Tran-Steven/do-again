@@ -15,19 +15,17 @@ from pathlib import Path
 import re
 
 from ..browser import runtime
-from ..browser.dispatch import verified_chat_route
+from ..browser.dispatch import verified_dispatch
 from ..browser.errors import BrowserError, BrowserSubmissionUncertain
 from ..core.persistence import reserve_bytes, sync_directory
 from ..core.schema import OperatorError, atomic_json, parse_utc, request_fingerprint, unique_object, utc_now
-from .isolated_cycle import _git, _path, TEST_COMMANDS
-from ..core.control import read_journal
+from .wakes import reserve_target
+from .isolated_cycle import MAX_SOURCE_FILES, TEST_COMMANDS, _git, _path
+from ..core.control import git_blob_id, read_journal
 from .isolated_worker import _load_verified_receipt, create_isolated_worker
 
 
-def _digest(value: object) -> str:
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    ).hexdigest()
+_digest = request_fingerprint
 
 
 def _planning_identity(repo: Path, head: str, goal: str, sources: list[dict],
@@ -58,20 +56,16 @@ def _chronological(entry: dict) -> bool:
 
 def _dispatch_matches(entry: dict, *, answered: bool = True) -> bool:
     proof = entry.get("dispatch")
-    if not verified_chat_route(proof, entry.get("required_chat_route")):
+    digest = entry.get("prompt_sha256")
+    if ("required_chat_route" not in entry or not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or not verified_dispatch(proof, entry["required_chat_route"], digest)):
         return False
     url = proof.get("chat_url")
-    prior = proof.get("prior_user_turns")
     if (not isinstance(url, str) or not url.startswith("https://chatgpt.com/c/")
-            or not entry.get("conversation_id") or runtime._chat_id(url) != entry["conversation_id"]
-            or "required_chat_route" not in entry
-            or type(prior) is not int or prior < 0
-            or type(proof.get("prior_matches")) is not int or proof["prior_matches"] != 0
-            or not isinstance(proof.get("target_id"), str) or not proof["target_id"]
-            or not isinstance(entry.get("prompt_sha256"), str)
-            or not re.fullmatch("[0-9a-f]{64}", entry["prompt_sha256"])
-            or proof.get("prompt_sha256") != entry["prompt_sha256"]):
+            or not entry.get("conversation_id") or runtime._chat_id(url) != entry["conversation_id"]):
         return False
+    prior = proof["prior_user_turns"]
     return not answered or (
         type(proof.get("accepted_user_turns")) is int and proof["accepted_user_turns"] == prior + 1
         and isinstance(entry.get("response_sha256"), str)
@@ -83,45 +77,72 @@ def _dispatch_matches(entry: dict, *, answered: bool = True) -> bool:
 def _dispatch_once(repo: Path, bound: str, prompt: str, path: Path, entry: dict,
                    *, retry: dict | None, before_send=None) -> str:
     route = entry["required_chat_route"]
-    runtime.check_project_target(repo, bound, route)
-    port = int(runtime.ensure_browser_running(verify_auth=True)["port"])
-    target = runtime._find_chatgpt_target(port, bound)
-    if target is None:
-        target = runtime.cdp.create_target(port, bound, background=True)
-    target, _ = runtime.wait_for_authenticated(port, chat_url=bound, target=target, timeout=30.0)
-    runtime.check_destination(bound, target.url)
-    if retry is not None:
+    if retry is None:
+        _private_exclusive_json(path, entry)
+    else:
         if _digest(read_journal(path, "pre-dispatch retry")) != _digest(retry):
             raise OperatorError("pre-dispatch evidence changed during browser preparation")
         atomic_json(path, entry)
-    else:
-        _private_exclusive_json(path, entry)
     dispatch = {}
+    preparing = True
+    approved = False
 
-    def reserve():
-        runtime.check_project_target(repo, bound, route)
+    def check_current():
         if before_send is not None:
             before_send()
-        if (entry["state"] != "reserved" or read_journal(path, "dispatch reservation") != entry
+        runtime.check_project_target(repo, bound, route)
+        if _digest(read_journal(path, "dispatch reservation")) != _digest(entry):
+            raise OperatorError("dispatch evidence changed during browser preparation")
+
+    def reserve():
+        check_current()
+        if (entry["state"] != "reserved" or dispatch.get("target_id") != tab_id
                 or not _dispatch_matches(dict(entry, dispatch=dispatch), answered=False)):
             raise BrowserSubmissionUncertain("missing or changed Chat dispatch reservation")
         entry.update(dispatch=dispatch.copy(), state="dispatch_started", dispatched_at_utc=utc_now().isoformat())
         atomic_json(path, entry)
 
+    def authorize():
+        nonlocal approved
+        check_current()
+        if approved or entry["state"] != "dispatch_started" or _digest(dispatch) != _digest(entry["dispatch"]):
+            raise BrowserSubmissionUncertain("missing or changed Chat dispatch reservation")
+        approved = True
+        return True
+
     try:
+        check_current()
+        port = int(runtime.ensure_browser_running(verify_auth=True)["port"])
+        target = runtime._find_chatgpt_target(port, bound)
+        if target is None:
+            check_current()
+            revision = _digest([entry["execution_context_sha256"], entry["request_id"]])
+            reserve_target(path.parent.parent, str(repo.resolve()), revision,
+                           "https://chatgpt.com/c/" + entry["conversation_id"])
+            target = runtime.cdp.create_target(port, bound, background=True)
+        tab_id = target.id
+        target, _ = runtime.wait_for_authenticated(port, chat_url=bound, target=target, timeout=30.0)
+        if target.id != tab_id:
+            raise BrowserError("isolated Chat tab changed during authentication")
+        runtime.check_destination(bound, target.url)
+        check_current()
+        preparing = False
         result = runtime.send_message(
             target, prompt, timeout=120.0, wait_for_response=True, before_dispatch=reserve,
-            expected_chat_url=bound, required_route=route, evidence=dispatch, verify_reservation=True)
+            before_press=authorize, expected_chat_url=bound, required_route=route,
+            evidence=dispatch, verify_reservation=True)
     except BrowserError as exc:
         if (entry["state"] == "reserved" and not dispatch and not isinstance(exc, BrowserSubmissionUncertain)
-                and read_journal(path, "dispatch reservation") == entry):
+                and _digest(read_journal(path, "dispatch reservation")) == _digest(entry)):
             entry.update(state="pre_dispatch_failed", pre_dispatch_error=type(exc).__name__)
+            if preparing and isinstance(exc, runtime.cdp.CdpError):
+                entry["preflight_only"] = True
             atomic_json(path, entry)
         raise
-    if entry["state"] != "dispatch_started" or read_journal(path, "dispatch reservation") != entry:
+    if not approved or entry["state"] != "dispatch_started":
         raise OperatorError("response lacks the dispatch boundary")
     runtime.check_destination(bound, result.get("chat_url") or "")
-    runtime.check_project_target(repo, bound, route)
+    check_current()
     answer = result.get("response")
     if (not isinstance(answer, str) or len(answer.encode()) > 65536
             or any(dispatch.get(key) != value for key, value in entry["dispatch"].items())):
@@ -175,7 +196,9 @@ def _pre_dispatch_retry_attempts(record: object) -> int | None:
     if (type(record.get("schema_version")) is not int or record["schema_version"] != 1
             or record.get("state") != "pre_dispatch_failed"
             or type(record.get("dispatch_hook_version")) is not int or record["dispatch_hook_version"] != 1
-            or record.get("pre_dispatch_error") not in ("BrowserError", "BrowserAuthRequired")
+            or (record.get("pre_dispatch_error") not in ("BrowserError", "BrowserAuthRequired")
+                and not (record.get("preflight_only") is True
+                         and record.get("pre_dispatch_error") in ("CdpError", "CdpTimeoutError")))
             or record.get("dispatch", {}) != {}
             or any(key in record for key in ("dispatched_at_utc", "response_sha256", "published_at_utc",
                                              "recovered_publication_head", "reconciled_at_utc",
@@ -202,15 +225,27 @@ def _private_exclusive_json(path: Path, payload: dict) -> None:
         raise OperatorError("planning identity already reserved; never resend it") from exc
 
 
+def _snapshot_head(repo: Path) -> str:
+    head = _git(repo, "rev-parse", "HEAD", limit=66).stdout.strip()
+    if not re.fullmatch(rb"[a-f0-9]{40}(?:[a-f0-9]{24})?", head):
+        raise OperatorError("invalid source HEAD")
+    return head.decode("ascii")
+
+
 def _clean_head(repo: Path) -> str:
-    head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+    head = _snapshot_head(repo)
     if _git(repo, "status", "--porcelain", "--untracked-files=normal", limit=1_048_576).stdout.strip():
         raise OperatorError("planning requires a clean isolated source checkout")
     return head
 
 
 def _read_source(repo: Path, paths: list[str]) -> tuple[str, list[dict]]:
-    if (not isinstance(paths, list) or not 1 <= len(paths) <= 5
+    head = _clean_head(repo)
+    return head, _committed_sources(repo, head, paths)
+
+
+def _committed_sources(repo: Path, head: str, paths: list[str]) -> list[dict]:
+    if (not isinstance(paths, list) or not 1 <= len(paths) <= MAX_SOURCE_FILES
             or not all(isinstance(s, str) and len(s) <= 1024 for s in paths)
             or len(set(paths)) != len(paths)):
         raise OperatorError("planning requires 1 to 5 distinct explicit source files")
@@ -218,35 +253,45 @@ def _read_source(repo: Path, paths: list[str]) -> tuple[str, list[dict]]:
         relative = _path(path)
         if relative.as_posix() != path or any(part.startswith(".") for part in relative.parts):
             raise OperatorError("hidden or noncanonical files are not eligible for planning")
-    head = _clean_head(repo)
-    result = _git(repo, "--literal-pathspecs", "ls-tree", "-l", "-z", head, "--", *paths, limit=65536)
+    tree = _git(repo, "--literal-pathspecs", "ls-tree", "-l", "-z", head, "--", *paths, limit=65536).stdout
+    if not tree.endswith(b"\0") or tree.count(b"\0") != len(paths):
+        raise OperatorError("planning requires exact tracked file names in the committed tree")
     objects, total = {}, 0
-    for line in result.stdout.split(b"\0")[:-1]:
-        meta, name = line.split(b"\t", 1)
-        mode, kind, oid, size = meta.split()
-        if mode not in {b"100644", b"100755"} or kind != b"blob":
+    for line in tree[:-1].split(b"\0"):
+        try:
+            meta, name = line.split(b"\t", 1)
+            mode, kind, oid, size = meta.split()
+            path = name.decode("utf-8")
+        except ValueError as exc:
+            raise OperatorError("invalid committed tree entry") from exc
+        if (path not in paths or path in objects or mode not in {b"100644", b"100755"} or kind != b"blob"
+                or len(oid) != len(head) or not re.fullmatch(rb"[a-f0-9]+", oid)):
             raise OperatorError("planning file must be tracked, ordinary and non-aliased")
-        total += int(size)
-        if int(size) > 10000 or total > 25000:
+        length = int(size) if size.isdigit() and len(size) <= 5 else -1
+        total += length
+        if not 0 <= length <= 10_000 or total > 25_000:
             raise OperatorError("planning source context exceeds private-code budget")
-        objects[name.decode()] = oid, int(size)
-    if objects.keys() != set(paths):
-        raise OperatorError("planning requires exact tracked file names")
+        objects[path] = oid, length, oid + b" blob " + str(length).encode()
     batch = b"".join(objects[path][0] + b"\n" for path in paths)
-    blobs = _git(repo, "cat-file", "--batch", stdin=batch).stdout
+    limit = total + sum(len(header) + 2 for _, _, header in objects.values())
+    blobs = _git(repo, "cat-file", "--batch", stdin=batch, limit=limit).stdout
     sources = []
     for path in paths:
-        oid, size = objects[path]
+        oid, size, expected = objects[path]
         header, _, data = blobs.partition(b"\n")
-        if header.split() != [oid, b"blob", str(size).encode()] or data[size:size+1] != b"\n":
+        if header != expected or data[size:size+1] != b"\n":
             raise OperatorError("unexpected committed planning content")
         raw, blobs = data[:size], data[size+1:]
+        if git_blob_id(raw, head).encode("ascii") != oid:
+            raise OperatorError("unexpected committed planning content for pinned Git blob")
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise OperatorError("planning only accepts UTF-8 text") from exc
         sources.append({"path": path, "before_sha256": hashlib.sha256(raw).hexdigest(), "content": text})
-    return head, sources
+    if blobs:
+        raise OperatorError("unexpected trailing committed planning content")
+    return sources
 
 
 def _validate_plan(answer: str, *, call_id: str, head: str,
@@ -366,7 +411,8 @@ def _prior_result(agent, published, head, goal, conversation):
 def plan_isolated_request(*, repo: Path, control_worktree: Path, state_dir: Path,
                           branch: str, image: str, goal: str,
                           files: list[str], test_command: list[str],
-                          chat_repo: Path | None = None, _resume: bool = False) -> dict:
+                          chat_repo: Path | None = None, _resume: bool = False,
+                          _guard=None) -> dict:
     """Send once and publish a request, not an execution or source branch merge."""
     if (not isinstance(goal, str) or not 1 <= len(goal.strip()) <= 2000
             or not isinstance(test_command, list)
@@ -383,7 +429,7 @@ def plan_isolated_request(*, repo: Path, control_worktree: Path, state_dir: Path
     # permission to replay a prior uncertain browser send.
     with runtime._file_lock(agent.state_dir / "isolated-planner.lock", timeout=5.0):
         return _plan_with_agent(
-            agent, repo=repo, branch=branch, goal=goal, resume=_resume,
+            agent, repo=repo, branch=branch, goal=goal, resume=_resume, guard=_guard,
             execution_context=_execution_context(control_worktree, branch, image, chat_repo or repo),
             files=files, test_command=test_command,
             chat_repo=Path(chat_repo).resolve() if chat_repo is not None else repo)
@@ -391,7 +437,7 @@ def plan_isolated_request(*, repo: Path, control_worktree: Path, state_dir: Path
 
 def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_context: str,
                      files: list[str], test_command: list[str],
-                     chat_repo: Path, resume: bool) -> dict:
+                     chat_repo: Path, resume: bool, guard=None) -> dict:
     head, context = _read_source(repo, files)
     call_id, digest = _planning_identity(repo, head, goal, context, test_command)
     existing, retry_intent, published = _history(agent, call_id, execution_context, resume=resume)
@@ -447,6 +493,8 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
         intent_info["pre_dispatch_attempts"] = retry_intent["pre_dispatch_attempts"] + 1
 
     def recheck_source():
+        if guard is not None:
+            guard()
         if _clean_head(repo) != head:
             raise OperatorError("source HEAD changed before planning dispatch")
 
@@ -478,6 +526,7 @@ def _plan_with_agent(agent, *, repo: Path, branch: str, goal: str, execution_con
     atomic_json(intent, intent_info)
     # A failure to push is uncertain. Never automatically reissue the model
     # call or create another request ID to hide an ambiguous Git publication.
+    recheck_source()
     agent.publish_json(
         Path("automation/do_again/requests") / (call_id + ".json"),
         request, "Do Again isolated plan " + call_id)

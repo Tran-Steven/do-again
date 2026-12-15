@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain
 from receipt_fixture import isolated_sender, offline_pass, planning_turn
-from do_again.core.schema import OperatorError, request_fingerprint
+from do_again.core.schema import OperatorError, atomic_json, request_fingerprint
 from do_again.service.isolated_planner import _execution_context
-from do_again.service.isolated_receipts import report_isolated_receipt
+from do_again.service.isolated_flow import report_isolated_receipt
 
 
 class ReceiptDeliveryTests(unittest.TestCase):
@@ -30,7 +30,7 @@ class ReceiptDeliveryTests(unittest.TestCase):
         self.rid = "isolated-" + "a" * 24
         self.head = "b" * 40
         self.chat = "https://chatgpt.com/c/01234567-89ab-4cde-8012-0123456789ab"
-        self.target = SimpleNamespace(url=self.chat)
+        self.target = SimpleNamespace(id="synthetic-tab", url=self.chat)
         self.patch_bytes = b"synthetic validated patch"
         patchdir = self.state / "isolated-patches"
         patchdir.mkdir()
@@ -103,7 +103,7 @@ class ReceiptDeliveryTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch(
-            "do_again.service.isolated_receipts.create_isolated_worker",
+            "do_again.service.isolated_flow.create_isolated_worker",
             return_value=self.agent))
         stack.enter_context(patch(
             "do_again.browser.runtime.project_record",
@@ -111,11 +111,11 @@ class ReceiptDeliveryTests(unittest.TestCase):
         stack.enter_context(patch(
             "do_again.browser.runtime.ensure_browser_running",
             return_value={"port": 9224}))
-        stack.enter_context(patch(
-            "do_again.browser.runtime._find_chatgpt_target",
-            return_value=None))
         tab = stack.enter_context(patch(
             "do_again.browser.runtime.cdp.create_target", return_value=self.target))
+        stack.enter_context(patch(
+            "do_again.browser.runtime._find_chatgpt_target",
+            side_effect=lambda *args: self.target if tab.called else None))
         stack.enter_context(patch(
             "do_again.browser.runtime.wait_for_authenticated",
             return_value=(self.target, {})))
@@ -174,6 +174,42 @@ class ReceiptDeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(OperatorError, "digest mismatch"):
             report_isolated_receipt(**self.task)
         send.assert_not_called()
+
+    def test_changed_receipt_after_reservation_stops_before_press_without_refetch(self):
+        def changed(path, value):
+            atomic_json(path, value)
+            if value["state"] == "dispatch_started":
+                self.receipt["extra"] = "changed after reservation"
+
+        def send(target, message, *, before_dispatch, **kwargs):
+            before_dispatch()
+            self.fail("stale receipt was authorized")
+
+        sender, _ = self.mocks(send)
+        with patch("do_again.service.isolated_planner.atomic_json", side_effect=changed):
+            with self.assertRaisesRegex(OperatorError, "receipt or planning evidence changed"):
+                report_isolated_receipt(**self.task)
+        self.agent.sync.assert_called_once()
+        with self.assertRaises(OperatorError):
+            report_isolated_receipt(**self.task)
+        sender.assert_called_once()
+
+    def test_completion_requires_the_unchanged_receipt_and_saved_acknowledgment(self):
+        def answer(target, message, *, before_dispatch, **kwargs):
+            before_dispatch()
+            ack = dict(request_id=self.rid, receipt_sha256=json.loads(message)["receipt_sha256"], acknowledged=True)
+            return {"chat_url": self.chat, "response": json.dumps(ack)}
+
+        def replace(path, journal):
+            atomic_json(path, dict(journal, receipt_sha256="f" * 64))
+
+        send, _ = self.mocks(answer)
+        with patch("do_again.service.isolated_flow.atomic_json", side_effect=replace):
+            with self.assertRaisesRegex(OperatorError, "acknowledgment binding is uncertain"):
+                report_isolated_receipt(**self.task)
+        with self.assertRaises(OperatorError):
+            report_isolated_receipt(**self.task)
+        send.assert_called_once()
 
     def test_confirmed_pre_dispatch_limit_and_unchanged_receipt_required(self):
         from do_again.browser.errors import BrowserError

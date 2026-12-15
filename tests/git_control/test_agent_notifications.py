@@ -16,6 +16,8 @@ from do_again.core.schema import OperatorError, atomic_json, request_fingerprint
 from do_again.service import daemon
 from receipt_fixture import ReceiptSurface
 
+from . import completed_status
+
 
 def git(path: Path, *args: str) -> str:
     return subprocess.run(
@@ -67,7 +69,7 @@ class AgentNotificationTests(unittest.TestCase):
         }
         self.path = self.publish_request(self.request)
         self.executor = Mock()
-        self.executor.execute.return_value = {"result": {"returncode": 0}}
+        self.executor.execute.side_effect = completed_status
         self.queue_writes = 0
         self.callback = Mock(side_effect=self.enqueue)
         self.agent = self.new_agent()
@@ -261,6 +263,7 @@ class AgentNotificationTests(unittest.TestCase):
         self.executor.execute.assert_not_called()
 
     def test_oversized_result_keeps_the_started_record_and_cannot_reexecute(self):
+        self.executor.execute.side_effect = None
         self.executor.execute.return_value = {"result": {"output": "x" * LEDGER_RECORD_BYTES}}
         rid = self.request["request_id"]
         with self.assertRaisesRegex(OperatorError, "byte limit"):

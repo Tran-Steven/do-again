@@ -34,6 +34,8 @@ def isolated_sender(callback):
             proof = planning_turn(target.url, prompt, required=kwargs.get("required_route"))["dispatch"]
             evidence.update({k: v for k, v in proof.items() if k not in {"accepted_user_turns", "reply_sha256"}})
             before_dispatch()
+            if kwargs["before_press"]() is not True:
+                raise AssertionError("isolated dispatch authorization required")
 
         value = callback(target, prompt, before_dispatch=reserve, evidence=evidence, **kwargs)
         if evidence and isinstance(value, dict) and isinstance(value.get("response"), str):
@@ -99,9 +101,9 @@ class ReceiptSurface:
         self.admission = mock(daemon.admission, "require_active", return_value={
             "goal_revision": "test", "epoch": 1, "unresolved_executions": [],
         })
-        self.start = mock(daemon, "ensure_browser_running", return_value={"port": 9224})
+        self.start = mock(browser, "ensure_browser_running", return_value={"port": 9224})
         mock(daemon, "activate_project")
-        mock(browser, "ensure_browser_running", return_value={"port": 9224})
+        self.status = mock(browser, "browser_status", return_value={"running": True, "auth_required": False, "port": 9224})
         mock(browser, "project_record", return_value=self.record)
         self.find = mock(browser, "_find_chatgpt_target", return_value=self.target)
         mock(browser, "wait_for_authenticated", return_value=(self.target, {}))
@@ -126,6 +128,7 @@ class ReceiptSurface:
     def compose(self, target, text, *, focus=False):
         return {
             "url": self.url, "users": 4 + len(self.messages), "last_user_id": f"question-{4+len(self.messages)}",
+            "assistants": 4 + len(self.messages), "last_assistant_id": f"reply-{4+len(self.messages)}",
             "empty": not self.draft, "focused": True, "busy": False, "matches": self.draft == text,
             "surfaces": ["Chat"], "controls": ["GPT-6.2 High"], "matching_users": self.messages.count(text),
             "accepted": self.messages and self.messages[-1] == text,
@@ -158,6 +161,8 @@ def transition_sender(response, url="https://chatgpt.com/c/new", *, after_reserv
         options["before_dispatch"]()
         if after_reserve:
             after_reserve(proof)
+        if options["before_press"]() is not True:
+            raise AssertionError("lost transition authority")
         proof.update(accepted_chat_url=url, accepted_user_turns=1,
                      reply_sha256=hashlib.sha256(response.encode()).hexdigest())
         return {"dispatch": proof.copy(), "response": response, "chat_url": url}

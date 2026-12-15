@@ -134,6 +134,7 @@ class DurableLivenessOrderTests(unittest.TestCase):
         with ExitStack() as stack:
             mocks = {
                 "ensure_browser_running": {"port": 9223},
+                "browser_status": {"running": True, "auth_required": False, "port": 9223},
                 "project_record": {"chat_url": "https://chatgpt.com/c/project"},
                 "_find_chatgpt_target": Mock(),
                 "_assistant_snapshot": {"busy": False},

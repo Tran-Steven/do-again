@@ -38,7 +38,7 @@ class IsolatedPlannerTests(unittest.TestCase):
         self.state = self.root / "state"
         self.state.mkdir(mode=0o700)
         self.bound = "https://chatgpt.com/c/01234567-89ab-4cde-8012-0123456789ab"
-        self.target = SimpleNamespace(url=self.bound)
+        self.target = SimpleNamespace(id="synthetic-tab", url=self.bound)
         self.image = "python@sha256:" + "a" * 64
         self.worker = Mock(state_dir=self.state)
         self.worker.receipt_exists.return_value = False
@@ -63,11 +63,11 @@ class IsolatedPlannerTests(unittest.TestCase):
         stack.enter_context(patch(
             "do_again.browser.runtime.ensure_browser_running",
             return_value={"port": 9224}))
-        stack.enter_context(patch(
-            "do_again.browser.runtime._find_chatgpt_target",
-            return_value=None))
         create = stack.enter_context(patch(
             "do_again.browser.runtime.cdp.create_target", return_value=self.target))
+        stack.enter_context(patch(
+            "do_again.browser.runtime._find_chatgpt_target",
+            side_effect=lambda *args: self.target if create.called else None))
         stack.enter_context(patch(
             "do_again.browser.runtime.wait_for_authenticated",
             return_value=(self.target, {})))
@@ -285,6 +285,25 @@ class IsolatedPlannerTests(unittest.TestCase):
                 planner._read_source(self.repo, ["app.py"])
         self.assertFalse(any("cat-file" in item.args for item in git.call_args_list))
 
+    def test_snapshot_rejects_malformed_extra_or_unrelated_git_records(self):
+        from do_again.service import isolated_planner as planner
+        head = "a" * 64
+        oid = hashlib.sha256(b"blob 1\0a").hexdigest().encode()
+        tree = b"100644 blob " + oid + b" 1\tapp.py\0"
+        blob = oid + b" blob 1\na\n"
+        with patch.object(planner, "_git", side_effect=[SimpleNamespace(stdout=tree), SimpleNamespace(stdout=blob)]):
+            self.assertEqual(planner._committed_sources(self.repo, head, ["app.py"])[0]["content"], "a")
+        for row in (tree[:-1], tree * 2, tree.replace(b"app.py", b"other.py"), b"invalid\0"):
+            with self.subTest(row=row), patch.object(planner, "_git", return_value=SimpleNamespace(stdout=row)) as git:
+                with self.assertRaises(OperatorError):
+                    planner._committed_sources(self.repo, head, ["app.py"])
+                git.assert_called_once()
+        for payload in (blob[:-1], blob + b"other", blob.replace(b"blob", b"tree"), blob[:-2] + b"b\n"):
+            records = [SimpleNamespace(stdout=tree), SimpleNamespace(stdout=payload)]
+            with self.subTest(payload=payload), patch.object(planner, "_git", side_effect=records):
+                with self.assertRaisesRegex(OperatorError, "committed planning content"):
+                    planner._committed_sources(self.repo, head, ["app.py"])
+
     def test_changed_workspace_after_composition_blocks_dispatch(self):
         def change(target, prompt, *, before_dispatch, **kwargs):
             (self.repo / "app.py").write_text("private change")
@@ -352,9 +371,9 @@ class BrowserDispatchHookTests(unittest.TestCase):
                    return_value=""), \
              patch("do_again.browser.runtime.cdp.evaluate",
                    side_effect=[
-                       dict(url=target.url, focused=True, users=0, empty=True),
-                       dict(url=target.url, focused=True, users=0, matches=True),
-                       dict(url=target.url, empty=True, users=1, accepted=True),
+                       dict(url=target.url, focused=True, users=0, empty=True, submit_blocked=False),
+                       dict(url=target.url, focused=True, users=0, matches=True, submit_blocked=False),
+                       dict(url=target.url, empty=True, users=1, accepted=True, submit_blocked=True),
                    ]), \
              patch("do_again.browser.runtime.cdp.insert_text",
                    side_effect=lambda *_: events.append("insert")), \
@@ -374,8 +393,8 @@ class BrowserDispatchHookTests(unittest.TestCase):
              patch("do_again.browser.runtime._context_limit_warning",
                    return_value=""), \
              patch("do_again.browser.runtime.cdp.evaluate", side_effect=[
-                 dict(url=target.url, focused=True, users=0, empty=True),
-                 dict(url=target.url, focused=True, users=0, matches=True),
+                 dict(url=target.url, focused=True, users=0, empty=True, submit_blocked=False),
+                 dict(url=target.url, focused=True, users=0, matches=True, submit_blocked=False),
              ]), \
              patch("do_again.browser.runtime.cdp.insert_text"), \
              patch("do_again.browser.runtime.cdp.press_enter") as enter, \

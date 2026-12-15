@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from do_again.service import liveness
+from receipt_fixture import planning_turn
 
 
 TERMINAL = {
@@ -70,6 +71,9 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(liveness, "_github_actions_run", return_value=TERMINAL))
+        stack.enter_context(patch.object(liveness.browser, "browser_status", return_value={
+            "running": True, "auth_required": False, "port": 9223,
+        }))
         stack.enter_context(patch.object(liveness.browser, "ensure_browser_running", return_value={"port": 9223}))
         stack.enter_context(patch.object(liveness.browser, "project_record", return_value={"chat_url": "https://chatgpt.com/c/owned-project"}))
         stack.enter_context(patch.object(liveness.browser, "_find_chatgpt_target", return_value={"id": "target"}))
@@ -81,6 +85,39 @@ class CiUncertainDeliveryTests(unittest.TestCase):
 
     def snapshot(self):
         return json.loads((self.state / "liveness.json").read_text())
+
+    def test_terminal_ci_waits_for_browser_cooldown_then_rechecks_before_dispatch(self):
+        send, _ = self.mocks()
+        with (patch.object(liveness.time, "time", return_value=1000) as clock,
+              patch.object(liveness.browser, "ensure_browser_running", side_effect=TimeoutError) as start,
+              patch.object(liveness, "_github_actions_run", side_effect=[TERMINAL, TERMINAL | {"conclusion": "failure"}]) as probe):
+            self.assertEqual(self.tick(), "recovering")
+            clock.return_value = 1010
+            self.assertEqual(self.tick(), "recovering")
+            start.assert_called_once()
+            probe.assert_called_once()
+            send.assert_not_called()
+            start.side_effect = None
+            start.return_value = {"port": 9223}
+            clock.return_value = 1030
+            self.assertEqual(self.tick(), "recovering")
+            self.assertEqual(probe.call_count, 2)
+        send.assert_called_once()
+        self.assertIn("failure", send.call_args.args[1])
+        self.assertIn(liveness.request_fingerprint(self.request), send.call_args.args[1])
+
+    def test_new_run_attempt_is_checked_immediately_during_backoff(self):
+        send, _ = self.mocks()
+        with patch.object(liveness, "_github_actions_run", return_value={"state": "unavailable"}) as probe:
+            self.assertEqual(self.tick(), "blocked")
+            self.assertEqual(self.tick(), "blocked")
+            probe.assert_called_once()
+        self.request["continuation"]["ci"]["run_attempt"] = 2
+        self.request["request_id"] = "wait-2"
+        self.publish()
+        with patch.object(liveness, "_github_actions_run", return_value=TERMINAL | {"run_attempt": 2}):
+            self.assertEqual(self.tick(), "recovering")
+        send.assert_called_once()
 
     def test_same_run_attempt_survives_changed_goal_label_head_and_mirror_loss(self):
         send, _ = self.mocks()
@@ -264,6 +301,24 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         self.assertEqual(self.tick(), "ci_delivery_uncertain")
         send.assert_not_called()
 
+    def test_epoch_change_after_dispatch_proof_prevents_final_press(self):
+        send, _ = self.mocks()
+        gestures = []
+
+        def compose(target, text, *, before_dispatch, before_press, evidence, expected_chat_url, **kwargs):
+            evidence.update(planning_turn(expected_chat_url, text)["dispatch"])
+            before_dispatch()
+            self.admission.return_value["epoch"] += 1
+            if before_press() is True:
+                gestures.append(1)
+
+        send.side_effect = compose
+        with self.assertRaisesRegex(liveness.browser.BrowserError, "changed before wake"):
+            self.tick()
+        self.assertEqual(gestures, [])
+        self.assertEqual(self.tick(), "ci_delivery_uncertain")
+        send.assert_called_once()
+
     def test_pause_after_reservation_but_before_gesture(self):
         send, _ = self.mocks()
         gestures = []
@@ -295,10 +350,7 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         gestures = []
 
         def fake(target, text, *, before_dispatch, evidence, expected_chat_url, required_route, **kwargs):
-            import hashlib
-            evidence.update(chat_url=expected_chat_url, required_route=required_route, prior_matches=0,
-                            observed_route={"surface": "Chat", "model": "GPT-6.2", "effort": "High"},
-                            prompt_sha256=hashlib.sha256(text.encode()).hexdigest())
+            evidence.update(planning_turn(expected_chat_url, text, required=required_route)["dispatch"])
             before_dispatch()
             gestures.append(1)
             with self.assertRaisesRegex(liveness.browser.BrowserError, "repeated"):

@@ -16,7 +16,7 @@ from receipt_fixture import terminal
 class ControllerTimeoutTests(unittest.TestCase):
     def setUp(self):
         self.target = cdp.Target("test-id", "https://chatgpt.com/c/test", "test", "ws://127.0.0.1:9223/devtools/page/test")
-        self.before = dict(url=self.target.url, focused=True, users=1, empty=True)
+        self.before = dict(url=self.target.url, focused=True, users=1, empty=True, submit_blocked=False)
         self.ready = dict(self.before, empty=False, matches=True)
         self.waiting = dict(self.before, accepted=False)
 
@@ -93,9 +93,9 @@ class ControllerTimeoutTests(unittest.TestCase):
             repo.mkdir()
             queued = daemon._queue_receipt(state, terminal("uncertain-1", state))
             with (
-                patch.object(daemon.admission, "require_active"),
+                patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}),
                 patch.object(daemon, "activate_project"),
-                patch.object(daemon, "ensure_browser_running"),
+                patch.object(daemon.browser_runtime, "ensure_browser_running", side_effect=AssertionError),
                 patch.object(daemon, "notify_receipts", side_effect=BrowserSubmissionUncertain("uncertain")),
             ):
                 with self.assertRaises(BrowserSubmissionUncertain):

@@ -19,7 +19,7 @@ class OperatorGitHubCredentialTests(unittest.TestCase):
         self.path = Path(self.temp.name)
         self.intent = "maintenance"
         self.broker = SimpleNamespace(
-            state=self.path,
+            state=self.path, chat_assignment=None,
             project=SimpleNamespace(key="project", repo=Path("/synthetic/project")),
             config={"projects": [{"key": "project", "github_repository": "Tran-Steven/do-again"}]},
             registry=SimpleNamespace(status=lambda repo: {"intent": self.intent}),

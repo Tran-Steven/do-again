@@ -1,7 +1,7 @@
 """Root-stage installer. Called only after a sealed bundle is authenticated."""
 from __future__ import annotations
 import argparse
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import sqlite3
 import grp
 import hashlib
@@ -77,6 +77,8 @@ def create_account(project, journal_path, journal):
             raise RuntimeError('existing execution account configuration drift')
         if grp.getgrgid(gid).gr_name!=name:raise RuntimeError('execution group drift')
         return
+    if name in journal.get('accounts',{}):
+        raise RuntimeError('registered execution identity is missing; reconciliation required')
     try:pwd.getpwuid(uid)
     except KeyError:pass
     else:raise RuntimeError('execution UID was allocated after preparation')
@@ -146,6 +148,57 @@ def provision_worktree(config, project, current):
     target.chmod(0o750)
 
 
+def launch_definition(config):
+    current=ROOT/'current'
+    return plistlib.dumps({'Label':LABEL,'ProgramArguments':[config['python'],'-I','-S','-B',str(current/'bootstrap.py')],
+                           'UserName':'root','RunAtLoad':True,'KeepAlive':{'SuccessfulExit':False},
+                           'WorkingDirectory':str(current),'EnvironmentVariables':{'PATH':'/usr/bin:/bin'},
+                           'StandardOutPath':str(ROOT/'state/helper.out.log'),
+                           'StandardErrorPath':str(ROOT/'state/helper.err.log')})
+
+
+def installed_preview(config, registry, live):
+    from do_again.core.schema import canonical_json, read_json
+    from do_again.supervisor.macos_execution import private_root_file
+
+    current=ROOT/'current'
+    state=ROOT/'state'
+    journal_path=state/'installation.json'
+    if registry.path!=state/'supervisor.sqlite':
+        raise RuntimeError('unexpected supervisor authority location')
+    if os.path.lexists(state/'installation.json.pending') or os.path.lexists(PLIST.with_suffix('.pending')):
+        raise RuntimeError('interrupted installation requires reconciliation')
+    paths=(current,journal_path,registry.path,PLIST)
+    present=[]
+    for path in paths:
+        try:path.lstat()
+        except FileNotFoundError:continue
+        if path.is_symlink():raise RuntimeError('aliased installation evidence')
+        present.append(path)
+    if not present and not live and not any(state.iterdir()) and not any(ROOT.glob('previous-*')):
+        return None
+    if len(present)!=len(paths) or not current.is_dir():
+        raise RuntimeError('incomplete prior installation requires reconciliation')
+    for path in (journal_path,registry.path,PLIST,current/'manifest.json',current/'config.json'):
+        private_root_file(path)
+    manifest=verify_stage(current)
+    if any(p.stat().st_size>2*1024**2 for p in (journal_path,PLIST,current/'config.json')):
+        raise RuntimeError('prior installation records exceed their limits')
+    old=read_json(current/'config.json')
+    journal=read_json(journal_path)
+    expected=dict(old,source_sha=config['source_sha'],dependency_artifacts=config.get('dependency_artifacts',{}))
+    if (old.get('production_ready') is not False or config.get('production_ready') is not False
+            or canonical_json(expected)!=canonical_json(config)):
+        raise RuntimeError('production or changed-scope helper upgrade requires guarded rollout')
+    accounts={p['account']:dict(uid=p['uid'],gid=p['gid'],created=True) for p in old['projects']}
+    if (PLIST.read_bytes()!=launch_definition(old) or journal.get('status')!='installed_maintenance'
+            or 'pending_account' in journal or type(journal.get('schema_version')) is not int
+            or journal['schema_version']!=1 or journal.get('source_sha')!=manifest['source_sha']
+            or old['source_sha']!=manifest['source_sha'] or canonical_json(journal.get('accounts'))!=canonical_json(accounts)):
+        raise RuntimeError('installation identity or journal differs; reconciliation required')
+    return journal
+
+
 @contextmanager
 def preview_cutover(config, registry, live):
     """Upgrade only this sealed, maintenance-only helper under admission fences.
@@ -153,36 +206,38 @@ def preview_cutover(config, registry, live):
     Legacy project daemons, browsers, and service definitions are outside this
     cutover. Production helpers require the later guarded rollout procedure.
     """
+    journal=installed_preview(config,registry,live)
     with ExitStack() as fences:
-        if live:
+        if journal is not None:
             import fcntl
-            old=json.loads((ROOT/'current/config.json').read_text())
-            verify_stage(ROOT/'current')
-            fields=('repo','key','uid','gid','account','worktree','source_sha')
-            scoped=lambda c:sorted(tuple(p[k] for k in fields) for p in c['projects'])
-            if old.get('production_ready') is not False or config.get('production_ready') is not False or scoped(old)!=scoped(config):
-                raise RuntimeError('production or changed-scope helper upgrade requires guarded rollout')
+            from do_again.supervisor.macos_execution import MacOSProcesses, private_root_file
             for project in sorted(config['projects'],key=lambda p:p['key']):
                 path=ROOT/'state'/project['key']/'admission.lock'
                 if path.is_symlink() or path.parent.is_symlink():raise RuntimeError('aliased admission fence')
+                if path.exists():private_root_file(path)
                 file=fences.enter_context(path.open('a'))
                 fcntl.flock(file,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                if not os.path.samestat(path.lstat(),os.fstat(file.fileno())):
+                    raise RuntimeError('admission fence changed')
             # Recheck immediately before the service effect, while spawn and
             # operator-intent transitions are excluded by the same fences.
             for project in config['projects']:
-                if registry.status(Path(project['repo']))['intent']=='active':
-                    raise RuntimeError('authority admits execution; cutover deferred')
-            with sqlite3.connect(registry.path) as db:
+                status=registry.status(Path(project['repo']))
+                if status['intent']!='maintenance' or status['goal_revision']!=project['goal_revision']:
+                    raise RuntimeError('maintenance authority changed; cutover deferred')
+            with closing(sqlite3.connect(registry.path.as_uri()+'?mode=ro',uri=True)) as db:
                 if db.execute("SELECT 1 FROM execution WHERE state='started' LIMIT 1").fetchone():
                     raise RuntimeError('ambiguous execution blocks cutover')
-            from do_again.supervisor.macos_execution import MacOSProcesses
+                if {row[0] for row in db.execute('SELECT identity FROM projects')}!={p['key'] for p in config['projects']}:
+                    raise RuntimeError('registered project scope differs; cutover deferred')
             inventory=MacOSProcesses()
             if any(inventory.owned(p['uid']) for p in config['projects']):
                 raise RuntimeError('dedicated execution still active; cutover deferred')
-            run(['/bin/launchctl','bootout','system/'+LABEL])
-            stopped=subprocess.run(['/bin/launchctl','print','system/'+LABEL],capture_output=True)
-            if stopped.returncode!=113:raise RuntimeError('helper stop is uncertain; cutover deferred')
-        yield
+            for project in config['projects']:create_account(project,ROOT/'state/installation.json',journal)
+            if live:run(['/bin/launchctl','bootout','system/'+LABEL])
+        stopped=subprocess.run(['/bin/launchctl','print','system/'+LABEL],capture_output=True)
+        if stopped.returncode!=113:raise RuntimeError('helper stop is uncertain; cutover deferred')
+        yield journal
 
 
 def runtime_executables(config, current):
@@ -196,18 +251,22 @@ def runtime_executables(config, current):
 def install(stage):
     if sys.platform!='darwin' or os.geteuid()!=0:raise RuntimeError('administrator authentication required')
     os.umask(0o077)
+    if stage.resolve(strict=True)!=stage:raise RuntimeError('installation stage must be canonical')
     manifest=verify_stage(stage)
-    config=json.loads((stage/'config.json').read_text())
+    sys.path.insert(0,str(stage/'package'))
+    from do_again.core.schema import read_json
+    from do_again.supervisor.authority import AuthorityRegistry
+    from do_again.supervisor.macos_execution import project_routes
+    config=read_json(stage/'config.json')
     if config['source_sha']!=manifest['source_sha']:raise RuntimeError('configuration source mismatch')
-    if len(config['projects'])!=2 or len({p['uid'] for p in config['projects']})!=2:
+    if (len(config['projects'])!=2 or len({p['uid'] for p in config['projects']})!=2
+            or {p['account'] for p in config['projects']}!={'_doagain_da','_doagain_jp'}
+            or any('chat_assignment' in p for p in config['projects'])):
         raise RuntimeError('two independently scoped execution identities required')
-    if any(p['uid'] in (0,config['operator_uid']) for p in config['projects']):raise RuntimeError('invalid execution identity')
+    project_routes(config)
     secure_directory(ROOT)
     secure_directory(ROOT/'state',0o700)
     journal_path=ROOT/'state/installation.json'
-    existing_installation=journal_path.exists()
-    journal=json.loads(journal_path.read_text()) if existing_installation else {'schema_version':1,'accounts':{}}
-    if journal.get('pending_account'):raise RuntimeError('partial identity creation requires operator reconciliation')
     # No installer rewrites operator intent, live journals, browser bindings,
     # receipts, configurations, primary checkouts, or excluded project files.
     authority=Path(config['legacy_authority_path'])
@@ -216,62 +275,48 @@ def install(stage):
     current=ROOT/'current'
     live=subprocess.run(['/bin/launchctl','print','system/'+LABEL],capture_output=True)
     if live.returncode not in (0,113):raise RuntimeError('cannot establish supervisor service quiescence')
-    if current.exists() and not existing_installation:
-        raise RuntimeError('existing package has unknown installation provenance')
-    sys.path.insert(0,str(stage/'package'))
-    from do_again.supervisor.authority import AuthorityRegistry
     registry=AuthorityRegistry(Path(config['authority_path']),owner_uid=0)
-    if existing_installation and not registry.path.exists():
-        raise RuntimeError('previous installation lost its effect journal; reconciliation required')
-    if registry.path.exists():
-        for project in config['projects']:
-            if registry.status(Path(project['repo']))['intent'] not in {'maintenance','paused','stopped'}:
-                raise RuntimeError('existing authority admits work; upgrade deferred')
     legacy=AuthorityRegistry(authority,owner_uid=config['operator_uid'])
     for project in config['projects']:
-        from do_again.supervisor.macos_execution import project_from_dict
-        scoped=project_from_dict(project);scoped.validate(config['operator_uid'])
-        if scoped.key != project['key'] or project['account'] not in {'_doagain_da','_doagain_jp'}:
-            raise RuntimeError('invalid project scope')
         status=legacy.status(Path(project['repo']))
         if status['intent']!='maintenance' or status['goal_revision']!=project['goal_revision']:
             raise RuntimeError('operator admission changed after preparation')
     if config.get('production_ready') is not False:
         raise RuntimeError('initial installation must remain in maintenance')
-    if PLIST.exists() and not existing_installation:
-        raise RuntimeError('existing service definition has unknown provenance')
     runtimes=runtime_executables(config,current)
-    for project in config['projects']:create_account(project,journal_path,journal)
-    with preview_cutover(config,registry,live.returncode==0):
-        if current.exists():
+    with preview_cutover(config,registry,live.returncode==0) as journal:
+        fresh=journal is None
+        if fresh:
+            journal={'schema_version':1,'accounts':{}}
+            for project in config['projects']:create_account(project,journal_path,journal)
+        else:
             # Retain earlier immutable package. Effect journals always remain newer.
             previous=ROOT/('previous-'+uuid.uuid4().hex)
             os.rename(current,previous)
         os.rename(stage,current)
         for runtime in runtimes:runtime.chmod(0o755)
-        if not registry.path.exists():
+        if fresh:
+            if os.path.lexists(registry.path):raise RuntimeError('authority appeared during installation')
             registry.initialize()
             for project in config['projects']:
                 registry.set_intent(Path(project['repo']),'maintenance',goal_revision=project['goal_revision'])
         else:
             for project in config['projects']:
-                if registry.status(Path(project['repo']))['intent'] not in {'maintenance','paused','stopped'}:
+                if registry.status(Path(project['repo']))['intent']!='maintenance':
                     raise RuntimeError('existing authority admits work; upgrade deferred')
         for project in config['projects']:provision_worktree(config,project,current)
-        definition={'Label':LABEL,'ProgramArguments':[config['python'],'-I','-S','-B',str(current/'bootstrap.py')],
-                    'UserName':'root','RunAtLoad':True,'KeepAlive':{'SuccessfulExit':False},
-                    'WorkingDirectory':str(current),'EnvironmentVariables':{'PATH':'/usr/bin:/bin'},
-                    'StandardOutPath':str(ROOT/'state/helper.out.log'),
-                    'StandardErrorPath':str(ROOT/'state/helper.err.log')}
-        temporary=PLIST.with_suffix('.pending')
-        temporary.write_bytes(plistlib.dumps(definition));temporary.chmod(0o644)
-        os.chown(temporary,0,0);os.replace(temporary,PLIST)
-        run(['/bin/launchctl','bootstrap','system',str(PLIST)])
+        if fresh:
+            temporary=PLIST.with_suffix('.pending')
+            with temporary.open('xb') as stream:stream.write(launch_definition(config))
+            temporary.chmod(0o644)
+            os.chown(temporary,0,0);os.replace(temporary,PLIST)
+        if fresh or live.returncode==0:
+            run(['/bin/launchctl','bootstrap','system',str(PLIST)])
         journal['source_sha']=config['source_sha'];journal['status']='installed_maintenance'
         atomic(journal_path,journal)
-        print('SUPERVISOR_INSTALLED_MAINTENANCE')
+        print('SUPERVISOR_INSTALLED_MAINTENANCE' if fresh or live.returncode==0 else 'SUPERVISOR_UPDATED_UNLOADED')
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--stage',type=Path,required=True)
-    args=parser.parse_args();install(args.stage.resolve())
+    args=parser.parse_args();install(args.stage.absolute())
