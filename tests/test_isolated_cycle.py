@@ -1,18 +1,21 @@
 """Offline acceptance tests for the opt-in, non-autonomous coding-cycle primitive."""
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from receipt_fixture import offline_pass
 
 from do_again.core.schema import OperatorError
-from do_again.service.isolated_cycle import FIXED_TEST_SUITES, run_isolated_cycle, _docker_test, _limited_output
+from do_again.service.isolated_cycle import (
+    FIXED_TEST_SUITES, _docker_test, _limited_output, _stop_process, run_isolated_cycle,
+)
 
 
 class IsolatedCycleTests(unittest.TestCase):
@@ -171,6 +174,22 @@ class IsolatedCycleTests(unittest.TestCase):
         ):
             with self.subTest(suite=suite, report=report):
                 self.assertIsNone(self._offline(suite, report))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_cleanup_confirms_child_exit_when_group_signal_is_denied(self):
+        for state in (0, None):
+            child = Mock(pid=1234)
+            child.poll.return_value = state
+            with self.subTest(state=state), patch.object(os, "getsid", return_value=child.pid), \
+                    patch.object(os, "getpgid", return_value=child.pid), \
+                    patch.object(os, "killpg", side_effect=PermissionError):
+                _stop_process(child)
+                self.assertEqual(child.kill.call_count, int(state is None))
+                child.wait.assert_called_once_with(timeout=2)
+                if state is None:
+                    child.kill.side_effect = PermissionError
+                    with self.assertRaisesRegex(OperatorError, "could not stop"):
+                        _stop_process(child)
 
     def test_command_limit_rejects_oversize_instead_of_scoring_a_prefix(self):
         command = [sys.executable, "-IB", "-c", "print('a' * 4096)"]

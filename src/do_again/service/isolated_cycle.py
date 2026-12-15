@@ -46,6 +46,15 @@ def _stop_process(proc: subprocess.Popen) -> None:
             proc.kill()
     except ProcessLookupError:
         pass
+    except PermissionError:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            except PermissionError as exc:
+                if proc.poll() is None:
+                    raise OperatorError("could not stop the owned isolated process") from exc
     try:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired as exc:
