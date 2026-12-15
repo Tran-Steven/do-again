@@ -168,11 +168,14 @@ def generation(status: dict) -> tuple[str, int]:
     return revision, status["epoch"]
 
 
+def target_path(state: Path, project: str, revision: str, url: str) -> Path:
+    return state / "target-open" / (request_fingerprint([project, revision, url]) + ".json")
+
+
 def reserve_target(state: Path, project: str, revision: str, url: str) -> None:
-    key = request_fingerprint([project, revision, url])
+    path = target_path(state, project, revision, url)
     try:
-        reserve_bytes(state / "target-open" / (key + ".json"),
-                      canonical_json({"opened_for": key, "reserved_at": time.time()}))
+        reserve_bytes(path, canonical_json({"opened_for": path.stem, "reserved_at": time.time()}))
     except FileExistsError:
         raise BrowserError("reconcile the previous target opening") from None
 

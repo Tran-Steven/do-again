@@ -154,12 +154,38 @@ class ServiceRuntimeTests(unittest.TestCase):
         surface.enter.assert_not_called()
         self.assertTrue(daemon._pending_outbox(agent.state_dir))
 
+    def test_legacy_or_indeterminate_browser_lease_blocks_another_one_shot_owner(self):
+        agent, _ = self._poller_setup()
+        layout = runtime_layout(agent.repo)
+        args = [*runtime._agent_argv(layout)[3:], "--once"]
+        with (patch.object(daemon.admission, "require_active"), patch.object(daemon, "Agent") as create,
+              patch.object(runtime, "pid_alive", return_value=True) as live):
+            for folder in ("leases", "projects"):
+                path = layout.root.parents[1] / "browser" / folder / (layout.key + ".json")
+                for pid in (321, True, None, "321"):
+                    row = dict(repo=str(layout.repo), active=True, daemon_pid=pid)
+                    daemon.atomic_json(path, row)
+                    with self.subTest(folder=folder, pid=pid), self.assertRaises(OperatorError):
+                        daemon.main(args)
+                    self.assertEqual(json.loads(path.read_text()), row)
+                daemon.atomic_json(path, dict(row, daemon_pid=321))
+                live.return_value = None
+                with self.assertRaises(OperatorError):
+                    daemon.main(args)
+                live.return_value = False
+                self.assertIsNone(runtime.browser_lease_pid(layout))
+                self.assertIs(json.loads(path.read_text())["active"], True)
+                path.unlink()
+                live.return_value = True
+            create.assert_not_called()
+
     def test_once_preserves_the_live_monitor_and_reports_delivery_separately(self):
         agent, _ = self._poller_setup()
         layout = runtime_layout(agent.repo)
         args = [*runtime._agent_argv(layout)[3:], "--once"]
         with (patch.object(daemon.admission, "require_active"), patch.object(daemon, "Agent") as create,
-              patch.object(daemon.signal, "signal"), patch.object(daemon, "activate_project") as activate,
+              patch.object(daemon.signal, "signal") as handlers, patch.object(daemon, "activate_project") as activate,
+              patch.object(runtime, "pid_alive", return_value=True),
               patch.object(daemon, "deactivate_project") as release, patch.object(daemon, "stop_if_unused") as stop,
               patch.object(daemon, "ensure_browser_running") as start, patch.object(daemon, "check_liveness") as wake):
             with daemon.exclusive_guard(layout.state_dir / "browser_monitor.lock", 0) as held:
@@ -173,6 +199,19 @@ class ServiceRuntimeTests(unittest.TestCase):
             start.assert_not_called()
             stop.assert_not_called()
             daemon._queue_receipt(layout.state_dir, terminal("offline", layout.state_dir))
+
+            def interrupt(*, once):
+                handlers.call_args.args[1](0, None)
+                return 0
+
+            create.return_value.run.side_effect = interrupt
+            self.assertEqual(daemon.main(args), 0)
+            activate.assert_not_called()
+            self.assertTrue(daemon._pending_outbox(layout.state_dir))
+            create.return_value.run.side_effect = None
+            lease = layout.root.parents[1] / "browser" / "leases" / (layout.key + ".json")
+            activate.side_effect = lambda repo: daemon.atomic_json(
+                lease, dict(repo=str(repo), active=True, daemon_pid=os.getpid()))
             with patch.object(daemon, "_drain_browser_outbox", side_effect=daemon.BrowserAuthRequired("expired")):
                 self.assertEqual(daemon.main(args), 0)
             self.assertEqual(json.loads((layout.state_dir / "browser_status.json").read_text())["state"],
@@ -181,7 +220,18 @@ class ServiceRuntimeTests(unittest.TestCase):
             release.assert_called_once()
             stop.assert_called_once()
             wake.assert_not_called()
-            self.assertEqual(create.return_value.run.call_count, 2)
+            self.assertEqual(create.return_value.run.call_count, 3)
+
+            def replace_owner(*args, **kwargs):
+                daemon.atomic_json(lease, dict(repo=str(layout.repo), active=True, daemon_pid=os.getpid() + 1))
+                return 0
+
+            lease.unlink()
+            with patch.object(daemon, "_drain_browser_outbox", side_effect=replace_owner):
+                self.assertEqual(daemon.main(args), 0)
+            self.assertEqual(json.loads(lease.read_text())["daemon_pid"], os.getpid() + 1)
+            release.assert_called_once()
+            stop.assert_called_once()
 
     def test_browser_monitor_rejects_alternate_control_and_state_before_starting(self):
         layout, _ = self._control_setup()

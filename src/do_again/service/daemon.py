@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from secrets import token_hex
 import re
 import signal
@@ -30,7 +31,7 @@ from ..browser.errors import BrowserSubmissionUncertain
 from ..browser.notifications import challenge, marker_for
 from ..browser import runtime as browser_runtime
 from ..browser.runtime import _file_lock
-from .runtime import runtime_layout
+from .runtime import RuntimeLayout, browser_lease_pid, runtime_layout
 from .liveness import check_liveness
 from . import receipt_proof, wakes
 from ..supervisor import admission
@@ -660,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
     if canary.reserved(state_dir) or (isinstance(layout.state_dir, Path) and canary.reserved(layout.state_dir)):
         return 2
     if not layout.browser_enabled:
-        return _serve(args, repo, state_dir, browser_enabled=False)
+        return _serve(args, layout, state_dir)
     if (Path(args.control_worktree).resolve() != layout.control_worktree or state_dir != layout.state_dir
             or args.branch != layout.branch or args.remote != layout.remote
             or Path(args.policy).absolute() != layout.policy_path):
@@ -669,10 +670,13 @@ def main(argv: list[str] | None = None) -> int:
     with exclusive_guard(state_dir / "browser_monitor.lock", time.monotonic()) as acquired:
         if not acquired:
             raise OperatorError("a browser monitor already owns this project")
-        return _serve(args, repo, state_dir, browser_enabled=True)
+        if browser_lease_pid(layout) is not None:
+            raise OperatorError("a previous browser monitor still owns this project")
+        return _serve(args, layout, state_dir)
 
 
-def _serve(args: argparse.Namespace, repo: Path, state_dir: Path, *, browser_enabled: bool) -> int:
+def _serve(args: argparse.Namespace, layout: RuntimeLayout, state_dir: Path) -> int:
+    repo, browser_enabled = layout.repo, layout.browser_enabled
     browser_monitor_stop = threading.Event()
     browser_work = threading.Event()
     browser_thread: threading.Thread | None = None
@@ -716,6 +720,8 @@ def _serve(args: argparse.Namespace, repo: Path, state_dir: Path, *, browser_ena
         result = agent.run(once=args.once)
         if (browser_enabled and args.once and not browser_monitor_stop.is_set()
                 and (_pending_outbox(state_dir) or _read_uncertain_delivery(state_dir))):
+            if browser_lease_pid(layout) is not None:
+                raise OperatorError("browser owner changed during the supervised pass")
             activate_project(repo)
             leased = True
             _browser_tick(agent, repo, state_dir, continuous=False)
@@ -726,6 +732,8 @@ def _serve(args: argparse.Namespace, repo: Path, state_dir: Path, *, browser_ena
             browser_thread.join(timeout=2.0)
         if leased:
             try:
+                if browser_lease_pid(layout) != os.getpid():
+                    raise OperatorError("browser lease changed during shutdown")
                 deactivate_project(repo)
                 stop_if_unused()
             except Exception as exc:

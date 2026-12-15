@@ -63,14 +63,14 @@ def _verification_prompt(request: dict, branch: str) -> str:
     )
 
 
-def _verification_target(chat_url: str, timeout: float):
+def _verification_target(chat_url: str, timeout: float, open_target):
     browser = ensure_browser_running(verify_auth=True)
     port = int(browser.get("port") or 0)
     if not port:
         raise BrowserError("automation browser did not report a CDP port")
     target = _find_chatgpt_target(port, chat_url)
     if target is None:
-        target = cdp.create_target(port, chat_url, background=True)
+        target = open_target(port)
     context_deadline = time.monotonic() + 20
     while True:
         try:
@@ -101,7 +101,9 @@ def _verification_authority(layout) -> str:
     if service_status(layout.repo).get("running") is not True:
         raise ServiceError("a new verification requires the approved background service to be running")
     try:
-        return request_fingerprint(admission.require_active(layout.repo, timeout=3.0))
+        status = admission.require_active(layout.repo, timeout=3.0)
+        wakes.generation(status)
+        return request_fingerprint(status)
     except OperatorError as exc:
         raise ServiceError("verification requires active project admission") from exc
 
@@ -109,20 +111,51 @@ def _verification_authority(layout) -> str:
 _SAVED_ROUTE_FIELDS = ("observed_route", "required_route", "prior_matches", "prompt_sha256")
 
 
+def _opening_scope(root: Path, binding: dict) -> tuple[Path, str, str, str]:
+    return root, binding["project"], "verify", browser_runtime._chat_id(binding["chat_url"])
+
+
+def _opening_digest(path: Path) -> str | None:
+    if control_stat(path.parent.parent, path) is None:
+        return None
+    claim = read_record(path)
+    if (set(claim) != {"opened_for", "reserved_at"} or claim["opened_for"] != path.stem
+            or type(claim["reserved_at"]) not in (int, float) or not math.isfinite(claim["reserved_at"])
+            or claim["reserved_at"] <= 0):
+        raise ServiceError("verification tab opening lacks exact evidence")
+    return request_fingerprint(claim)
+
+
 def _send_verification(layout, binding: dict, pending: Path, timeout: float) -> None:
     authority = _verification_authority(layout)
-    target = _verification_target(binding["chat_url"], timeout)
-    request = _verification_request("verify-" + uuid.uuid4().hex[:16], datetime.now(timezone.utc))
-    prompt = _verification_prompt(request, layout.branch)
-    identity = dict(schema_version=1, request=request, binding_sha256=request_fingerprint(binding), authority_sha256=authority,
-                    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
-    evidence = {}
+    scope = _opening_scope(pending.parent, binding)
+    opening = wakes.target_path(*scope)
+    opened = _opening_digest(opening)
 
     def guard() -> None:
         _control_guard(layout)
         if (runtime_layout(layout.repo) != layout or _verification_binding(layout) != binding
-                or _verification_authority(layout) != authority):
+                or _verification_authority(layout) != authority or _opening_digest(opening) != opened):
             raise ServiceError("verification destination or service changed before dispatch")
+
+    def open_target(port: int):
+        nonlocal opened
+        guard()
+        wakes.reserve_target(*scope)
+        opened = _opening_digest(opening)
+        if opened is None:
+            raise ServiceError("missing verification tab reservation")
+        created = cdp.create_target(port, binding["chat_url"], background=True)
+        guard()
+        return created
+
+    target = _verification_target(binding["chat_url"], timeout, open_target)
+    request = _verification_request("verify-" + uuid.uuid4().hex[:16], datetime.now(timezone.utc))
+    prompt = _verification_prompt(request, layout.branch)
+    identity = dict(schema_version=1, request=request, binding_sha256=request_fingerprint(binding),
+                    authority_sha256=authority, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                    opening_sha256=opened)
+    evidence = {}
 
     def reserve() -> None:
         guard()
@@ -136,7 +169,8 @@ def _send_verification(layout, binding: dict, pending: Path, timeout: float) -> 
     def before_press() -> bool:
         saved = read_record(pending)
         if (saved.get("dispatch_sha256") != request_fingerprint(evidence)
-                or saved.get("authority_sha256") != authority or _pending_request(saved, binding) != request):
+                or saved.get("authority_sha256") != authority or _pending_request(saved, binding) != request
+                or saved.get("opening_sha256") != opened):
             return False
         guard()
         return True
@@ -262,11 +296,21 @@ def verify_project(path: str = ".", *, timeout_seconds: float = 90.0) -> int:
             try:
                 reserve_bytes(history, canonical_json(dict(result, control_head=head)) + b"\n")
             except FileExistsError:
-                previous = read_record(history)
-                saved_head = previous.pop("control_head", None)
-                if (not isinstance(saved_head, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", saved_head)
-                        or request_fingerprint(previous) != request_fingerprint(result)):
-                    raise ServiceError("verification conflicts with existing completion evidence")
+                pass
+            previous = read_record(history)
+            saved_head = previous.pop("control_head", None)
+            if (not isinstance(saved_head, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", saved_head)
+                    or request_fingerprint(previous) != request_fingerprint(result)
+                    or request_fingerprint(read_record(pending)) != request_fingerprint(row)):
+                raise ServiceError("verification conflicts with existing completion evidence")
+            if row.get("opening_sha256"):
+                opening = wakes.target_path(*_opening_scope(root, binding))
+                digest = _opening_digest(opening)
+                if digest is not None:
+                    if digest != row["opening_sha256"]:
+                        raise ServiceError("verification tab reservation changed during reconciliation")
+                    opening.unlink()
+                    sync_directory(opening.parent)
             pending.unlink()
             sync_directory(root)
             if receipt["state"] != "succeeded":

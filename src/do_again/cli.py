@@ -48,6 +48,7 @@ from .service.runtime import (
     _default_policy,
     _ensure_control_worktree,
     _ensure_remote_control_branch,
+    browser_lease_pid,
     find_repo,
     install_service,
     run_foreground,
@@ -572,10 +573,12 @@ def _service_action(action: str, path: str) -> int:
         except (ServiceError, OperatorError, ValueError, OSError) as exc:
             print(f"do-again: optional project details unavailable: {exc}", file=sys.stderr)
         value = stop_service(repo) if action == "stop" else uninstall_service(repo)
-        if (value.get("running") is not False or value.get("stopped", True) is not True
+        if (value.get("running") is not False or value.get("stopped") is not True or value.get("pid") is not None
                 or action == "uninstall" and value.get("installed") is not False):
             raise ServiceError("service change is unconfirmed, retaining the project browser lease")
         if layout is not None and layout.browser_enabled:
+            if browser_lease_pid(layout) is not None:
+                raise ServiceError("a live browser owner remains, retaining the project lease")
             deactivate_project(repo)
             stop_if_unused()
     except (ServiceError, BrowserError, OperatorError, OSError) as exc:

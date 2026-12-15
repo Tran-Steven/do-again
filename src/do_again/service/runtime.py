@@ -17,11 +17,12 @@ from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 from ..core.control import (
-    clean_control_head, origin_address, project_settings, read_record_bytes, verified_control_address,
+    clean_control_head, control_stat, origin_address, project_settings, read_journal, read_record_bytes, verified_control_address,
 )
 from ..core.schema import OperatorError
 from ..supervisor.admission import reject_legacy_runtime
 from ..platforms.detect import detect_platform
+from ..platforms.process import pid_alive
 from ..platforms.linux import service_definition_path as linux_service_definition_path
 from ..platforms.macos import launchd_state, service_definition_path as macos_service_definition_path
 from ..platforms.windows import service_name as windows_service_name
@@ -155,6 +156,31 @@ def _service_identity(repo: Path, *, branch: str = "", remote: str = "", policy_
         stdout_log=root / "logs" / "agent.out.log",
         stderr_log=root / "logs" / "agent.err.log",
     )
+
+
+def browser_lease_pid(layout: RuntimeLayout) -> int | None:
+    """Observe the dedicated lease or its older project record without repairing either."""
+    root = layout.root.parents[1] / "browser"
+    for folder in ("leases", "projects"):
+        path = root / folder / (layout.key + ".json")
+        if control_stat(root, path) is None:
+            continue
+        row = read_journal(path, "project browser lease")
+        active, pid = row.get("active"), row.get("daemon_pid")
+        if row.get("key", layout.key) != layout.key or row.get("repo", str(layout.repo)) != str(layout.repo):
+            raise OperatorError("browser lease belongs to another project")
+        if active is False and pid is None:
+            return None
+        if folder == "projects" and "active" not in row and "daemon_pid" not in row and row.get("repo"):
+            return None
+        if (active is not True or not row.get("repo") or type(pid) is not int
+                or not 0 < pid <= 2**31 - 1):
+            raise OperatorError("unverified browser lease owner")
+        alive = pid_alive(pid)
+        if type(alive) is not bool:
+            raise OperatorError("unknown browser owner liveness")
+        return pid if alive else None
+    return None
 
 
 def _default_policy() -> dict[str, Any]:

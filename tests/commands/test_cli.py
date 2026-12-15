@@ -227,13 +227,19 @@ class CliOnboardingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self.make_repo(Path(tmp))
             (repo / "do-again.toml").write_text("[do_again]\nbrowser = true\n")
-            with (patch.object(cli, "stop_service", return_value={"running": False, "stopped": False}),
+            with (patch.object(cli, "stop_service", return_value={"running": False, "stopped": False}) as stop,
+                  patch.object(cli, "browser_lease_pid", return_value=321) as owner,
                   patch.object(cli, "uninstall_service", return_value={"installed": True, "running": False}),
                   patch.object(cli, "deactivate_project") as release,
                   patch.object(cli, "stop_if_unused") as close,
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
                 for action in ("stop", "uninstall"):
                     self.assertEqual(cli._service_action(action, str(repo)), 1)
+                for status in ({"running": False}, {"running": False, "stopped": True, "pid": 321},
+                               {"running": False, "stopped": True}):
+                    stop.return_value = status
+                    self.assertEqual(cli._service_action("stop", str(repo)), 1)
+                owner.assert_called_once()
                 release.assert_not_called()
                 close.assert_not_called()
 
@@ -369,6 +375,65 @@ class CliOnboardingTests(unittest.TestCase):
         for secret in ("PRIVATE_DATA", "chatgpt.com", "setup verification", str(self.repo)):
             self.assertNotIn(secret, record)
         self.assertEqual(json.loads(record)["dispatch"]["observed_route"], self.route)
+
+    def test_lost_verify_tab_reply_requires_observation_before_a_new_opening(self):
+        self._verification()
+        self.existing.return_value = None
+        self.create_target.side_effect = commands.cdp.CdpTimeoutError("lost tab reply")
+        self.assertIn("lost tab reply", self._verify(1))
+        self.assertIn("previous target", self._verify(1))
+        self.create_target.assert_called_once()
+        self.send.assert_not_called()
+        marker, = (self.pending.parent / "target-open").glob("*.json")
+        digest = request_fingerprint(json.loads(marker.read_bytes()))
+        self.existing.return_value = self.target
+        self._verify(0)
+        self.assertFalse(marker.exists())
+        history = self.pending.parent / (self.requests[0]["request_id"] + ".json")
+        self.assertEqual(json.loads(history.read_bytes())["opening_sha256"], digest)
+        self.existing.return_value = None
+        self.create_target.side_effect = None
+        self.create_target.return_value = self.target
+        self._verify(0)
+        self.assertEqual(self.create_target.call_count, 2)
+        self.assertEqual(len({request["request_id"] for request in self.requests}), 2)
+
+    def test_goal_change_during_verify_tab_creation_stops_before_composing(self):
+        self._verification()
+        self.existing.return_value = None
+        self.create_target.return_value = self.target
+        initial = self.admission.return_value
+        self.admission.side_effect = [initial, initial, initial | {"goal_revision": "new"}]
+        self.assertIn("changed before dispatch", self._verify(1))
+        self.create_target.assert_called_once()
+        self.send.assert_not_called()
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(len(list((self.pending.parent / "target-open").glob("*.json"))), 1)
+
+    def test_replaced_verify_journal_during_completion_preserves_both_records(self):
+        self._verification()
+        self.existing.return_value = None
+        self.create_target.return_value = self.target
+        reserve = commands.reserve_bytes
+        originals = []
+
+        def replace(path, data):
+            reserve(path, data)
+            if path.name.startswith("verify-"):
+                originals.append(self.pending.read_bytes())
+                self.pending.write_bytes(b'{"state":"changed"}')
+
+        with patch.object(commands, "reserve_bytes", side_effect=replace):
+            self.assertIn("conflicts", self._verify(1))
+        self.assertEqual(self.pending.read_bytes(), b'{"state":"changed"}')
+        marker, = (self.pending.parent / "target-open").glob("*.json")
+        self.pending.write_bytes(originals[0])
+        self.service.return_value = {"running": False}
+        self.admission.side_effect = AssertionError("readback must stay passive")
+        self._verify(0)
+        self.assertFalse(marker.exists())
+        self.send.assert_called_once()
+        self.create_target.assert_called_once()
 
     def test_verify_cannot_press_after_pause_resume_during_reservation(self):
         self._verification()
