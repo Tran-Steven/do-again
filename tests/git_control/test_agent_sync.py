@@ -247,7 +247,7 @@ class AgentSyncTests(unittest.TestCase):
         request, head = self.queued_status()
         self.assertEqual(self.agent.synced_control_head(), head)
         path = self.agent.requests_dir / (request["request_id"] + ".json")
-        relative = path.relative_to(self.control).as_posix()
+        relative = path.relative_to(self.agent.control_worktree).as_posix()
         original = path.read_bytes()
         for flag in ("assume-unchanged", "skip-worktree"):
             with self.subTest(flag=flag):
@@ -274,14 +274,30 @@ class AgentSyncTests(unittest.TestCase):
         atomic_json(scratch, {"keep": True})
         self.agent.sync()
         self.assertEqual(self.agent.synced_control_head(), head)
-        receipt = self.agent.receipts_dir / (request["request_id"] + ".json")
-        atomic_json(receipt, dict(request_id=request["request_id"], state="succeeded"))
-        self.assertEqual(git(self.control, "status", "--porcelain"), "")
-        with self.assertRaisesRegex(OperatorError, "untracked control"):
+        for suffix in (".json", ".JSON"):
+            with self.subTest(suffix=suffix):
+                receipt = self.agent.receipts_dir / (request["request_id"] + suffix)
+                atomic_json(receipt, dict(request_id=request["request_id"], state="succeeded"))
+                self.assertEqual(git(self.control, "status", "--porcelain"), "")
+                with self.assertRaisesRegex(OperatorError, "untracked control"):
+                    self.agent.sync()
+                self.assertIsNone(self.agent.synced_control_head())
+                self.assertTrue(receipt.exists())
+                receipt.unlink()
+        self.assertTrue(scratch.exists())
+
+    def test_request_and_receipt_names_cannot_alias_by_case_across_platforms(self):
+        request, _ = self.queued_status()
+        rid = request["request_id"].upper()
+        relative = Path("automation/do_again/receipts") / (rid + ".json")
+        atomic_json(self.seed / relative, dict(request_id=rid, state="succeeded"))
+        git(self.seed, "add", str(relative))
+        git(self.seed, "commit", "-qm", "case alias")
+        git(self.seed, "push", "relay", "operator-control")
+        with self.assertRaisesRegex(OperatorError, "ambiguous control record casing"):
             self.agent.sync()
         self.assertIsNone(self.agent.synced_control_head())
-        self.assertTrue(receipt.exists())
-        self.assertTrue(scratch.exists())
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control"), git(self.seed, "rev-parse", "HEAD"))
 
     def test_isolated_observation_cannot_publish_a_local_only_commit(self):
         self.agent.policy["allowed_operations"] = ["isolated_patch"]

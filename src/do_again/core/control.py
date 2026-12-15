@@ -32,23 +32,42 @@ def clean_control_head(control: Path, branch: str, expected: str | None) -> str:
     if (len(commits) != 1 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commits[0])
             or expected is not None and commits[0] != expected or any(not line.startswith("# ") for line in lines)):
         raise OperatorError("control worktree changed during publication")
+    _check_control_index(control)
+    return commits[0]
+
+
+def _check_control_index(control: Path) -> None:
+    """Keep request IDs distinct even when checkout paths ignore case."""
     try:
-        index = control_git(control, "--no-optional-locks", "ls-files", "--cached", "--others", "--stage",
-                            "-v", "-z", "--", "automation/do_again", timeout=3)
+        index = control_git(control, "--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files",
+                            "--cached", "--others", "--stage", "-v", "-z", "--",
+                            ":(icase)automation/do_again", timeout=3)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise OperatorError("unavailable control index") from exc
     if index.returncode or index.stderr or (index.stdout and not index.stdout.endswith(b"\0")):
         raise OperatorError("incomplete control index")
+    names = {}
     for entry in index.stdout.split(b"\0"):
         if not entry:
             continue
         if entry.startswith(b"? "):
-            if entry.endswith(b".json"):
+            if entry[-5:].lower() == b".json":
                 raise OperatorError("untracked control file cannot prove an exact committed request or terminal receipt")
             continue
         if not entry.startswith((b"H 100644 ", b"H 100755 ")):
             raise OperatorError("hidden or indirect control record")
-    return commits[0]
+        path = entry.partition(b"\t")[2]
+        if not path:
+            raise OperatorError("incomplete control index")
+        if path[-5:].lower() != b".json":
+            continue
+        parent, _, filename = path.rpartition(b"/")
+        if parent.lower() not in (b"automation/do_again/requests", b"automation/do_again/receipts",
+                                  b"automation/do_again/claims", b"automation/do_again/cancellations"):
+            continue
+        original = names.setdefault(filename.lower(), filename)
+        if original != filename or parent != parent.lower() or not filename.endswith(b".json"):
+            raise OperatorError("ambiguous control record casing")
 
 
 def control_git(control: Path, *args, timeout=10, text=False):
