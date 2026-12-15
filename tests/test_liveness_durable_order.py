@@ -71,6 +71,34 @@ class DurableLivenessOrderTests(unittest.TestCase):
         os.utime(older, (self.now, self.now))
         self.assertEqual(liveness._latest_goal(self.control)["request_id"], "newer-request")
 
+    def test_stop_wins_tied_times_even_when_active_id_sorts_last(self):
+        stamp = self.now - 60
+        for stop in ("completed", "paused", "validated_complete", "blocked"):
+            with self.subTest(stop=stop):
+                self._record(self.requests, "a-stop", "issued_at_utc", stamp, continuation={"goal_state": stop})
+                self._record(self.requests, "z-run", "issued_at_utc", stamp, continuation={"goal_state": "in_progress"})
+                self.assertEqual(liveness._latest_goal(self.control)["goal_state"], stop)
+        for name, state in (("a-stop", "paused"), ("z-run", "in_progress")):
+            path = self.requests / f"{name}.json"
+            path.write_text(json.dumps({"continuation": {"goal_state": state}}))
+            os.utime(path, (stamp, stamp))
+        self.assertEqual(liveness._latest_goal(self.control)["goal_state"], "paused")
+
+    def test_unrelated_receipt_cannot_cut_short_the_execution_handoff_deadline(self):
+        self._record(self.requests, "waiting-request", "issued_at_utc", self.now - 50,
+                     continuation={"goal_state": "waiting_for_execution", "goal_id": "main-goal"})
+        self._record(self.receipts, "waiting-request", "finished_at_utc", self.now - 20, state="succeeded")
+        self._record(self.receipts, "other-receipt", "finished_at_utc", self.now - 10, state="succeeded")
+        with patch.object(liveness.time, "time", return_value=self.now):
+            self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "waiting_for_execution")
+            path = self._record(self.requests, "other-receipt", "issued_at_utc", self.now - 120,
+                                continuation={"goal_state": "in_progress", "goal_id": "other-goal"})
+            digest = liveness.request_fingerprint(json.loads(path.read_text()))
+            self._record(self.receipts, "other-receipt", "finished_at_utc", self.now - 10,
+                         state="succeeded", request_fingerprint=digest)
+            self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "waiting_for_execution")
+            self.assertFalse(liveness.queue_snapshot(self.control, self.now).latest_bound)
+
     def test_restoring_old_receipt_cannot_reset_continuation_budget(self):
         older = self._record(
             self.receipts, "older-request", "finished_at_utc", self.now - 7200

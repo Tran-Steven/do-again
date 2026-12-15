@@ -200,16 +200,19 @@ class LivenessIntegrationTests(unittest.TestCase):
         self.assertEqual(state["attempts"], 1)
         mocks[-1].assert_called_once()
 
-    def _negative(self, rid, now):
+    def _negative(self, rid, now, *, fields=None, observed=None, execution=None, terminal=None):
         from datetime import datetime, timezone
         from do_again.core.progress import inputs_digest
         from do_again.core.schema import atomic_json, request_fingerprint
         request = {"request_id": rid, "operation": "check", "args": {"case": "one"},
                    "continuation": {"goal_id": "same-goal"}}
+        request.update(fields or {})
         digest = request_fingerprint(request)
-        result = {"request_fingerprint": digest, "result": {"returncode": 1, "timed_out": False}}
+        result = {"request_fingerprint": digest, "result": {"returncode": 1, "timed_out": False} | (observed or {})}
+        result.update(execution or {})
         receipt = {"request_id": rid, "request_fingerprint": digest, "state": "failed", "result": result,
                    "finished_at_utc": datetime.fromtimestamp(now, timezone.utc).isoformat()}
+        receipt.update(terminal or {})
         atomic_json(self.receipts.parent / "requests" / f"{rid}.json", request)
         atomic_json(self.receipts / f"{rid}.json", receipt)
         atomic_json(self.state / "ledger" / f"{rid}.json", {
@@ -219,6 +222,88 @@ class LivenessIntegrationTests(unittest.TestCase):
                 "observation_sha256": request_fingerprint(result), "inputs_sha256": inputs_digest(request),
                 "kind": "uncertainty_reduced", "decision_sha256": "b"*64,
                 "before": ["a"*64, "b"*64], "after": ["b"*64]}
+
+    def test_equivalent_empty_inputs_cannot_renew_a_preexisting_uncertain_wake(self):
+        from do_again.core.schema import atomic_json, request_fingerprint
+        from do_again.core.progress import inputs_digest
+
+        mocks = self._mock_browser()
+        now = time.time()
+        review = self._negative("failed-old", now - 200)
+        inputs = dict(operation="check", args={"case": "one"})
+        old = request_fingerprint(dict(inputs, expected=None, limits=None))
+        self.assertEqual(inputs_digest(inputs), inputs_digest(dict(inputs, expected={}, limits={})))
+        self.assertNotEqual(old, inputs_digest(inputs))
+        path = self.state / "progress_review.json"
+        atomic_json(path, review | {"inputs_sha256": old})
+        reviewed = liveness.reviewed_progress(self.control, self.state, {"goal_id": "same-goal"}, "v1", now)
+        legacy_key = request_fingerprint({"inputs": old, "decision": review["decision_sha256"]})
+        self.assertTrue(reviewed.matches(legacy_key))
+        binding = liveness.wakes.authority(self.repo)
+        revision = liveness.wakes.queue_revision(self.control, self.state)
+        fence = liveness.wakes.Fence(self.repo, self.control, self.state, revision, binding, lambda: True)
+        old_wake = fence.reservation("idle", {"progress": legacy_key})
+        old_wake.claim(fence, now - 120, liveness.wakes.marker_for(old_wake.identity))
+        fresh = self._negative("failed-new", now - 1, fields={"expected": {}, "limits": {}})
+        atomic_json(path, fresh)
+        self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "stalled_idle_handoff")
+        mocks[-1].assert_not_called()
+
+    def test_bound_but_contradictory_execution_cannot_count_as_progress(self):
+        from do_again.core.schema import OperatorError, atomic_json
+
+        now = time.time()
+        for change in (dict(execution={"operation": "other"}), dict(observed={"state": "succeeded"}),
+                       dict(terminal={"operation": "other"}), dict(terminal={"started_at_utc": "2099-01-01T00:00:00Z"}),
+                       dict(fields={"issued_at_utc": "2099-01-01T00:00:00Z"})):
+            with self.subTest(change=change):
+                review = self._negative("failed-001", now - 1, **change)
+                atomic_json(self.state / "progress_review.json", review)
+                with self.assertRaises(OperatorError):
+                    liveness.reviewed_progress(self.control, self.state, {"goal_id": "same-goal"}, "v1", now)
+
+    def test_reviewed_correction_must_remain_on_the_bound_branch(self):
+        from do_again.core.schema import OperatorError, atomic_json
+
+        now = time.time()
+        before = dict(repo_branch="work", repo_head="a"*40)
+        after = dict(repo_branch="work", repo_head="b"*40)
+
+        def check(branch):
+            review = self._negative(
+                "changed-001", now - 1, fields=dict(operation="git_commit", expected=before),
+                observed=dict(state="succeeded", returncode=0, base_sha=before["repo_head"], authority=after),
+                execution=dict(operation="git_commit", authority_before=before,
+                               authority_after=dict(after, repo_branch=branch)),
+                terminal=dict(operation="git_commit", state="succeeded"),
+            )
+            atomic_json(self.state / "progress_review.json", review | {"kind": "correction_applied"})
+            return liveness.reviewed_progress(self.control, self.state, {"goal_id": "same-goal"}, "v1", now)
+
+        self.assertEqual(check("work").kind, "correction_applied")
+        with self.assertRaises(OperatorError):
+            check("wrong")
+
+    def test_stale_destination_and_full_chat_do_not_reserve_or_repeat_a_wake(self):
+        mocks = self._mock_browser()
+        tick = lambda: liveness.check_liveness(self.repo, self.control, self.state)
+        mocks[3].return_value = {"busy": False, "url": "https://chatgpt.com/c/wrong"}
+        self.assertEqual(tick(), "blocked")
+        mocks[3].return_value["url"] = "https://chatgpt.com/c/project"
+        mocks[4].return_value = "full"
+        self.assertEqual(tick(), "stalled_context_limit")
+        opened = mocks[0].call_count
+        self.assertEqual(tick(), "stalled_context_limit")
+        self.assertEqual(mocks[0].call_count, opened)
+        self.assertFalse((self.state / "wake-history").exists())
+        mocks[-1].assert_not_called()
+        successor = "https://chatgpt.com/c/successor"
+        mocks[1].return_value = {"chat_url": successor}
+        mocks[3].return_value["url"] = successor
+        mocks[4].return_value = ""
+        self.assertEqual(tick(), "recovering")
+        mocks[-1].assert_called_once()
+        self.assertEqual(mocks[-1].call_args.kwargs["expected_chat_url"], successor)
 
     def test_unknown_activity_and_malformed_or_unrelated_evidence_block_idle(self):
         mocks = self._mock_browser()

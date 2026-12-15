@@ -193,6 +193,48 @@ class LocalSessionRecapTests(unittest.TestCase):
         self.assertEqual(report["receipt_evidence"]["repeated_blockers"], 1)
         self.assertEqual(report["latest_review"], "none")
 
+    def test_empty_defaults_count_as_the_same_failure_and_conflicting_operation_is_excluded(self):
+        for rid in ("input-first", "input-second", "wrong-operation"):
+            self.write_request(rid, state="failed", matched=True)
+        request = json.loads((self.requests / "input-second.json").read_text())
+        request.update(expected={}, limits={})
+        receipt = json.loads((self.receipts / "input-second.json").read_text())
+        atomic_json(self.requests / "input-second.json", request)
+        atomic_json(self.receipts / "input-second.json", receipt | {"request_fingerprint": request_fingerprint(request)})
+        wrong = json.loads((self.receipts / "wrong-operation.json").read_text())
+        atomic_json(self.receipts / "wrong-operation.json", wrong | {"operation": "other", "state": "succeeded"})
+        report = build_summary(self.layout, since=self.since, now=self.now)
+        self.assertEqual(report["totals"]["succeeded"], 0)
+        self.assertEqual(report["receipt_evidence"]["invalid"], 1)
+        self.assertEqual(report["receipt_evidence"]["repeated_blockers"], 1)
+
+    def test_route_evidence_distinguishes_project_pin_from_observation_and_rejects_drift(self):
+        from do_again.service import wakes
+
+        route = dict(surface="Chat", model="GPT-6.2", effort="High")
+        project = str(self.repo.resolve())
+        url = "https://chatgpt.com/c/private"
+        for i, required in enumerate((route, None, route)):
+            identity = dict(kind="idle", project=project, goal_revision="bound", event={"progress": str(i)})
+            binding = dict(project=project, goal_revision="bound", branch="control", chat_url=url, route=required)
+            proof = dict(chat_url=url, prior_matches=0, required_route=required, prompt_sha256="a" * 64,
+                         observed_route=route if i < 2 else dict(route, effort="Low"))
+            row = dict(version=1, identity=identity, phase="uncertain", reserved_at=self.now.timestamp() - 5,
+                       marker=wakes.marker_for(identity), binding=binding, dispatch=proof, prompt_sha256="a" * 64)
+            atomic_json(self.state / "wake-history" / f"idle-{request_fingerprint(identity)}.json", row)
+        report = build_summary(self.layout, since=self.since, now=self.now)
+        self.assertEqual(report["wake_evidence"]["verified_routes"], 2)
+        self.assertEqual(report["wake_evidence"]["invalid"], 1)
+        self.assertEqual(report["chat_route_evidence"], [
+            dict(model="GPT-6.2", effort="High", pinned=value, checks=1) for value in (False, True)
+        ])
+        rendered = render_summary(report)
+        self.assertIn("matched the project pin", rendered)
+        self.assertIn("no project pin", rendered)
+        self.assertNotIn(url, json.dumps(report))
+        self.assertNotIn("Low", rendered)
+        self.assertNotIn("a" * 64, rendered)
+
     def test_no_receipt_never_claims_feature_shipped(self):
         self.write_request("feature-in-progress-01")
         report = build_summary(self.layout, since=self.since, now=self.now)

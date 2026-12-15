@@ -10,8 +10,8 @@ from typing import Callable, Iterator
 from ..browser import runtime
 from ..browser.dispatch import check_destination, verified_chat_route
 from ..browser.errors import BrowserError
+from ..core.control import queue_stamps, read_record, record_stamp as _stamp
 from ..core.persistence import reserve_bytes
-from ..core.progress import read_record
 from ..core.schema import OperatorError, REQUEST_ID_RE, atomic_json, canonical_json, request_fingerprint
 from ..supervisor.admission import require_active
 
@@ -32,18 +32,14 @@ def transition(prior: dict | None, now: float, recovery_seconds: int) -> str:
     return "observe"
 
 
-def _stamp(path: Path) -> tuple:
-    if path.is_symlink():
-        raise BrowserError("indirect dispatch state")
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return ()
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
 def queue_revision(control: Path, state: Path) -> str | None:
-    root = control / "automation/do_again"
+    try:
+        return _revision(control, state)
+    except (OSError, OperatorError) as exc:
+        raise BrowserError("unavailable dispatch state") from exc
+
+
+def _revision(control: Path, state: Path) -> str | None:
     outbox = state / "browser_outbox"
     locks = state / "locks"
     holds = state / "browser_delivery_holds"
@@ -52,15 +48,7 @@ def queue_revision(control: Path, state: Path) -> str | None:
             or (_stamp(outbox) and any(outbox.glob("*.json")))
             or (_stamp(locks) and any(locks.glob("*.lock")))):
         return None
-    records = []
-    if root.is_symlink() or root.parent.is_symlink():
-        raise BrowserError("indirect queue")
-    for section in ("requests", "receipts", "cancellations"):
-        directory = root / section
-        stamp = _stamp(directory)
-        if stamp:
-            records.append((section, stamp))
-            records.extend((section, path.name, _stamp(path)) for path in sorted(directory.glob("*.json")))
+    records = queue_stamps(control)
     review = state / "progress_review.json"
     progress = _stamp(review)
     if progress:

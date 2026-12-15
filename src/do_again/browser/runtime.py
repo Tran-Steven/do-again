@@ -1461,7 +1461,7 @@ def _rollover_needed(target: cdp.Target) -> bool:
     return _conversation_pressure_chars(target) >= threshold
 
 
-def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=None):
+def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=None, revision=None):
     previous = str(record.get("chat_url") or "")
     route = project_route(repo)
     reason = "rollover" if checkpoint is not None else "bootstrap"
@@ -1498,14 +1498,17 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
         stored = tx.copy()
         verify_storage()
 
-    def check_binding():
+    def check_binding(*, verify_source=False):
         current = project_record(repo)
         if (handoff.binding_fields(record) != handoff.binding_fields(current) or _bound_route(repo, current) != route
                 or current.get("pending_handoff_token") != (token if reserved else None)
                 or current.get("transition_proofs") != record.get("transition_proofs")):
             raise BrowserError("project binding changed during chat transition")
-        if checkpoint is not None and _sha256_file(_checkpoint_path(repo, token)) != tx["checkpoint_sha256"]:
-            raise BrowserError("rollover checkpoint changed during chat transition")
+        if checkpoint is not None:
+            if _sha256_file(_checkpoint_path(repo, token)) != tx["checkpoint_sha256"]:
+                raise BrowserError("rollover checkpoint changed during chat transition")
+            if verify_source:
+                handoff.verify_source(repo, _control_worktree_for_repo(repo), checkpoint, revision)
         return current
 
     check_binding()
@@ -1522,14 +1525,14 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
             nonlocal reserved
             if reserved:
                 raise BrowserSubmissionUncertain("reused chat transition reservation")
-            current = check_binding()
+            current = check_binding(verify_source=True)
             verify_storage()
             tx["successor_target_id"] = target.id
             handoff.verify_transition_dispatch(tx, dispatch)
             reserved = True
             _atomic_json(_project_record_path(repo), dict(current, pending_handoff_token=token))
             persist("dispatching", dispatch_reserved=True, dispatch=json.loads(json.dumps(dispatch)))
-            check_binding()
+            check_binding(verify_source=True)
 
         result = send_message(target, prompt, timeout=180.0, before_dispatch=reserve,
                               expected_chat_url=CHATGPT_URL, required_route=route,
@@ -1556,7 +1559,7 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
         persist("successor_created", successor_chat_url=url, reply_sha256=reply, dispatch=accepted)
         persist("acknowledged")
         _record_owned_chat(repo, url, created_reason=reason, handoff_token=token)
-        updated = dict(check_binding(), chat_url=url, updated_utc=_utc_now(), last_handoff_token=token)
+        updated = dict(check_binding(verify_source=True), chat_url=url, updated_utc=_utc_now(), last_handoff_token=token)
         updated.pop("pending_handoff_token")
         updated["transition_proofs"] = {**record.get("transition_proofs", {}), reason: handoff.transition_identity(tx)}
         if route is not None:
@@ -1649,13 +1652,14 @@ def _rollover_project_chat(
     if old_target is not None:
         check_destination(previous, old_target.url)
     token = secrets.token_hex(16)
+    revision = handoff.control_revision(_control_worktree_for_repo(repo))
     checkpoint = _build_rollover_checkpoint(repo, record, token=token)
     checkpoint["durable_checkpoint_path"] = str(_checkpoint_path(repo, token))
     _atomic_json(_checkpoint_path(repo, token), checkpoint)
     prefix = _bootstrap_prompt(repo, remote, branch, readiness_marker=None)
     prompt = handoff.prompt(prefix, checkpoint)
     target, updated, tx = _send_transition(repo, record, port, prompt, "DO_AGAIN_HANDOFF_READY " + token,
-                                           _rollover_transaction_path(repo), checkpoint=checkpoint)
+                                           _rollover_transaction_path(repo), checkpoint=checkpoint, revision=revision)
     _retire_predecessor(repo, tx, port, old_target, target)
     return target, updated
 

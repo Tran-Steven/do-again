@@ -40,6 +40,13 @@ def _invalid_constant(_):
     raise OperatorError("non-finite control value")
 
 
+def decode_record(raw: bytes) -> dict:
+    value = json.loads(raw, object_pairs_hook=unique_object, parse_constant=_invalid_constant)
+    if not isinstance(value, dict):
+        raise OperatorError("invalid control record")
+    return value
+
+
 def control_records_at(git, head: str, rid: str, kinds=("requests", "receipts")) -> dict:
     """Read bounded ordinary JSON blobs from one exact control commit."""
     if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head)
@@ -62,12 +69,9 @@ def control_records_at(git, head: str, rid: str, kinds=("requests", "receipts"))
         if obj.returncode or len(obj.stdout) != int(size):
             raise OperatorError("verification could not read the exact control record")
         try:
-            record = json.loads(obj.stdout, object_pairs_hook=unique_object, parse_constant=_invalid_constant)
+            records[key] = decode_record(obj.stdout)
         except (ValueError, RecursionError, OperatorError) as exc:
             raise OperatorError("malformed control record") from exc
-        if not isinstance(record, dict):
-            raise OperatorError("invalid control record")
-        records[key] = record
     return records
 
 
@@ -88,18 +92,41 @@ def read_record_bytes(path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> bytes
     return raw
 
 
-def read_record(path: Path) -> dict:
-    value = json.loads(read_record_bytes(path), object_pairs_hook=unique_object, parse_constant=_invalid_constant)
-    if not isinstance(value, dict):
-        raise OperatorError("invalid progress evidence")
-    return value
+def read_record(path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> dict:
+    return decode_record(read_record_bytes(path, limit=limit))
 
 
-def read_journal(path: Path, label: str) -> dict:
+def read_journal(path: Path, label: str, *, limit: int = CONTROL_RECORD_BYTES) -> dict:
     try:
-        return read_record(path)
+        return read_record(path, limit=limit)
     except (OSError, ValueError, RecursionError, OperatorError) as exc:
         raise OperatorError(f"unreadable {label}") from exc
+
+
+def record_stamp(path: Path) -> tuple:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return ()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OperatorError("indirect dispatch state")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def queue_stamps(control: Path) -> list[tuple]:
+    """Preserve the wake reservation format for the control files involved in a handoff."""
+    root = control / "automation/do_again"
+    for parent in (control, root.parent, root):
+        record_stamp(parent)
+    records = []
+    for section in ("requests", "receipts", "cancellations"):
+        directory = root / section
+        stamp = record_stamp(directory)
+        if stamp:
+            records.append((section, stamp))
+            for path in sorted(p for p in directory.iterdir() if p.match("*.json")):
+                records.append((section, path.name, record_stamp(path)))
+    return records
 
 
 def control_stat(control: Path, path: Path) -> os.stat_result | None:

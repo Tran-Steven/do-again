@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 import re
 from typing import Any
@@ -51,6 +52,7 @@ def ordered_requests(control: Path, now: float, *, invalid: list[str] | None = N
 def receipt_status(rid: str, request: dict, receipt: dict) -> str:
     """Classify a receipt against its request, including unbound historical records."""
     if (request.get("request_id", rid) != rid or receipt.get("request_id", rid) != rid
+            or "operation" in request and receipt.get("operation", request["operation"]) != request["operation"]
             or "state" in receipt and receipt["state"] not in TERMINAL_STATES):
         return "conflict"
     if "request_fingerprint" not in receipt:
@@ -63,11 +65,19 @@ def receipt_status(rid: str, request: dict, receipt: dict) -> str:
     return "legacy" if receipt["request_fingerprint"] == request_fingerprint(legacy) else "conflict"
 
 
-def latest_goal(requests: dict[str, dict], receipts: dict[str, dict], cancellations: dict[str, str]) -> dict:
-    """Use the same ordered inputs for wake decisions and successor context."""
+def latest_goal(requests: dict[str, dict], receipts: dict[str, dict], cancellations: dict[str, str],
+                *, issued: dict[str, float] | None = None) -> dict:
+    """The newest continuation governs. A tied stop wins regardless of request IDs."""
+    selected = {}
+    selected_at = None
     for rid, request in reversed(requests.items()):
         if "continuation" not in request or request["continuation"] is None:
             continue
+        at = issued.get(rid) if issued is not None else None
+        if at is None and "issued_at_utc" in request:
+            at = parse_utc(request["issued_at_utc"]).timestamp()
+        if selected and (at is None or at != selected_at):
+            break
         continuation = request["continuation"]
         if not isinstance(continuation, dict):
             continuation = {"goal_state": "blocked"}
@@ -94,8 +104,11 @@ def latest_goal(requests: dict[str, dict], receipts: dict[str, dict], cancellati
             result["cancellation_status"] = cancellations[rid]
         if state == "waiting_for_ci" and isinstance(continuation.get("ci"), dict):
             result["ci"] = dict(continuation["ci"])
-        return result
-    return {}
+        if state in STOP_STATES or at is None:
+            return result
+        if not selected:
+            selected, selected_at = result, at
+    return selected
 
 
 def cancellation_records(control: Path, requests: dict, receipts: dict, now: float) -> dict[str, str]:
@@ -116,8 +129,23 @@ def cancellation_records(control: Path, requests: dict, receipts: dict, now: flo
     return records
 
 
+_INPUT_FIELDS = ("args", "expected", "limits")
+
+
 def inputs_digest(request: dict) -> str:
-    return request_fingerprint({k: request.get(k) for k in ("operation", "args", "expected", "limits")})
+    """Use the same empty defaults as validation, without changing the original request hash."""
+    return request_fingerprint({"operation": request.get("operation"),
+                                **{k: request.get(k, {}) for k in _INPUT_FIELDS}})
+
+
+def _historical_keys(request: dict, decision: str) -> frozenset[str]:
+    """Older reservations hashed omitted fields as null. All eight spellings share one budget."""
+    choices = [(None, {}) if request.get(k, {}) == {} else (request[k],) for k in _INPUT_FIELDS]
+    keys = set()
+    for values in product(*choices):
+        digest = request_fingerprint({"operation": request["operation"], **dict(zip(_INPUT_FIELDS, values))})
+        keys.add(request_fingerprint({"inputs": digest, "decision": decision}))
+    return frozenset(keys)
 
 
 def _blocker(request: dict, receipt: dict) -> str | None:
@@ -141,8 +169,13 @@ class QueueSnapshot:
     cancellations: dict[str, str]
 
     @property
+    def latest_bound(self) -> dict:
+        receipt = self.receipts.get(self.latest[1], {})
+        return receipt if receipt.get("binding") == "matched" and receipt.get("same_goal") else {}
+
+    @property
     def latest_blocker(self) -> str | None:
-        return self.receipts.get(self.latest[1], {}).get("blocker")
+        return self.latest_bound.get("blocker")
 
     def stale(self, now: float, timeout: float = 7200.0) -> bool:
         return bool(self.pending) and now - min(self.pending.values()) > timeout
@@ -180,8 +213,12 @@ def queue_snapshot(control: Path, now: float, *, goal_id: str | None = None) -> 
         rid: row for rid, row in requests.items() if isinstance(row.get("continuation"), dict)
         and row["continuation"].get("goal_id") == goal_id
     }
-    return QueueSnapshot(latest_goal(relevant, receipts, cancellations), pending, finished, receipts,
-                         len(invalid), latest, cancellations)
+    goal = latest_goal(relevant, receipts, cancellations, issued=issued)
+    for rid, receipt in receipts.items():
+        continuation = requests.get(rid, {}).get("continuation")
+        identifier = continuation.get("goal_id") if isinstance(continuation, dict) else None
+        receipt["same_goal"] = identifier == goal.get("goal_id")
+    return QueueSnapshot(goal, pending, finished, receipts, len(invalid), latest, cancellations)
 
 
 def _hypotheses(values: list) -> set[str]:
@@ -197,6 +234,10 @@ class ReviewedProgress:
     key: str
     finished_at: float
     kind: str
+    equivalent_keys: frozenset[str]
+
+    def matches(self, key: object) -> bool:
+        return isinstance(key, str) and key in self.equivalent_keys
 
 
 def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now: float) -> ReviewedProgress | None:
@@ -220,15 +261,24 @@ def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now
     fingerprint = request_fingerprint(request)
     result = receipt.get("result")
     finished = parse_utc(receipt.get("finished_at_utc")).timestamp()
-    if (finished > now or request.get("request_id") != rid or receipt.get("request_id") != rid
+    started = parse_utc(receipt["started_at_utc"]).timestamp() if "started_at_utc" in receipt else finished
+    issued = parse_utc(request["issued_at_utc"]).timestamp() if "issued_at_utc" in request else started
+    inputs = inputs_digest(request)
+    original = request_fingerprint({k: request.get(k) for k in ("operation", *_INPUT_FIELDS)})
+    operation = request.get("operation")
+    if (not issued <= started <= finished <= now or receipt_status(rid, request, receipt) != "matched"
+            or not isinstance(operation, str) or not operation
+            or any(not isinstance(request.get(k, {}), dict) for k in _INPUT_FIELDS)
             or not isinstance(request.get("continuation"), dict)
             or request["continuation"].get("goal_id") != goal["goal_id"]
             or ledger.get("state") != "terminal" or not isinstance(ledger.get("receipt"), dict)
             or request_fingerprint(ledger["receipt"]) != request_fingerprint(receipt)
             or not isinstance(result, dict) or not isinstance(result.get("result"), dict)
+            or result.get("operation", operation) != operation
+            or any(row.get("request_id", rid) != rid for row in (ledger, result))
             or any(row.get("request_fingerprint") != fingerprint for row in (ledger, receipt, review, result))
             or review.get("receipt_sha256") != request_fingerprint(receipt)
-            or review.get("inputs_sha256") != inputs_digest(request)
+            or review.get("inputs_sha256") not in (inputs, original)
             or review.get("observation_sha256") != request_fingerprint(result)
             or (root / "cancellations" / (rid + ".json")).exists()
             or (root / "cancellations" / (rid + ".json")).is_symlink()):
@@ -242,7 +292,12 @@ def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now
             raise OperatorError("missing correction authority")
         before = result["authority_before"].get("repo_head")
         after = result["authority_after"].get("repo_head")
-        if (request.get("operation") != "git_commit" or receipt.get("state") != "succeeded"
+        branch = result["authority_before"].get("repo_branch")
+        expected = request.get("expected", {})
+        if (operation != "git_commit" or receipt.get("state") != "succeeded"
+                or expected.get("repo_head", before) != before or expected.get("repo_branch", branch) != branch
+                or result["authority_after"].get("repo_branch") != branch
+                or observation["authority"].get("repo_branch") != branch
                 or observation.get("state") != "succeeded" or type(observation.get("returncode")) is not int
                 or observation["returncode"] != 0 or observation.get("timed_out", False) is not False
                 or observation.get("base_sha") != before or observation.get("authority", {}).get("repo_head") != after
@@ -254,8 +309,10 @@ def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now
         rc = observation.get("returncode")
         if (type(rc) is not int or rc < 0 or observation.get("timed_out") is not False
                 or receipt.get("state") != ("succeeded" if rc == 0 else "failed")
+                or observation.get("state", receipt["state"]) != receipt["state"]
                 or not _hypotheses(review.get("after")) < _hypotheses(review.get("before"))):
             raise OperatorError("no reviewed reduction in uncertainty")
     else:
         raise OperatorError("no consequential progress")
-    return ReviewedProgress(request_fingerprint({"inputs": inputs_digest(request), "decision": decision}), finished, kind)
+    key = request_fingerprint({"inputs": inputs, "decision": decision})
+    return ReviewedProgress(key, finished, kind, _historical_keys(request, decision))

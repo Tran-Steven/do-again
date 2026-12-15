@@ -12,6 +12,7 @@ from unittest.mock import patch
 from do_again.browser import cdp
 from do_again.browser import runtime as browser
 from do_again.browser.errors import BrowserAuthRequired, BrowserSubmissionUncertain
+from do_again.core.control import CONTROL_RECORD_BYTES
 from do_again.service import daemon
 from receipt_fixture import ReceiptSurface, answer, terminal, transition_sender
 
@@ -538,6 +539,108 @@ class HandoffRecoveryTests(unittest.TestCase):
     def test_rollover_crash_after_handoff_ack_never_replays_handoff(self):
         self.assert_rollover_result_is_not_replayed("acknowledged", SimulatedCrash())
 
+    def simulate_rollover(self, record, *, before_reserve=None, after_reserve=None):
+        submit = transition_sender("DO_AGAIN_HANDOFF_READY fixed-token", after_reserve=after_reserve)
+
+        def send(*args, **kwargs):
+            if before_reserve:
+                before_reserve()
+            return submit(*args, **kwargs)
+
+        with (
+            patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
+            patch.object(cdp, "create_target", return_value=self.new),
+            patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
+            patch.object(browser, "send_message", side_effect=send),
+            patch.object(cdp, "close_target"),
+        ):
+            browser._rollover_project_chat(self.repo, record, port=9224)
+
+    def test_new_head_request_receipt_or_stop_invalidates_the_snapshot_before_reservation(self):
+        record = self.bind(self.old)
+        history = browser._control_worktree_for_repo(self.repo) / "automation/do_again"
+        request = history / "requests/first-turn.json"
+        browser._atomic_json(request, dict(request_id="first-turn", continuation={"goal_state": "in_progress"}))
+        git = {"rev-parse": "a"*40, "branch": "main"}
+        events = {
+            "head": lambda: git.update({"rev-parse": "b"*40}),
+            "branch": lambda: git.update(branch="other"),
+            "pause": lambda: browser._atomic_json(
+                request, dict(request_id="first-turn", continuation={"goal_state": "paused"})),
+            "receipt": lambda: browser._atomic_json(history / "receipts/first-turn.json", {"state": "failed"}),
+            "stop": lambda: browser._atomic_json(history / "cancellations/first-turn.json", {}),
+        }
+        with patch.object(browser.handoff, "_git", side_effect=lambda _, command, *args: git[command]):
+            for event, change in events.items():
+                with self.subTest(event=event), self.assertRaisesRegex(browser.BrowserError, "history changed"):
+                    self.simulate_rollover(record, before_reserve=change)
+                transaction = browser._read_json(browser._rollover_transaction_path(self.repo))
+                self.assertEqual(transaction["state"], "failed")
+                self.assertNotIn("dispatch_reserved", transaction)
+                self.assertEqual(browser.project_record(self.repo), record)
+
+    def test_pause_after_dispatch_holds_the_successor_without_replay(self):
+        record = self.bind(self.old)
+        request = browser._control_worktree_for_repo(self.repo) / "automation/do_again/requests/pause-now.json"
+
+        def pause(_):
+            browser._atomic_json(request, dict(request_id="pause-now", continuation={"goal_state": "paused"}))
+
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.simulate_rollover(record, after_reserve=pause)
+        transaction = browser._read_json(browser._rollover_transaction_path(self.repo))
+        self.assertEqual(transaction["state"], "submission_uncertain")
+        self.assertEqual(transaction["successor_chat_url"], self.new.url)
+        self.assertEqual(browser.project_record(self.repo)["chat_url"], self.old.url)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            browser.project_route(self.repo)
+
+    def test_oversize_history_is_withheld_before_reading_the_body(self):
+        record = self.bind(self.old)
+        root = browser._control_worktree_for_repo(self.repo) / "automation/do_again"
+        request = root / "requests/first-turn.json"
+        receipt = root / "receipts/first-turn.json"
+        read = Path.open
+
+        def check(path, *args, **kwargs):
+            if path == large:
+                self.fail("oversized history body was opened")
+            return read(path, *args, **kwargs)
+
+        for large in (request, receipt):
+            large.parent.mkdir(parents=True)
+            with large.open("wb") as stream:
+                stream.truncate(CONTROL_RECORD_BYTES + 1)
+            with patch.object(Path, "open", autospec=True, side_effect=check):
+                if large == request:
+                    result = browser._build_rollover_checkpoint(self.repo, record, token="first")
+                    self.assertEqual(result["excluded_request_ids"], ["first-turn"])
+                else:
+                    with self.assertRaisesRegex(browser.BrowserError, "unreadable rollover receipt"):
+                        browser._build_rollover_checkpoint(self.repo, record, token="second")
+            if large == request:
+                browser._atomic_json(request, {"request_id": "first-turn"})
+
+    def test_rollover_and_wakes_keep_the_original_queue_identity(self):
+        from do_again.service import wakes
+        from do_again.core.schema import request_fingerprint
+        control = browser._control_worktree_for_repo(self.repo)
+        records = []
+
+        def stamp(path):
+            info = path.stat()
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        for kind in ("requests", "receipts", "cancellations"):
+            folder = control / "automation/do_again" / kind
+            for name in ("b", "a"):
+                browser._atomic_json(folder / (name + ".json"), {})
+            records.append((kind, stamp(folder)))
+            records.extend((kind, path.name, stamp(path)) for path in sorted(folder.glob("*.json")))
+        expected = request_fingerprint(dict(queue=records, outbox=(), delivered=(), progress=()))
+        self.assertEqual(wakes.queue_revision(control, self.state), expected)
+        self.assertEqual(browser.handoff.control_revision(control), request_fingerprint(records))
+
     def test_owned_successor_is_protected_if_binding_crashes_after_registration(self):
         record = self.bind(self.old)
         register = browser._record_owned_chat
@@ -547,15 +650,8 @@ class HandoffRecoveryTests(unittest.TestCase):
             register(*args, **kwargs)
             raise SimulatedCrash()
 
-        with (
-            patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
-            patch.object(cdp, "create_target", return_value=self.new),
-            patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
-            patch.object(browser, "send_message", side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixed-token")),
-            patch.object(browser, "_record_owned_chat", side_effect=interrupt),
-            self.assertRaises(SimulatedCrash),
-        ):
-            browser._rollover_project_chat(self.repo, record, port=9224)
+        with patch.object(browser, "_record_owned_chat", side_effect=interrupt), self.assertRaises(SimulatedCrash):
+            self.simulate_rollover(record)
         self.assertEqual(browser.project_record(self.repo)["chat_url"], self.old.url)
         blocked = browser.queue_verified_archives(self.repo, candidate_ids=["new"], apply=True)
         self.assertEqual(blocked["queued_chat_ids"], [])
@@ -571,13 +667,7 @@ class HandoffRecoveryTests(unittest.TestCase):
     def test_settled_rollover_allows_only_predecessor_and_rechecks_before_archive_click(self):
         record = self.bind(self.old)
         browser._record_owned_chat(self.repo, self.old.url, created_reason="bootstrap")
-        with (
-            patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
-            patch.object(cdp, "create_target", return_value=self.new),
-            patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
-            patch.object(browser, "send_message", side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixed-token")),
-        ):
-            browser._rollover_project_chat(self.repo, record, port=9224)
+        self.simulate_rollover(record)
         result = browser.queue_verified_archives(self.repo, candidate_ids=["old", "new"], apply=True)
         self.assertEqual(result["queued_chat_ids"], ["old"])
 
@@ -618,6 +708,59 @@ class DeliveryFinalizationTests(unittest.TestCase):
     def submit(self):
         with self.assertRaises(BrowserSubmissionUncertain):
             daemon._drain_browser_outbox_locked(self.repo, self.state)
+
+    def test_duplicate_receipt_fields_and_changed_numeric_types_stop_before_enter(self):
+        queued = self.paths[0]
+        terminal_path = self.state / "ledger" / queued.name
+        for path in (queued, terminal_path):
+            raw = path.read_bytes()
+            path.write_bytes(b'{"state":"failed",' + raw[1:])
+            with self.subTest(path=path.name), self.assertRaises(browser.BrowserError):
+                daemon._drain_browser_outbox_locked(self.repo, self.state)
+            path.write_bytes(raw)
+        receipt = dict(self.receipts[0], result={"returncode": 0})
+        alias = dict(receipt, result={"returncode": False})
+        ledger = json.loads(terminal_path.read_bytes())
+        daemon.atomic_json(queued, receipt)
+        daemon.atomic_json(terminal_path, dict(ledger, receipt=alias))
+        with self.assertRaisesRegex(BrowserSubmissionUncertain, "terminal ledger"):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        daemon.atomic_json(terminal_path, dict(ledger, receipt=receipt))
+        daemon.atomic_json(queued, alias)
+        with self.assertRaisesRegex(BrowserSubmissionUncertain, "contents changed"):
+            daemon._pre_dispatch(self.state, [queued], [receipt], lambda: self.fail("reserved altered receipt"))
+        self.surface.enter.assert_not_called()
+        self.assertFalse(daemon._uncertain_delivery_path(self.state).exists())
+
+    def test_ambiguous_reservation_or_confirmation_store_never_clears_the_queue(self):
+        self.submit()
+        journal = daemon._uncertain_delivery_path(self.state)
+        original = journal.read_bytes()
+        journal.write_bytes(b'{"request_ids":[],' + original[1:])
+        with self.assertRaises(browser.BrowserError):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        journal.write_bytes(original)
+        history = self.state / "browser_deliveries.json"
+        history.write_bytes(b'{"schema_version":1,"receipts":{"x":"unknown"},"receipts":{}}')
+        with self.assertRaises(browser.BrowserError):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertEqual(journal.read_bytes(), original)
+        self.assertTrue(all(p.exists() for p in self.paths))
+        self.surface.enter.assert_called_once()
+
+    def test_confirmed_history_budget_failure_keeps_original_and_recovers_without_replay(self):
+        self.submit()
+        history = self.state / "browser_deliveries.json"
+        daemon.atomic_json(history, {"schema_version": 1, "receipts": {}, "confirmations": {}})
+        original = history.read_bytes()
+        with patch.object(daemon, "DELIVERY_HISTORY_BYTES", len(original)), self.assertRaisesRegex(
+                daemon.OperatorError, "byte limit"):
+            daemon._drain_browser_outbox_locked(self.repo, self.state)
+        self.assertEqual(history.read_bytes(), original)
+        self.assertTrue(daemon._uncertain_delivery_path(self.state).is_file())
+        self.assertTrue(all(p.is_file() for p in self.paths))
+        self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 2)
+        self.surface.enter.assert_called_once()
 
     def crash_during_cleanup(self):
         unlink = Path.unlink
@@ -692,10 +835,10 @@ class DeliveryFinalizationTests(unittest.TestCase):
         self.submit()
         write = daemon.atomic_json
 
-        def fail_delivery(path, value):
+        def fail_delivery(path, value, **options):
             if path == self.state / "browser_deliveries.json":
                 raise OSError("delivery record write failed")
-            return write(path, value)
+            return write(path, value, **options)
 
         with patch.object(daemon, "atomic_json", side_effect=fail_delivery):
             with self.assertRaisesRegex(OSError, "delivery record"):

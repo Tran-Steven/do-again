@@ -48,9 +48,12 @@ def read_json(path: Path) -> Any:
         return json.load(handle, object_pairs_hook=unique_object)
 
 
-def atomic_json(path: Path, value: Any) -> None:
+def atomic_json(path: Path, value: Any, *, max_bytes: int | None = None) -> None:
     text = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    replace_bytes(path, text.replace("\n", os.linesep).encode("utf-8"))
+    data = text.replace("\n", os.linesep).encode("utf-8")
+    if max_bytes is not None and (type(max_bytes) is not int or len(data) > max_bytes):
+        raise OperatorError("journal would exceed its byte limit")
+    replace_bytes(path, data)
 
 
 def checked_review_notice(item: Any) -> dict[str, str]:
