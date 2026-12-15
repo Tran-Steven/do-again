@@ -78,9 +78,11 @@ class OperatorProgressSchemaTests(unittest.TestCase):
                        dict(review_notice=dict(note, certainty="certain")), dict(goal_id=None)):
             with self.assertRaises(OperatorError):
                 check(**update)
-        request["continuation"] = dict(goal_id="goal-alpha", summary=json.dumps(note))
-        with self.assertRaises(OperatorError):
-            validate_request(request, max_ttl_seconds=3600)
+        for payload in (note, {"protocol": "optional-review-pool-1"},
+                        {"review_references": []}, {"nested": json.dumps({"review_references": []})}):
+            request["continuation"] = dict(goal_id="goal-alpha", summary=json.dumps(payload))
+            with self.subTest(payload=payload), self.assertRaises(OperatorError):
+                validate_request(request, max_ttl_seconds=3600)
 
     @patch("do_again.core.schema.utc_now")
     def test_duplicate_acknowledgements_are_rejected(self, now_mock) -> None:

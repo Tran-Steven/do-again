@@ -132,6 +132,15 @@ class HandoffRecoveryTests(unittest.TestCase):
         put(5, goal="goal-beta", summary="Other work")
         self.assertNotIn("review_references", handoff()["latest_operator_progress"])
 
+    def test_old_review_metadata_cannot_become_a_summary_or_objective(self):
+        for text in ("optional-review-plan-2", "human_diagnostic", '{"protocol":"optional-review-pool-1"}',
+                     json.dumps({"wrapped": json.dumps({"review_references": []})})):
+            checkpoint = dict(objective=text, latest_operator_progress=dict(summary=text, goal_id="goal-alpha"))
+            view = browser._checkpoint_transfer_view(checkpoint)
+            self.assertIsNone(view["objective"])
+            self.assertTrue(view["latest_operator_progress"]["review_withheld"])
+            self.assertNotIn("summary", view["latest_operator_progress"])
+
     def test_only_active_work_guides_next_action_and_rejected_reviews_stay_withheld(self):
         from do_again.core.schema import request_fingerprint
 

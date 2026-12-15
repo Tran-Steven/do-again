@@ -45,7 +45,7 @@ def request_fingerprint(request: dict[str, Any]) -> str:
 
 def read_json(path: Path) -> Any:
     with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+        return json.load(handle, object_pairs_hook=unique_object)
 
 
 def atomic_json(path: Path, value: Any) -> None:
@@ -65,10 +65,15 @@ def checked_review_notice(item: Any) -> dict[str, str]:
     return dict(item)
 
 
+_REVIEW_MARKERS = re.compile(
+    r"""human_diagnostic|optional-review-(?:[a-z]+-)?[0-9]+\b|"""
+    r"""['"](?:diagnostic_only|review_notice|review_references)\\*['"]\s*:""",
+    re.I,
+)
+
+
 def ordinary_summary(value: Any) -> bool:
-    return (isinstance(value, str) and len(value.strip()) <= 2000
-            and not re.search(r"""['"](?:diagnostic_only|review_notice)['"]\s*:|optional-review-(?:notice-)?1\b|['"]human_diagnostic['"]""",
-                              value, re.I))
+    return isinstance(value, str) and len(value.strip()) <= 2000 and not _REVIEW_MARKERS.search(value)
 
 
 def unique_object(pairs):
