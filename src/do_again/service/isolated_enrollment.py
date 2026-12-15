@@ -13,6 +13,7 @@ from ..core.schema import OperatorError, atomic_json, utc_now
 from .isolated_auto import run_isolated_auto
 from .isolated_cycle import FIXED_TEST_SUITES, IMAGE_RE, _git
 from .isolated_cycle import _path
+from .runtime import _branch_creation_args
 
 
 def _read_committed_source(repo: Path, paths: list[str]) -> tuple[str, list[dict]]:
@@ -104,7 +105,7 @@ def _read_object(path: Path) -> dict:
 
 
 def _remote_git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    environment = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    environment = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     try:
         result = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null",
@@ -231,13 +232,13 @@ def enroll_isolated_project(*, source_repo: Path, image: str, goal: str,
         atomic_json(journal_path, intended)
     if _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != head:
         raise OperatorError("source HEAD changed before isolated branch creation")
-    result = _remote_git(repo, "ls-remote", "--heads", "origin", branch).stdout.decode().strip()
-    if result:
-        remote_head = result.split("\t", 1)[0]
-        if remote_head != head:
-            raise OperatorError("dedicated control branch exists with unexpected history")
-    else:
-        _remote_git(repo, "push", "origin", head + ":" + remote_ref)
+    probe = ("ls-remote", "--heads", "origin", remote_ref)
+    expected = f"{head}\t{remote_ref}"
+    result = _remote_git(repo, *probe).stdout.decode().strip()
+    if result and result != expected:
+        raise OperatorError("dedicated control branch exists with unexpected history")
+    if not result:
+        _remote_git(repo, *_branch_creation_args("origin", remote_ref, head))
     control = layout["control_worktree"]
     if control.is_symlink():
         raise OperatorError("isolated control worktree cannot be an alias")
@@ -245,10 +246,14 @@ def enroll_isolated_project(*, source_repo: Path, image: str, goal: str,
         if _git(control, "status", "--porcelain").stdout.strip():
             raise OperatorError("existing isolated control worktree is dirty")
     else:
-        _remote_git(repo, "fetch", "--quiet", "origin", branch)
-        _git(repo, "worktree", "add", "--detach", str(control), "FETCH_HEAD")
+        _remote_git(repo, "fetch", "--quiet", "--no-tags", "origin", remote_ref)
+        if _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.decode().strip() != head:
+            raise OperatorError("isolated control branch changed during enrollment")
+        _git(repo, "worktree", "add", "--detach", str(control), f"{head}^{{commit}}")
     if _git(control, "rev-parse", "HEAD").stdout.decode().strip() != head:
         raise OperatorError("isolated control worktree starts from an unexpected commit")
+    if _remote_git(repo, *probe).stdout.decode().strip() != expected:
+        raise OperatorError("isolated control branch changed during enrollment")
     atomic_json(layout["config_path"], config)
     intended["state"] = "configured"
     intended["configured_at_utc"] = utc_now().isoformat()

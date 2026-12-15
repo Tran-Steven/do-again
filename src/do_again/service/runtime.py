@@ -198,17 +198,33 @@ def _default_policy() -> dict[str, Any]:
     return value
 
 
-def _ensure_remote_control_branch(layout: RuntimeLayout) -> None:
-    remote = _run(
-        ["git", "-C", str(layout.repo), "ls-remote", "--exit-code", "--heads", layout.remote, layout.branch],
-        check=False,
-    )
-    if remote.returncode != 0:
-        _run(["git", "-C", str(layout.repo), "push", layout.remote, f"HEAD:refs/heads/{layout.branch}"])
-    _run(["git", "-C", str(layout.repo), "fetch", "--quiet", layout.remote, layout.branch])
+def _branch_creation_args(remote: str, ref: str, head: str) -> list[str]:
+    return ["push", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:",
+            "--", remote, f"{head}^{{commit}}:{ref}"]
 
 
-def _ensure_control_worktree(layout: RuntimeLayout) -> None:
+def _ensure_remote_control_branch(layout: RuntimeLayout, *, create: bool = True) -> str:
+    git = ["git", "-C", str(layout.repo)]
+    ref = f"refs/heads/{layout.branch}"
+    source = _run([*git, "rev-parse", "--verify", "HEAD^{commit}"], check=False) if create else None
+    remote = _run([*git, "ls-remote", "--heads", layout.remote, ref], check=False)
+    if remote.returncode:
+        raise ServiceError("cannot verify the remote control branch")
+    head, _, found = remote.stdout.strip().partition("\t")
+    if not remote.stdout.strip():
+        if source is None or source.returncode or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", source.stdout.strip()):
+            raise ServiceError("the control branch is missing and has no approved starting commit")
+        head = source.stdout.strip()
+        _run([*git, *_branch_creation_args(layout.remote, ref, head)])
+    elif found != ref or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head):
+        raise ServiceError("unexpected remote control branch identity")
+    _run([*git, "fetch", "--quiet", "--no-tags", layout.remote, ref])
+    if _run([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"]).stdout.strip() != head:
+        raise ServiceError("control branch changed during setup")
+    return head
+
+
+def _ensure_control_worktree(layout: RuntimeLayout, *, head: str | None = None) -> None:
     if layout.control_worktree.exists():
         check = _run(
             ["git", "-C", str(layout.control_worktree), "rev-parse", "--show-toplevel"],
@@ -221,9 +237,8 @@ def _ensure_control_worktree(layout: RuntimeLayout) -> None:
             raise ServiceError(f"control worktree is dirty: {layout.control_worktree}")
         return
     layout.control_worktree.parent.mkdir(parents=True, exist_ok=True)
-    _run(
-        ["git", "-C", str(layout.repo), "fetch", "--quiet", layout.remote, layout.branch]
-    )
+    if head is None:
+        head = _ensure_remote_control_branch(layout, create=False)
     _run(
         [
             "git",
@@ -233,7 +248,7 @@ def _ensure_control_worktree(layout: RuntimeLayout) -> None:
             "add",
             "--detach",
             str(layout.control_worktree),
-            "FETCH_HEAD",
+            f"{head}^{{commit}}",
         ]
     )
 
@@ -259,8 +274,8 @@ def prepare_runtime(repo: Path) -> RuntimeLayout:
     layout = runtime_layout(repo)
     layout.state_dir.mkdir(parents=True, exist_ok=True)
     layout.stdout_log.parent.mkdir(parents=True, exist_ok=True)
-    _ensure_remote_control_branch(layout)
-    _ensure_control_worktree(layout)
+    head = _ensure_remote_control_branch(layout)
+    _ensure_control_worktree(layout, head=head)
 
     if layout.policy_source is not None:
         try:

@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from do_again.platforms.base import PlatformInfo
+from do_again.service import runtime
 from do_again.service.runtime import (
     ServiceError,
     _config_branch,
@@ -26,6 +27,77 @@ from do_again.service.runtime import (
 
 
 class ServiceRuntimeTests(unittest.TestCase):
+    def _control_setup(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = root / "project"
+        repo.mkdir()
+        self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "home")}))
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                                  text=True, capture_output=True).stdout.strip()
+
+        git("init", "-b", "main")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        git("commit", "--allow-empty", "-qm", "baseline")
+        git("init", "--bare", str(root / "remote.git"))
+        git("remote", "add", "origin", str(root / "remote.git"))
+        git("push", "origin", "main")
+        git("commit", "--allow-empty", "-qm", "intended starting commit")
+        return runtime_layout(repo), git
+
+    def test_control_creation_never_advances_an_intervening_branch(self):
+        layout, git = self._control_setup()
+        ref = "refs/heads/" + layout.branch
+        previous = git("rev-parse", "HEAD^")
+        run = runtime._run
+
+        def race(argv, **kwargs):
+            if argv[3] == "push":
+                git("push", "origin", previous + ":" + ref)
+            return run(argv, **kwargs)
+
+        with patch.object(runtime, "_run", side_effect=race), self.assertRaises(ServiceError):
+            runtime._ensure_remote_control_branch(layout)
+        self.assertEqual(git("ls-remote", "origin", ref), previous + "\t" + ref)
+
+    def test_control_lookup_error_cannot_authorize_creation(self):
+        layout, git = self._control_setup()
+        run = runtime._run
+
+        def fail_lookup(argv, **kwargs):
+            if argv[3] == "ls-remote":
+                return subprocess.CompletedProcess(argv, 128, "", "unavailable")
+            return run(argv, **kwargs)
+
+        with patch.object(runtime, "_run", side_effect=fail_lookup) as calls, self.assertRaises(ServiceError):
+            runtime._ensure_remote_control_branch(layout)
+        self.assertFalse(any(c.args[0][3] == "push" for c in calls.call_args_list))
+        self.assertEqual(git("ls-remote", "origin", "refs/heads/" + layout.branch), "")
+
+    def test_control_creation_uses_one_commit_despite_head_and_fetch_head_changes(self):
+        layout, git = self._control_setup()
+        ref = "refs/heads/" + layout.branch
+        intended = git("rev-parse", "HEAD")
+        git("config", "push.followTags", "true")
+        git("tag", "-a", "private-tag", "-m", "local tag")
+        run = runtime._run
+
+        def race(argv, **kwargs):
+            if argv[3] == "push":
+                git("commit", "--allow-empty", "-qm", "unrelated later work")
+            if argv[3] == "worktree":
+                git("fetch", "origin", "refs/heads/main")
+            return run(argv, **kwargs)
+
+        with patch.object(runtime, "_run", side_effect=race):
+            head = runtime._ensure_remote_control_branch(layout)
+            runtime._ensure_control_worktree(layout, head=head)
+        self.assertEqual(git("ls-remote", "origin", ref), intended + "\t" + ref)
+        self.assertEqual(git("ls-remote", "--tags", "origin"), "")
+        self.assertEqual(git("-C", str(layout.control_worktree), "rev-parse", "HEAD"), intended)
+
     def test_control_branch_rejects_main(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from do_again.core.schema import OperatorError
 from do_again.service.isolated_enrollment import (
-    _remote_git, enroll_isolated_project, enrolled_config, run_enrolled_isolated,
+    _private_layout, _remote_git, enroll_isolated_project, enrolled_config, run_enrolled_isolated,
 )
 
 
@@ -78,6 +78,50 @@ class IsolatedEnrollmentTests(unittest.TestCase):
         self.assertEqual(options["env"]["GIT_CONFIG_GLOBAL"], "/custom/gitconfig")
         self.assertEqual(options["env"]["GIT_TERMINAL_PROMPT"], "0")
         self.assertIn("core.hooksPath=/dev/null", command.call_args.args[0])
+
+    def test_enrollment_preserves_a_concurrent_branch_and_resumes_only_at_reserved_commit(self):
+        layout = _private_layout(self.repo)
+        ref = "refs/heads/" + layout["branch"]
+        self.git("commit", "--allow-empty", "-qm", "intended start")
+        intended = self.git("rev-parse", "HEAD")
+
+        def race(repo, *args):
+            if args[0] == "push":
+                self.git("push", "origin", self.head + ":" + ref)
+            return _remote_git(repo, *args)
+
+        with patch("do_again.service.isolated_enrollment._remote_git", side_effect=race), self.assertRaises(OperatorError):
+            self.enroll()
+        self.assertEqual(self.git("ls-remote", "origin", ref), self.head + "\t" + ref)
+        with self.assertRaisesRegex(OperatorError, "unexpected history"):
+            self.enroll()
+        reserved = json.loads(layout["journal_path"].read_bytes())
+        self.assertEqual((reserved["state"], reserved["original_head"]), ("reserved", intended))
+        self.assertFalse(layout["control_worktree"].exists())
+        self.assertFalse(layout["config_path"].exists())
+        self.git("push", "origin", intended + ":" + ref)
+        with patch("do_again.service.isolated_enrollment._remote_git", wraps=_remote_git) as calls:
+            self.assertEqual(self.enroll()["state"], "configured")
+        self.assertFalse(any(c.args[1] == "push" for c in calls.call_args_list))
+        self.assertEqual(enrolled_config(self.repo)[1]["original_head"], intended)
+
+    def test_control_change_after_fetch_keeps_registration_pending(self):
+        layout = _private_layout(self.repo)
+        ref = "refs/heads/" + layout["branch"]
+        other = self.git("commit-tree", "HEAD^{tree}", "-p", self.head, "-m", "another control change")
+
+        def race(repo, *args):
+            result = _remote_git(repo, *args)
+            if args[0] == "fetch":
+                self.git("push", "origin", other + ":" + ref)
+            return result
+
+        with patch("do_again.service.isolated_enrollment._remote_git", side_effect=race), self.assertRaisesRegex(
+                OperatorError, "changed during enrollment"):
+            self.enroll()
+        self.assertEqual(self.git("ls-remote", "origin", ref), other + "\t" + ref)
+        self.assertFalse(layout["config_path"].exists())
+        self.assertEqual(json.loads(layout["journal_path"].read_bytes())["state"], "reserved")
 
     def test_disposable_git_branch_enrollment_is_idempotent_and_preserves_main(self):
         result = self.enroll()
