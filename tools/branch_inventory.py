@@ -12,11 +12,13 @@ class InventoryError(Exception):
     pass
 
 
-def _github(path: str, *, paginate: bool = False) -> Any:
+def _github(path: str, *, paginate: bool = False, query: str | None = None) -> Any:
     argv = ["gh", "api"]
     if paginate:
         argv.extend(["--paginate", "--slurp"])
     argv.append(path)
+    if query is not None:
+        argv.extend(["-f", "query=" + query])
     try:
         completed = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -34,33 +36,92 @@ def _github(path: str, *, paginate: bool = False) -> Any:
     return [item for page in payload for item in page]
 
 
-def _worktrees(path: Path | None) -> dict[str, list[str]] | None:
-    if path is None:
-        return None
+def _git(path: Path, *args: str) -> str:
     try:
         completed = subprocess.run(
-            ["git", "-C", str(path), "worktree", "list", "--porcelain"],
+            ["git", "-C", str(path), *args],
             capture_output=True, text=True, timeout=30, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise InventoryError(f"Local worktree inspection failed: {type(exc).__name__}") from exc
     if completed.returncode != 0:
         raise InventoryError("Local worktree inspection failed")
+    return completed.stdout
+
+
+def _worktrees(path: Path | None, repo: str) -> dict[str, list[str]] | None:
+    if path is None:
+        return None
+    origin = _git(path, "remote", "get-url", "--all", "origin").strip().casefold()
+    urls = {prefix + repo.casefold() + suffix for suffix in ("", ".git")
+            for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/")}
+    if origin not in urls:
+        raise InventoryError("Local origin does not match the inventory repository")
+    upstreams = {}
+    for line in _git(path, "for-each-ref", "--format=%(refname)%00%(upstream)", "refs/heads").splitlines():
+        ref, _, upstream = line.partition("\0")
+        if upstream.startswith("refs/remotes/origin/"):
+            upstreams[ref] = upstream.removeprefix("refs/remotes/origin/")
+    raw = _git(path, "worktree", "list", "--porcelain", "-z")
+    if not raw or not raw.endswith("\0\0"):
+        raise InventoryError("Incomplete local worktree inventory")
     result: dict[str, list[str]] = {}
-    current_path = ""
-    for line in completed.stdout.splitlines():
-        if line.startswith("worktree "):
-            current_path = line[len("worktree "):]
-        elif line.startswith("branch refs/heads/"):
-            ref = line[len("branch refs/heads/"):]
-            result.setdefault(ref, []).append(current_path)
-        elif not line:
-            current_path = ""
+    for block in filter(None, raw.split("\0\0")):
+        fields = dict(field.partition(" ")[::2] for field in block.split("\0"))
+        if "bare" in fields:
+            continue
+        current, head, branch = fields.get("worktree"), fields.get("HEAD"), fields.get("branch", "")
+        if not current or not _sha(head) or ("detached" not in fields and not branch.startswith("refs/heads/")):
+            raise InventoryError("Malformed local worktree inventory")
+        keys = {":" + head}
+        if branch:
+            keys.add(branch.removeprefix("refs/heads/"))
+            if branch in upstreams:
+                keys.add(upstreams[branch])
+        for key in keys:
+            result.setdefault(key, []).append(current)
     return result
 
 
 def _sha(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}", value) is not None
+
+
+def _comparisons(repo: str, default: str, base: str, heads: set[str]) -> dict[str, dict]:
+    owner, name = repo.split("/")
+    result = {base: {"ahead": 0, "behind": 0, "status": "identical"}}
+    distinct = sorted(heads - {base})
+    for offset in range(0, len(distinct), 16):
+        batch = distinct[offset:offset + 16]
+        fields = " ".join(
+            f'r{i}:compare(headRef:"{head}"){{baseTarget{{oid}} headTarget{{oid}} aheadBy behindBy status}}'
+            for i, head in enumerate(batch)
+        )
+        branch = json.dumps("refs/heads/" + default)
+        query = (f'{{repository(owner:"{owner}",name:"{name}"){{ref(qualifiedName:{branch})'
+                 f'{{target{{oid}} {fields}}}}}}}')
+        try:
+            data = _github("graphql", query=query)
+            if data.get("errors"):
+                continue
+            ref = data["data"]["repository"]["ref"]
+            if ref["target"]["oid"] != base:
+                raise InventoryError("Default branch changed during comparison")
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise InventoryError("Invalid GitHub comparison batch") from exc
+        for i, head in enumerate(batch):
+            row = ref.get(f"r{i}")
+            if not isinstance(row, dict):
+                continue
+            if (row.get("baseTarget") != {"oid": base} or row.get("headTarget") != {"oid": head}):
+                raise InventoryError("Comparison returned a different commit")
+            ahead, behind = row.get("aheadBy"), row.get("behindBy")
+            if type(ahead) is not int or type(behind) is not int or min(ahead, behind) < 0:
+                continue
+            expected = "DIVERGED" if ahead and behind else "AHEAD" if ahead else "BEHIND"
+            if row.get("status") == expected and (ahead or behind):
+                result[head] = {"ahead": ahead, "behind": behind, "status": expected.lower()}
+    return result
 
 
 def inventory(repo: str, *, local_repo: Path | None = None) -> dict[str, Any]:
@@ -79,7 +140,11 @@ def inventory(repo: str, *, local_repo: Path | None = None) -> dict[str, Any]:
     pull_data = _github(f"repos/{repo}/pulls?state=all&per_page=100", paginate=True)
     if not branch_data or not all(isinstance(b, dict) for b in branch_data):
         raise InventoryError("Branch inventory is missing or malformed")
-    if not all(isinstance(p, dict) for p in pull_data):
+    if not all(isinstance(p, dict) and type(p.get("number")) is int
+               and p.get("state") in ("open", "closed") and isinstance(p.get("head"), dict)
+               and isinstance(p["head"].get("ref"), str) and p["head"]["ref"]
+               and isinstance(p.get("base"), dict) and isinstance(p["base"].get("ref"), str) and p["base"]["ref"]
+               for p in pull_data) or len({p["number"] for p in pull_data}) != len(pull_data):
         raise InventoryError("Pull request inventory is malformed")
     branches: dict[str, dict[str, Any]] = {}
     for row in branch_data:
@@ -92,37 +157,46 @@ def inventory(repo: str, *, local_repo: Path | None = None) -> dict[str, Any]:
     if default not in branches:
         raise InventoryError("Default branch is missing from the complete inventory")
     base_sha = branches[default]["commit"]["sha"]
-    worktrees = _worktrees(local_repo)
+    worktrees = _worktrees(local_repo, repo)
+    comparisons = _comparisons(repo, default, base_sha, {b["commit"]["sha"] for b in branches.values()})
+    active: dict[str, set[int]] = {}
+    related_by_name: dict[str, list[dict]] = {}
+    for pr in pull_data:
+        head = pr["head"]
+        origin = head.get("repo")
+        source = origin.get("full_name") if isinstance(origin, dict) else None
+        same = isinstance(source, str) and source.casefold() == repo.casefold()
+        if same:
+            related_by_name.setdefault(head["ref"], []).append(pr)
+        if pr["state"] == "open":
+            active.setdefault(pr["base"]["ref"], set()).add(pr["number"])
+            if same or not source:
+                active.setdefault(head["ref"], set()).add(pr["number"])
     result: list[dict[str, Any]] = []
     for name, row in sorted(branches.items()):
         sha = row["commit"]["sha"]
-        related = []
-        for pr in pull_data:
-            head = pr.get("head")
-            if not isinstance(head, dict) or head.get("ref") != name:
-                continue
-            origin = head.get("repo")
-            if not isinstance(origin, dict) or str(origin.get("full_name") or "").casefold() != repo.casefold():
-                continue
-            related.append(pr)
-        open_prs = sorted(p["number"] for p in related if p.get("state") == "open" and type(p.get("number")) is int)
+        related = related_by_name.get(name, [])
+        open_prs = sorted(active.get(name, ()))
         merged = sorted(
             (p for p in related if p.get("merged_at") and p.get("state") == "closed"),
             key=lambda p: (str(p.get("merged_at")), int(p.get("number") or 0)),
             reverse=True,
         )
         matching = next(
-            (p for p in merged if isinstance(p.get("head"), dict) and p["head"].get("sha") == sha),
+            (p for p in merged if p["head"].get("sha") == sha and _sha(p.get("merge_commit_sha"))),
             None,
         )
         reasons = []
-        if name in {default, "main", "operator-control"}:
+        if (name in {default, "main", "master", "operator-control", "read-fixture-control"}
+                or name.startswith(("do-again/", "evidence/", "recovery/", "qualification/")) or name.endswith("/control")):
             reasons.append("reserved_branch")
         if row.get("protected") is not False:
             reasons.append("protected_or_unknown")
         if open_prs:
             reasons.append("open_pull_request")
-        local_paths = None if worktrees is None else worktrees.get(name, [])
+        local_paths = None if worktrees is None else sorted(
+            set(worktrees.get(name, [])) | set(worktrees.get(":" + sha, []))
+        )
         if worktrees is None:
             reasons.append("local_worktrees_unverified")
         elif local_paths:
@@ -131,26 +205,11 @@ def inventory(repo: str, *, local_repo: Path | None = None) -> dict[str, Any]:
             reasons.append("no_merged_pull_request")
         elif matching is None:
             reasons.append("branch_head_differs_from_merged_pull_request")
-        comparison = None
-        if name != default:
-            try:
-                value = _github(f"repos/{repo}/compare/{base_sha}...{sha}")
-                if (
-                    not isinstance(value, dict)
-                    or type(value.get("ahead_by")) is not int
-                    or type(value.get("behind_by")) is not int
-                    or not isinstance(value.get("status"), str)
-                ):
-                    raise InventoryError("Comparison response is malformed")
-                comparison = {
-                    "ahead": value["ahead_by"],
-                    "behind": value["behind_by"],
-                    "status": value["status"],
-                }
-            except InventoryError:
-                reasons.append("comparison_unavailable")
-        else:
-            comparison = {"ahead": 0, "behind": 0, "status": "identical"}
+        comparison = comparisons.get(sha)
+        if comparison is None:
+            reasons.append("comparison_unavailable")
+        elif comparison["ahead"] != 0:
+            reasons.append("commits_outside_default")
         candidate = not reasons
         result.append({
             "branch": name,
@@ -176,6 +235,7 @@ def inventory(repo: str, *, local_repo: Path | None = None) -> dict[str, Any]:
     return {
         "repository": repo,
         "default_branch": default,
+        "default_sha": base_sha,
         "remote_branch_count": len(result),
         "local_worktrees_checked": worktrees is not None,
         "review_candidate_count": sum(item["candidate_for_operator_review"] for item in result),

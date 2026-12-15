@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -25,6 +26,7 @@ def pull(number, name, sha, *, state="closed", merged=True, repo="Tran-Steven/do
     return {
         "number": number,
         "state": state,
+        "base": {"ref": "main"},
         "head": {"ref": name, "sha": sha, "repo": {"full_name": repo}},
         "merged_at": "2026-10-08T20:00:00Z" if merged else None,
         "merge_commit_sha": "e" * 40 if merged else None,
@@ -54,7 +56,7 @@ class InventoryTests(unittest.TestCase):
         self.local = {}
         self.calls = []
 
-    def github(self, path, *, paginate=False):
+    def github(self, path, *, paginate=False, query=None):
         self.calls.append((path, paginate))
         if path == "repos/Tran-Steven/do-again":
             return {"default_branch": "main"}
@@ -62,8 +64,14 @@ class InventoryTests(unittest.TestCase):
             return self.branches
         if path.endswith("/pulls?state=all&per_page=100"):
             return self.pulls
-        if "/compare/" in path:
-            return {"ahead_by": 0, "behind_by": 1, "status": "behind"}
+        if path == "graphql":
+            ref = {"target": {"oid": self.main_sha}}
+            for field, sha in re.findall(r'(r\d+):compare\(headRef:"([0-9a-f]+)"\)', query):
+                ref[field] = {
+                    "baseTarget": ref["target"], "headTarget": {"oid": sha},
+                    "aheadBy": 0, "behindBy": 1, "status": "BEHIND",
+                }
+            return {"data": {"repository": {"ref": ref}}}
         raise AssertionError(path)
 
     def inspect(self, *, local=True):
@@ -117,9 +125,9 @@ class InventoryTests(unittest.TestCase):
     def test_missing_comparison_never_becomes_review_candidate(self):
         original = self.github
 
-        def github(path, *, paginate=False):
-            if "/compare/" in path:
-                raise inventory_module.InventoryError("unavailable")
+        def github(path, *, paginate=False, query=None):
+            if path == "graphql":
+                return {"errors": [{"message": "unavailable"}]}
             return original(path, paginate=paginate)
 
         with patch.object(inventory_module, "_github", side_effect=github), patch.object(
@@ -129,6 +137,43 @@ class InventoryTests(unittest.TestCase):
         merged = next(item for item in payload["branches"] if item["branch"] == "fix/merged")
         self.assertIsNone(merged["comparison_to_default"])
         self.assertIn("comparison_unavailable", merged["exclusions"])
+
+    def test_integration_to_another_branch_is_not_ancestry_from_default(self):
+        original = self.github
+        def divergent(*args, **kwargs):
+            data = original(*args, **kwargs)
+            if kwargs.get("query"):
+                for key, row in data["data"]["repository"]["ref"].items():
+                    if key.startswith("r"):
+                        row.update(aheadBy=1, status="DIVERGED")
+            return data
+        with patch.object(self, "github", side_effect=divergent):
+            payload = self.inspect()
+        self.assertEqual(payload["review_candidate_count"], 0)
+        merged = next(row for row in payload["branches"] if row["branch"] == "fix/merged")
+        self.assertIn("commits_outside_default", merged["exclusions"])
+
+    def test_open_pr_base_even_from_a_fork_and_a_detached_tip_both_hold_the_branch(self):
+        pr = pull(66, "topic", self.open_sha, state="open", merged=False, repo="external/fork")
+        pr["base"]["ref"] = "fix/merged"
+        self.pulls.append(pr)
+        self.assertEqual(self.inspect()["review_candidate_count"], 0)
+        self.pulls.pop()
+        self.local[":" + self.merged_sha] = ["/checked-out"]
+        self.assertEqual(self.inspect()["review_candidate_count"], 0)
+
+    def test_duplicate_heads_share_a_comparison_and_a_moved_default_aborts(self):
+        self.branches.extend(branch("alias-" + str(i), self.merged_sha) for i in range(40))
+        self.assertEqual(self.inspect()["review_candidate_count"], 1)
+        self.assertEqual(self.calls.count(("graphql", False)), 1)
+        original = self.github
+        def moved(*args, **kwargs):
+            data = original(*args, **kwargs)
+            if kwargs.get("query"):
+                data["data"]["repository"]["ref"]["target"] = {"oid": self.changed_sha}
+            return data
+        with patch.object(self, "github", side_effect=moved), self.assertRaises(inventory_module.InventoryError):
+            self.inspect()
 
     def test_incomplete_branch_or_pr_response_aborts(self):
         self.branches = [branch("fix/merged", self.merged_sha)]
@@ -179,15 +224,27 @@ class ProtocolTests(unittest.TestCase):
             "branch refs/heads/fix/merged\n\n"
             "worktree /safe/detached\n"
             "HEAD " + "c" * 40 + "\n"
-            "detached\n"
+            "detached\n\n"
         )
         with patch.object(
             inventory_module.subprocess,
             "run",
-            return_value=Mock(returncode=0, stdout=output),
+            side_effect=[Mock(returncode=0, stdout=s) for s in (
+                "https://github.com/owner/name.git\n",
+                "refs/heads/fix/merged\0refs/remotes/origin/alias\n",
+                output.replace("\n", "\0"),
+            )],
         ):
-            result = inventory_module._worktrees(Path("/safe/repo"))
-        self.assertEqual(result, {"main": ["/safe/repo"], "fix/merged": ["/safe/other"]})
+            result = inventory_module._worktrees(Path("/safe/repo"), "owner/name")
+        self.assertEqual(result["main"], ["/safe/repo"])
+        self.assertEqual(result["fix/merged"], ["/safe/other"])
+        self.assertEqual(result["alias"], ["/safe/other"])
+        self.assertEqual(result[":" + "c" * 40], ["/safe/detached"])
+
+    def test_wrong_clone_does_not_count_as_inspected(self):
+        with patch.object(inventory_module, "_git", return_value="git@github.com:another/name.git"):
+            with self.assertRaises(inventory_module.InventoryError):
+                inventory_module._worktrees(Path("/safe/repo"), "owner/name")
 
     def test_no_remote_delete_command_exists(self):
         with patch.object(
