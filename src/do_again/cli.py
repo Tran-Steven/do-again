@@ -31,6 +31,7 @@ from .browser import (
     stop_if_unused,
 )
 from .browser.errors import BrowserSubmissionUncertain
+from .browser.handoff import repository_marker
 from .platforms.detect import detect_platform
 from .browser.runtime import use_background_fallback, _find_chatgpt_target
 from .commands.control import cancel_request, retry_request, verify_project
@@ -42,6 +43,7 @@ from .service.rollout import staged_upgrade
 from .service.session_summary import build_summary, render_summary, save_summary, session_start
 from .service.runtime import (
     ServiceError,
+    _control_address,
     _default_policy,
     _ensure_control_worktree,
     _ensure_remote_control_branch,
@@ -119,8 +121,8 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
 
         if fix and not control_ok and not layout.control_worktree.exists():
             try:
-                _ensure_remote_control_branch(layout)
-                _ensure_control_worktree(layout)
+                head = _ensure_remote_control_branch(layout, create=False)
+                _ensure_control_worktree(layout, head=head)
                 repairs.append("created missing control worktree")
                 checks["control_worktree"] = True
             except ServiceError as exc:
@@ -311,29 +313,6 @@ def _set_browser_enabled(repo: Path, enabled: bool) -> None:
     config.write_text(text, encoding="utf-8")
 
 
-def _check_remote(repo: Path, remote: str) -> str:
-    url = subprocess.run(
-        ["git", "-C", str(repo), "remote", "get-url", remote],
-        text=True,
-        capture_output=True,
-    )
-    if url.returncode != 0 or not url.stdout.strip():
-        raise ServiceError(
-            f"Git remote {remote!r} is not configured; add a remote before running setup"
-        )
-
-    probe = subprocess.run(
-        ["git", "-C", str(repo), "ls-remote", remote, "HEAD"],
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
-    if probe.returncode != 0:
-        detail = (probe.stderr or probe.stdout).strip()
-        raise ServiceError(f"cannot reach Git remote {remote!r}: {detail}")
-    return url.stdout.strip()
-
-
 def setup_project(
     path: str = ".",
     *,
@@ -352,8 +331,8 @@ def setup_project(
         init_project(str(repo))
         _set_browser_enabled(repo, browser)
         layout = runtime_layout(repo)
-        remote_url = _check_remote(repo, layout.remote)
-        _ensure_remote_control_branch(layout)
+        remote_url = _control_address(layout)
+        _ensure_remote_control_branch(layout, address=remote_url)
 
         browser_info: dict[str, object] | None = None
         chat_info: dict[str, object] | None = None
@@ -394,7 +373,7 @@ def setup_project(
     print("verification=not_run")
     print(f"repo={repo}")
     print(f"remote={layout.remote}")
-    print(f"remote_url={remote_url}")
+    print(f"remote_url={repository_marker(remote_url) or '[withheld]'}")
     print(f"control_branch={layout.branch}")
     print(f"config={repo / 'do-again.toml'}")
     print(f"policy={repo / 'do-again-policy.json'}")

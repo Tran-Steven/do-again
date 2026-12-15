@@ -14,6 +14,7 @@ from ..browser.errors import BrowserError
 from ..core.agent import Agent
 from ..core.control import (
     CONTROL_STATUS, clean_control_head, control_git, queue_stamps, read_record, record_stamp as _stamp,
+    verify_control_checkout,
 )
 from ..core.persistence import reserve_bytes
 from ..core.schema import OperatorError, REQUEST_ID_RE, atomic_json, canonical_json, request_fingerprint
@@ -46,14 +47,6 @@ def _checkout_git(root: Path, *args: str) -> str:
     return result.stdout
 
 
-def _common_dir(root: Path) -> Path:
-    paths = _checkout_git(root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
-    rows = paths.splitlines()
-    if len(rows) != 2 or Path(rows[0]).resolve() != root:
-        raise BrowserError("control monitor requires a Git worktree root")
-    return Path(rows[1]).resolve()
-
-
 def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, config: dict) -> Callable[[], bool]:
     """Bind this tick to the poller's last clean remote observation, outside durable wake identities."""
     if (agent is None or agent.stop_requested or agent.repo != repo or agent.state_dir != state
@@ -71,8 +64,12 @@ def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, 
             raise BrowserError("indirect control checkout") from exc
 
     source = identity()
-    if not all(source) or _common_dir(control) != _common_dir(repo):
+    if not all(source):
         raise BrowserError("missing or unrelated control checkout")
+    try:
+        verify_control_checkout(repo, control, detached=False)
+    except OperatorError as exc:
+        raise BrowserError("missing or unrelated control checkout") from exc
 
     def unchanged() -> bool:
         if identity() != source:

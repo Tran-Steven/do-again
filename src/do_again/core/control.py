@@ -10,6 +10,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint, unique_object
 
@@ -35,6 +36,62 @@ def control_git(control: Path, *args, timeout=10, text=False):
     return subprocess.run(["git", "-C", str(control), *args], capture_output=True, text=text, timeout=timeout,
                           env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
                                    GIT_GRAFT_FILE=os.devnull, GIT_TERMINAL_PROMPT="0"))
+
+
+def _git_lines(repo: Path, *args: str) -> list[str]:
+    try:
+        result = control_git(repo, *args, timeout=3, text=True)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        raise OperatorError("unavailable control identity") from exc
+    if result.returncode:
+        raise OperatorError("unavailable control identity")
+    return result.stdout.splitlines()
+
+
+def origin_address(repo: Path, remote: str) -> str:
+    """Return one credential-free address shared by Git reads and writes."""
+    if not re.fullmatch(r"[A-Za-z0-9._/][A-Za-z0-9._/-]{0,119}", remote) or ".." in remote:
+        raise OperatorError("invalid control remote")
+    try:
+        fetch = _git_lines(repo, "remote", "get-url", "--all", remote)
+        push = _git_lines(repo, "remote", "get-url", "--push", "--all", remote)
+    except OperatorError as exc:
+        raise OperatorError("control remote is unavailable") from exc
+    if len(fetch) != 1 or not fetch[0] or fetch != push:
+        raise OperatorError("control requires a single matching fetch and push destination")
+    address = fetch[0]
+    if "://" in address:
+        try:
+            parsed = urlsplit(address)
+        except ValueError:
+            raise OperatorError("invalid control remote address") from None
+        if (parsed.query or parsed.fragment or parsed.password is not None
+                or parsed.username is not None and parsed.scheme != "ssh"):
+            raise OperatorError("control remote must use a credential helper or SSH")
+    return address
+
+
+def origin_digest(repo: Path, remote: str) -> str:
+    """Bind the read and write destinations without recording the address."""
+    address = origin_address(repo, remote)
+    if ":" not in address:
+        address = str((repo / address).resolve())
+    return hashlib.sha256(address.encode("utf-8")).hexdigest()
+
+
+def verify_control_checkout(repo: Path, control: Path, *, detached: bool = True) -> None:
+    """A clean clone or a nested path cannot substitute for the project's linked checkout."""
+    def common_dir(root: Path) -> Path:
+        rows = _git_lines(root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+        if len(rows) != 2 or Path(rows[0]).resolve() != root.resolve():
+            raise OperatorError("control requires an exact Git worktree root")
+        return Path(rows[1]).resolve()
+
+    if (control.is_symlink() or (control / ".git").is_symlink() or repo.resolve() == control.resolve()
+            or common_dir(repo) != common_dir(control)):
+        raise OperatorError("missing or unrelated control checkout")
+    if detached and _git_lines(control, "branch", "--show-current"):
+        raise OperatorError("control checkout must be detached")
 
 
 def _invalid_constant(_):
@@ -250,6 +307,7 @@ def push_control(control: Path, remote: str, branch: str, base: str, commit: str
                 or inspect("cat-file", "blob", blob) != raw):
             raise OperatorError("control publication does not match its reservation")
     try:
+        origin_address(control, remote)
         git("push", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:{base}",
             "--", remote, f"{commit}^{{commit}}:{ref}", timeout=timeout)
     except subprocess.TimeoutExpired:

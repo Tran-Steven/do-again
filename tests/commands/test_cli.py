@@ -131,6 +131,22 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("remote", error.getvalue().lower())
 
+    def test_setup_never_echoes_or_binds_credentials_from_the_git_address(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            output = io.StringIO()
+            git(repo, "remote", "set-url", "origin", "https://example:synthetic-marker@example.invalid/project")
+            with (
+                patch("do_again.cli._ensure_remote_control_branch") as transport,
+                patch("do_again.cli.ensure_project_chat") as chat,
+                redirect_stdout(output), redirect_stderr(output),
+            ):
+                self.assertEqual(setup_project(str(repo), install_background=False), 1)
+            self.assertNotIn("synthetic-marker", output.getvalue())
+            self.assertIn("credential helper", output.getvalue())
+            transport.assert_not_called()
+            chat.assert_not_called()
+
     def test_setup_does_not_report_success_when_installed_service_is_stopped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self.make_repo(Path(tmp))

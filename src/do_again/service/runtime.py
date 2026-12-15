@@ -26,6 +26,7 @@ from ..browser import (
     stop_if_unused,
 )
 from ..core.agent import Agent
+from ..core.control import CONTROL_STATUS, clean_control_head, origin_address, verify_control_checkout
 from ..core.schema import OperatorError
 from ..supervisor.admission import reject_legacy_runtime
 from ..platforms.detect import detect_platform
@@ -63,13 +64,20 @@ def _run(
     cwd: Path | None = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
+    transport = argv[:2] == ["git", "-C"] and len(argv) > 3 and argv[3] in {"ls-remote", "fetch", "push"}
     try:
-        proc = subprocess.run(argv, cwd=cwd, text=True, capture_output=True)
+        options = {"timeout": 90, "env": dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1",
+                                             GIT_NO_LAZY_FETCH="1")} if transport else {}
+        proc = subprocess.run(argv, cwd=cwd, text=True, capture_output=True, **options)
+    except subprocess.TimeoutExpired as exc:
+        raise ServiceError("control transport timed out, inspect the remote before continuing") from exc
     except OSError as exc:
         if check:
             raise ServiceError(f"{argv[0]} is unavailable: {exc}") from exc
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
     if check and proc.returncode != 0:
+        if transport:
+            raise ServiceError(f"control {argv[3]} failed, inspect the remote before continuing")
         detail = (proc.stderr or proc.stdout).strip()
         raise ServiceError(f"{' '.join(argv)} failed ({proc.returncode}): {detail}")
     return proc
@@ -203,8 +211,17 @@ def _branch_creation_args(remote: str, ref: str, head: str) -> list[str]:
             "--", remote, f"{head}^{{commit}}:{ref}"]
 
 
-def _ensure_remote_control_branch(layout: RuntimeLayout, *, create: bool = True) -> str:
+def _control_address(layout: RuntimeLayout) -> str:
+    try:
+        return origin_address(layout.repo, layout.remote)
+    except OperatorError as exc:
+        raise ServiceError(str(exc)) from exc
+
+
+def _ensure_remote_control_branch(layout: RuntimeLayout, *, create: bool = True,
+                                  address: str | None = None) -> str:
     git = ["git", "-C", str(layout.repo)]
+    address = address or _control_address(layout)
     ref = f"refs/heads/{layout.branch}"
     source = _run([*git, "rev-parse", "--verify", "HEAD^{commit}"], check=False) if create else None
     remote = _run([*git, "ls-remote", "--heads", layout.remote, ref], check=False)
@@ -215,42 +232,33 @@ def _ensure_remote_control_branch(layout: RuntimeLayout, *, create: bool = True)
         if source is None or source.returncode or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", source.stdout.strip()):
             raise ServiceError("the control branch is missing and has no approved starting commit")
         head = source.stdout.strip()
+        if _control_address(layout) != address:
+            raise ServiceError("control remote changed before branch creation")
         _run([*git, *_branch_creation_args(layout.remote, ref, head)])
     elif found != ref or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head):
         raise ServiceError("unexpected remote control branch identity")
     _run([*git, "fetch", "--quiet", "--no-tags", layout.remote, ref])
-    if _run([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"]).stdout.strip() != head:
+    if (_run([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"]).stdout.strip() != head
+            or _control_address(layout) != address):
         raise ServiceError("control branch changed during setup")
     return head
 
 
 def _ensure_control_worktree(layout: RuntimeLayout, *, head: str | None = None) -> None:
-    if layout.control_worktree.exists():
-        check = _run(
-            ["git", "-C", str(layout.control_worktree), "rev-parse", "--show-toplevel"],
-            check=False,
-        )
-        if check.returncode != 0:
-            raise ServiceError(f"control path exists but is not a Git worktree: {layout.control_worktree}")
-        dirty = _run(["git", "-C", str(layout.control_worktree), "status", "--porcelain"])
-        if dirty.stdout.strip():
-            raise ServiceError(f"control worktree is dirty: {layout.control_worktree}")
-        return
-    layout.control_worktree.parent.mkdir(parents=True, exist_ok=True)
-    if head is None:
-        head = _ensure_remote_control_branch(layout, create=False)
-    _run(
-        [
-            "git",
-            "-C",
-            str(layout.repo),
-            "worktree",
-            "add",
-            "--detach",
-            str(layout.control_worktree),
-            f"{head}^{{commit}}",
-        ]
-    )
+    control = layout.control_worktree
+    created = not os.path.lexists(control)
+    if created:
+        control.parent.mkdir(parents=True, exist_ok=True)
+        head = head or _ensure_remote_control_branch(layout, create=False)
+        _run(["git", "-C", str(layout.repo), "worktree", "add", "--detach", str(control), f"{head}^{{commit}}"])
+    try:
+        verify_control_checkout(layout.repo, control, detached=created)
+        status = _run(["git", "-C", str(control), *CONTROL_STATUS]).stdout
+        clean_control_head(status, layout.branch, head if created else None)
+        if origin_address(control, layout.remote) != _control_address(layout):
+            raise OperatorError("control remote differs from project")
+    except OperatorError as exc:
+        raise ServiceError(f"control worktree is dirty or unrelated: {exc}") from exc
 
 
 def _copy_runtime(layout: RuntimeLayout) -> None:

@@ -138,6 +138,27 @@ class ServiceRuntimeTests(unittest.TestCase):
             runtime._ensure_remote_control_branch(layout)
         self.assertEqual(git("ls-remote", "origin", ref), previous + "\t" + ref)
 
+    def test_setup_preserves_unrelated_and_nested_control_roots(self):
+        layout, git = self._control_setup()
+        control = layout.control_worktree
+        control.parent.mkdir(parents=True, exist_ok=True)
+        git("clone", str(layout.repo), str(control))
+        with self.assertRaisesRegex(ServiceError, "unrelated"):
+            runtime._ensure_control_worktree(layout)
+        self.assertEqual(git("-C", str(control), "rev-parse", "HEAD"), git("rev-parse", "HEAD"))
+        from dataclasses import replace
+        folder = layout.repo / "nested"
+        folder.mkdir()
+        with self.assertRaisesRegex(ServiceError, "worktree root"):
+            runtime._ensure_control_worktree(replace(layout, control_worktree=folder))
+
+    def test_setup_rejects_another_push_destination_before_network_activity(self):
+        layout, git = self._control_setup()
+        git("config", "remote.origin.pushurl", str(layout.repo.parent / "another.git"))
+        with patch.object(runtime, "_run") as transport, self.assertRaisesRegex(ServiceError, "single matching"):
+            runtime._ensure_remote_control_branch(layout)
+        transport.assert_not_called()
+
     def test_control_lookup_error_cannot_authorize_creation(self):
         layout, git = self._control_setup()
         run = runtime._run
