@@ -97,7 +97,8 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertIn("SETUP_CONFIGURED", text)
             self.assertIn("verification=not_run", text)
             self.assertNotIn("SETUP_OK", text)
-            self.assertIn("next=do-again run", text)
+            self.assertIn("next=do-again status", text)
+            self.assertNotIn("next=do-again run", text)
 
     def test_setup_background_reports_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -198,9 +199,9 @@ class CliOnboardingTests(unittest.TestCase):
             repo = self.make_repo(Path(tmp))
             with (
                 patch.object(cli.admission, "reject_legacy_runtime", side_effect=OperatorError("disabled")),
-                patch.object(cli, "_ensure_project_browser") as start,
+                patch.object(cli, "ensure_browser_running") as start,
                 patch.object(cli, "install_service") as install,
-                patch.object(cli, "restart_service") as restart,
+                patch("do_again.service.runtime.restart_service") as restart,
                 redirect_stderr(io.StringIO()),
             ):
                 for action in ("install", "start", "restart"):
@@ -208,6 +209,33 @@ class CliOnboardingTests(unittest.TestCase):
             start.assert_not_called()
             install.assert_not_called()
             restart.assert_not_called()
+
+    def test_stop_survives_broken_configuration_and_preserves_unknown_browser_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            (repo / "do-again.toml").write_text("malformed = ")
+            with (patch.object(cli, "stop_service", return_value={"running": False, "stopped": True}) as stop,
+                  patch.object(cli, "deactivate_project") as release,
+                  patch.object(cli, "stop_if_unused") as close,
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                self.assertEqual(cli._service_action("stop", str(repo)), 0)
+                stop.assert_called_once_with(repo.resolve())
+                release.assert_not_called()
+                close.assert_not_called()
+
+    def test_unconfirmed_stop_or_uninstall_cannot_release_the_browser_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            (repo / "do-again.toml").write_text("[do_again]\nbrowser = true\n")
+            with (patch.object(cli, "stop_service", return_value={"running": False, "stopped": False}),
+                  patch.object(cli, "uninstall_service", return_value={"installed": True, "running": False}),
+                  patch.object(cli, "deactivate_project") as release,
+                  patch.object(cli, "stop_if_unused") as close,
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                for action in ("stop", "uninstall"):
+                    self.assertEqual(cli._service_action(action, str(repo)), 1)
+                release.assert_not_called()
+                close.assert_not_called()
 
     def test_setup_browser_path_is_integrated_without_duplicate_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -523,6 +551,36 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertEqual(value["history"][0]["request_id"], "req-a")
             self.assertEqual(value["history"][0]["state"], "succeeded")
 
+    def test_trace_rejects_path_and_glob_fragments_before_reading_any_record(self):
+        with (patch.object(cli, "find_repo") as lookup, redirect_stderr(io.StringIO())):
+            for rid in ("", ".", "..", "folder/entry", "req-*", "req?[x]", "a" * 161):
+                with self.subTest(rid=rid):
+                    self.assertEqual(trace_request(rid), 1)
+            lookup.assert_not_called()
+
+    def test_history_and_trace_reject_damaged_or_aliased_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self.make_repo(root)
+            path = runtime_layout(repo).control_worktree / "automation/do_again/requests/req-x.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            original = root / "preserved.json"
+            original.write_text('{"request_id":"req-x","summary":"private"}')
+            for kind in ("hardlink", "partial", "oversized"):
+                with self.subTest(kind=kind), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                    path.unlink(missing_ok=True)
+                    if kind == "hardlink":
+                        path.hardlink_to(original)
+                    elif kind == "partial":
+                        path.write_text('{"request_id":')
+                    else:
+                        with path.open("wb") as f:
+                            f.truncate(1_048_577)
+                    self.assertEqual(request_history(str(repo)), 1)
+                    self.assertEqual(trace_request("req-x", str(repo)), 1)
+                    self.assertEqual(out.getvalue(), "")
+            self.assertIn("private", original.read_text())
+
     def test_trace_combines_durable_request_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self.make_repo(Path(tmp))
@@ -594,7 +652,7 @@ class CliOnboardingTests(unittest.TestCase):
                 patch("do_again.cli.service_status", return_value={"installed": True, "running": True}),
                 patch("do_again.cli._ensure_remote_control_branch"),
                 patch("do_again.cli._ensure_control_worktree") as ensure_control,
-                patch("do_again.cli.restart_service") as restart,
+                patch("do_again.service.runtime.restart_service") as restart,
                 patch("do_again.cli.install_service") as install,
                 redirect_stdout(output),
             ):

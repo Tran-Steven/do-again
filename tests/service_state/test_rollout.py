@@ -179,6 +179,14 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
         self.assertFalse(report["applied"])
         self.assertIn("browser_delivery_pending",{x["kind"] for x in report["effective_blockers"]})
 
+    def test_registered_but_not_running_service_blocks_online_and_offline_cutover(self):
+        self.status = {"installed": True, "running": False, "stopped": False, "pid": None}
+        before = self.assess()
+        self.assertIn("service_stop_unconfirmed", {item["kind"] for item in before["blockers"]})
+        self.assertFalse(before["safe"])
+        self.assertEqual(rollout._effective_upgrade_blockers(before, offline=True),
+                         [{"kind": "offline_requires_stopped_service"}])
+
     def test_unknown_process_state_after_staging_cannot_authorize_cutover(self):
         self.inventory.side_effect = subprocess.TimeoutExpired("synthetic private detail", timeout=15)
         stop, restart = Mock(), Mock()

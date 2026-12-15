@@ -77,6 +77,30 @@ This is partial production integration. The sealed production gate remains false
 Immutable engineering-daemon deployment, atomic
 claim/publication admission and browser delivery/rollover/archive admission are
 still required. These source changes do not upgrade a legacy installed daemon.
+### Service inspection and removal
+
+`status`, `stop` and `uninstall` remain available for existing installations.
+A loaded launch agent can be waiting to restart even with no running process.
+Only positive stop evidence permits releasing the browser lease or an offline
+upgrade. A broken policy or edited configuration cannot prevent a stop by the
+repository's existing service identity. If optional project details are missing,
+the CLI skips the browser release and recap.
+
+`uninstall` removes only a recognized project registration after the manager
+confirms a stop. It checks the definition again before removal and verifies
+the final state. The control worktree, local edits, copied runtime, policy,
+logs, ledgers, delivery holds and recovery journals stay in place. Preserve them
+if any manager command is unavailable, ambiguous or interrupted. Inspect the
+project label and service definition before retrying. The
+[manager tests](../tests/service_state/test_service.py) use simulated responses.
+
+Legacy `install`, `start`, `restart`, foreground `run` and runtime preparation
+remain closed. The [last source with the disabled installer bodies](https://github.com/Tran-Steven/do-again/tree/aab780cf38dd56828fbc9345dbfc47b5d926cf00)
+is for isolated historical inspection. The intended replacement is the
+immutable project-bound service under the supervisor described above. That
+migration and installed qualification remain pending. The isolated worker and
+upgrade staging paths still verify the package before reuse.
+
 ### Retired executor and regression scope
 
 Importing `LocalExecutor` remains possible. Construction fails before any policy

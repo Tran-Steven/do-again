@@ -36,8 +36,9 @@ from .platforms.detect import detect_platform
 from .browser.runtime import use_background_fallback, _find_chatgpt_target
 from .commands.control import cancel_request, retry_request, verify_project
 from .commands.isolated import add_isolated_commands, run_isolated
-from .core.control import read_journal
-from .core.schema import OperatorError
+from .core.control import CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, control_stat, read_journal
+from .core.progress import receipt_status
+from .core.schema import OperatorError, valid_record_id
 from .supervisor import admission
 from .service.rollout import staged_upgrade
 from .service.session_summary import build_summary, render_summary, save_summary, session_start
@@ -49,7 +50,6 @@ from .service.runtime import (
     _ensure_remote_control_branch,
     find_repo,
     install_service,
-    restart_service,
     run_foreground,
     runtime_layout,
     service_status,
@@ -135,11 +135,8 @@ def doctor(path: str = ".", *, fix: bool = False) -> int:
             running = bool(service.get("running"))
             checks["service_installed"] = installed
             checks["service_running"] = running
-            if not installed:
-                actions.append("service: run do-again install")
-            elif not running:
-                actions.append("service: run do-again start")
-            # Never auto-install/restart here: those copy/replace runtime and are explicit lifecycle actions.
+            if not installed or not running:
+                actions.append("Keep the service stopped pending guarded migration. Legacy activation is disabled.")
 
         if layout.browser_enabled:
             try:
@@ -195,6 +192,8 @@ def _print_service_status(value: dict[str, object]) -> None:
         "label",
         "installed",
         "running",
+        "stopped",
+        "runtime_retained",
         "pid",
         "runtime_dir",
         "control_worktree",
@@ -387,35 +386,25 @@ def setup_project(
     if install_background:
         print(f"background_installed={value.get('installed')}")
         print(f"background_running={value.get('running')}")
-        print("next=do-again status")
     else:
         print("background_installed=false")
-        print("next=do-again run")
+    print("next=do-again status")
     return 0
 
 
-def _ensure_project_browser(repo: Path) -> None:
-    layout = runtime_layout(repo)
-    if not layout.browser_enabled:
-        return
-    record = project_record(repo)
-    if not record.get("chat_url"):
-        raise BrowserError(
-            "this project has no automation chat yet; run do-again setup first"
-        )
-    try:
-        ensure_browser_running(verify_auth=True)
-    except BrowserError as exc:
-        print(f"do-again: browser unavailable; local execution will continue: {exc}", file=sys.stderr)
+def _journal_files(root: Path, directory: Path) -> list[Path]:
+    if control_stat(root, directory) is None:
+        return []
+    return sorted(path for path in directory.iterdir() if path.suffix == ".json")
 
-def _read_json_if_file(path: Path) -> dict[str, object] | None:
-    if not path.is_file():
+
+def _journal_entry(root: Path, path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> dict | None:
+    info = control_stat(root, path)
+    if info is None:
         return None
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return value if isinstance(value, dict) else None
+    if info.st_nlink != 1:
+        raise OperatorError("aliased request evidence")
+    return read_journal(path, "request evidence", limit=limit)
 
 
 def request_history(path: str = ".", *, limit: int = 20) -> int:
@@ -423,17 +412,21 @@ def request_history(path: str = ".", *, limit: int = 20) -> int:
         repo = find_repo(path)
         layout = runtime_layout(repo)
         control = layout.control_worktree
+        root = layout.root.parent.parent
         requests_dir = control / "automation/do_again/requests"
         receipts_dir = control / "automation/do_again/receipts"
         rows: list[dict[str, object]] = []
-        ids: set[str] = set()
-        if requests_dir.is_dir():
-            ids.update(p.stem for p in requests_dir.glob("*.json"))
-        if receipts_dir.is_dir():
-            ids.update(p.stem for p in receipts_dir.glob("*.json"))
-        for request_id in ids:
-            request = _read_json_if_file(requests_dir / f"{request_id}.json") or {}
-            receipt = _read_json_if_file(receipts_dir / f"{request_id}.json") or {}
+        ids = {p.stem for folder in (requests_dir, receipts_dir) for p in _journal_files(root, folder)}
+        for request_id in sorted(ids):
+            if not valid_record_id(request_id):
+                raise OperatorError("unsafe history record identity")
+            saved = _journal_entry(root, requests_dir / f"{request_id}.json")
+            result = _journal_entry(root, receipts_dir / f"{request_id}.json")
+            if saved is not None and saved.get("request_id", request_id) != request_id:
+                raise OperatorError("history request identity mismatch")
+            if result is not None and receipt_status(request_id, saved, result) == "conflict":
+                raise OperatorError("conflicting history receipt")
+            request, receipt = saved or {}, result or {}
             stamp = str(
                 receipt.get("finished_at_utc")
                 or receipt.get("started_at_utc")
@@ -453,32 +446,35 @@ def request_history(path: str = ".", *, limit: int = 20) -> int:
             rows = rows[:limit]
         print(json.dumps({"repo": str(repo), "history": rows}, indent=2, sort_keys=True))
         return 0
-    except ServiceError as exc:
+    except (ServiceError, OperatorError, OSError) as exc:
         print(f"do-again: history: {exc}", file=sys.stderr)
         return 1
 
 
 def trace_request(request_id: str, path: str = ".") -> int:
     try:
+        if not valid_record_id(request_id):
+            raise OperatorError("invalid request identity")
         repo = find_repo(path)
         layout = runtime_layout(repo)
         control = layout.control_worktree
+        root = layout.root.parent.parent
         base = control / "automation/do_again"
         ledger_path = layout.state_dir / "ledger" / f"{request_id}.json"
         conflicts_dir = base / "conflicts"
         conflicts = []
-        if conflicts_dir.is_dir():
-            for p in sorted(conflicts_dir.glob(f"{request_id}-*.json")):
-                value = _read_json_if_file(p)
-                if value is not None:
+        for entry in _journal_files(root, conflicts_dir):
+            if entry.stem.startswith(request_id + "-"):
+                value = _journal_entry(root, entry)
+                if value is not None and value.get("request_id", request_id) == request_id:
                     conflicts.append(value)
         payload = {
             "repo": str(repo),
             "request_id": request_id,
-            "request": _read_json_if_file(base / "requests" / f"{request_id}.json"),
-            "claim": _read_json_if_file(base / "claims" / f"{request_id}.json"),
-            "ledger": _read_json_if_file(ledger_path),
-            "receipt": _read_json_if_file(base / "receipts" / f"{request_id}.json"),
+            "request": _journal_entry(root, base / "requests" / f"{request_id}.json"),
+            "claim": _journal_entry(root, base / "claims" / f"{request_id}.json"),
+            "ledger": _journal_entry(root, ledger_path, limit=LEDGER_RECORD_BYTES),
+            "receipt": _journal_entry(root, base / "receipts" / f"{request_id}.json"),
             "conflicts": conflicts,
         }
         for receipt in (payload["receipt"], (payload["ledger"] or {}).get("receipt")):
@@ -493,7 +489,7 @@ def trace_request(request_id: str, path: str = ".") -> int:
             return 2
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
-    except ServiceError as exc:
+    except (ServiceError, OperatorError, OSError) as exc:
         print(f"do-again: trace: {exc}", file=sys.stderr)
         return 1
 
@@ -561,51 +557,38 @@ def show_logs(
 
 
 def _service_action(action: str, path: str) -> int:
+    report_since = layout = None
     try:
         repo = find_repo(path)
-        layout = runtime_layout(repo)
-        report_since = session_start(layout) if action == "stop" else None
-
         if action in {"install", "start", "restart"}:
             admission.reject_legacy_runtime(repo)
-            _ensure_project_browser(repo)
-
-        if action == "install":
-            value = install_service(repo)
-        elif action == "start":
-            current = service_status(repo)
-            if current.get("running"):
-                value = current
-            elif current.get("installed"):
-                value = restart_service(repo)
-            else:
-                value = install_service(repo)
-        elif action == "stop":
-            value = stop_service(repo)
-            if layout.browser_enabled:
-                deactivate_project(repo)
-                stop_if_unused()
-        elif action == "restart":
-            value = restart_service(repo)
-        elif action == "uninstall":
-            value = uninstall_service(repo)
-            if layout.browser_enabled:
-                deactivate_project(repo)
-                stop_if_unused()
-        else:
+            raise ServiceError("legacy service activation is disabled")
+        if action not in {"stop", "uninstall"}:
             raise ServiceError(f"unsupported service action: {action}")
-    except (ServiceError, BrowserError, BrowserAuthRequired, OperatorError) as exc:
+        try:
+            layout = runtime_layout(repo)
+            if action == "stop":
+                report_since = session_start(layout)
+        except (ServiceError, OperatorError, ValueError, OSError) as exc:
+            print(f"do-again: optional project details unavailable: {exc}", file=sys.stderr)
+        value = stop_service(repo) if action == "stop" else uninstall_service(repo)
+        if (value.get("running") is not False or value.get("stopped", True) is not True
+                or action == "uninstall" and value.get("installed") is not False):
+            raise ServiceError("service change is unconfirmed, retaining the project browser lease")
+        if layout is not None and layout.browser_enabled:
+            deactivate_project(repo)
+            stop_if_unused()
+    except (ServiceError, BrowserError, OperatorError, OSError) as exc:
         print(f"do-again: {exc}", file=sys.stderr)
         return 1
     _print_service_status(value)
-    if action == "stop" and report_since is not None:
+    if layout is not None and report_since is not None:
         try:
             data = build_summary(layout, since=report_since)
             content = render_summary(data)
             saved = save_summary(layout, data, content)
             print("\n" + content + f"Saved recap: {saved}")
-        except (OSError, ValueError) as exc:
-            # Stopping safely always takes priority over a best-effort recap.
+        except (OSError, ValueError, OperatorError, ServiceError) as exc:
             print(f"do-again: session recap unavailable: {exc}", file=sys.stderr)
     return 0
 
@@ -632,13 +615,15 @@ def list_projects() -> int:
     ).expanduser().resolve()
     projects_root = home / "projects"
     rows: list[tuple[str, str, str, str]] = []
-    if projects_root.is_dir():
-        for metadata_path in sorted(projects_root.glob("*/runtime.json")):
-            try:
-                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+    if not projects_root.is_symlink() and projects_root.is_dir():
+        for project in sorted(projects_root.iterdir()):
+            if project.is_symlink() or not project.is_dir():
                 continue
-            if not isinstance(metadata, dict):
+            try:
+                metadata = _journal_entry(home, project / "runtime.json")
+            except OperatorError:
+                continue
+            if not metadata:
                 continue
             repo_text = str(metadata.get("repo") or "")
             if not repo_text:
@@ -648,8 +633,10 @@ def list_projects() -> int:
             service = "missing"
             try:
                 value = service_status(repo)
-                if value.get("running"):
+                if value.get("running") is True:
                     service = "running"
+                elif value.get("stopped", True) is not True:
+                    service = "unconfirmed"
                 elif value.get("installed"):
                     service = "stopped"
                 else:
@@ -887,8 +874,9 @@ def main() -> int:
 
     sub.add_parser("list", help="Show all configured Do Again projects")
 
-    for name in ("install", "uninstall"):
-        command = sub.add_parser(name)
+    for name, help_text in (("install", "Legacy installer held for guarded migration"),
+                            ("uninstall", "Remove this project's service registration and preserve its runtime")):
+        command = sub.add_parser(name, help=help_text)
         command.add_argument("path", nargs="?", default=".")
 
     chats_parser = sub.add_parser(

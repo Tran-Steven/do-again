@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import plistlib
 import subprocess
 import tempfile
 import unittest
@@ -15,11 +16,6 @@ from do_again.service import daemon, liveness, runtime
 from do_again.service.runtime import (
     ServiceError,
     _default_policy,
-    _launchd_plist,
-    _posix_launcher_text,
-    _systemd_quote,
-    _systemd_unit,
-    _windows_launcher_text,
     runtime_layout,
     service_status,
 )
@@ -334,95 +330,144 @@ class ServiceRuntimeTests(unittest.TestCase):
         self.assertFalse({"bash", "sh", "zsh"}.intersection(policy["extended_exec_binaries"]))
         self.assertFalse({"fetch", "pull", "checkout", "switch"}.intersection(policy["git_allowed_subcommands"]))
 
-    def test_launchd_plist_uses_copied_runtime(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            with patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "home")}):
-                layout = runtime_layout(repo)
-            value = _launchd_plist(layout)
-            self.assertEqual(value["Label"], layout.label)
-            self.assertEqual(value["WorkingDirectory"], str(repo.resolve()))
-            self.assertEqual(value["EnvironmentVariables"]["PYTHONPATH"], str(layout.runtime_source))
-            self.assertEqual(value["EnvironmentVariables"]["DO_AGAIN_HOME"], str(layout.root.parent.parent))
-            self.assertIn("do_again.service.daemon", value["ProgramArguments"])
-            self.assertTrue(value["KeepAlive"])
+    def _service_fixture(self, platform):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        repo = root / "project folder"
+        repo.mkdir()
+        self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "home")}))
+        self.enterContext(patch.object(runtime, "find_repo", return_value=repo))
+        self.enterContext(patch.object(runtime, "detect_platform", return_value=PlatformInfo(
+            name=platform, service_manager=platform, supported=True)))
+        self.enterContext(patch.object(runtime, "_domain", return_value="gui/501"))
+        layout = runtime._service_identity(repo, branch="project-control", remote="relay")
+        definition = root / "registered"
+        self.enterContext(patch.object(runtime, "macos_service_definition_path", return_value=definition))
+        self.enterContext(patch.object(runtime, "linux_service_definition_path", return_value=definition))
+        if platform == "macos":
+            env = dict(PYTHONPATH=str(layout.runtime_source), DO_AGAIN_HOME=str(layout.root.parent.parent))
+            definition.write_bytes(plistlib.dumps(dict(Label=layout.label, WorkingDirectory=str(repo),
+                                                       EnvironmentVariables=env, ProgramArguments=runtime._agent_argv(layout))))
+        if platform == "linux":
+            definition.write_bytes(runtime._systemd_unit(layout).encode())
+        self.evidence = (layout.state_dir / "ledger/started.json", layout.control_worktree / "unsaved",
+                         layout.state_dir / "browser_submission_uncertain.json", layout.policy_path,
+                         layout.root / "runtime_upgrade.json")
+        for path in self.evidence:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"keep")
+        manager = self.enterContext(patch.object(runtime, "_run", side_effect=AssertionError("unexpected command")))
+        return layout, definition, manager
 
-    def test_systemd_unit_uses_user_scoped_copied_runtime(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo with spaces"
-            repo.mkdir()
-            with patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "home")}):
-                layout = runtime_layout(repo)
-            launcher = _posix_launcher_text(layout)
-            unit = _systemd_unit(layout)
-            self.assertIn("PYTHONPATH=", launcher)
-            self.assertIn(str(layout.runtime_source), launcher)
-            self.assertIn("DO_AGAIN_HOME=", launcher)
-            self.assertIn(str(layout.root.parent.parent), launcher)
-            self.assertIn("do_again.service.daemon", launcher)
-            self.assertIn("Restart=always", unit)
-            self.assertIn(_systemd_quote(str(layout.root / "run-agent.sh")), unit)
-            self.assertIn(_systemd_quote(str(repo.resolve())), unit)
+    def _assert_retained(self, result):
+        self.assertIs(result["stopped"], True)
+        self.assertIs(result["installed"], False)
+        self.assertIs(result["running"], False)
+        self.assertIs(result["runtime_retained"], True)
+        for path in self.evidence:
+            self.assertEqual(path.read_bytes(), b"keep")
 
-    def test_windows_launcher_uses_copied_runtime(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            with patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "home")}):
-                layout = runtime_layout(repo)
-            launcher = _windows_launcher_text(layout)
-            self.assertIn("PYTHONPATH=", launcher)
-            self.assertIn(str(layout.runtime_source), launcher)
-            self.assertIn("DO_AGAIN_HOME=", launcher)
-            self.assertIn(str(layout.root.parent.parent), launcher)
-            self.assertIn("do_again.service.daemon", launcher)
-            self.assertIn("PYTHONDONTWRITEBYTECODE", launcher)
+    @staticmethod
+    def _reply(stdout="", *, code=0, error=""):
+        return subprocess.CompletedProcess([], code, stdout, error)
 
-    @patch("do_again.service.runtime._linux_pid", return_value=4321)
-    @patch("do_again.service.runtime._linux_running", return_value=True)
-    @patch("do_again.service.runtime.linux_service_definition_path")
-    @patch("do_again.service.runtime.detect_platform")
-    @patch("do_again.service.runtime.find_repo")
-    def test_linux_status_reports_installed_running(
-        self, find_repo_mock, detect, unit_path, running, pid
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            find_repo_mock.return_value = repo.resolve()
-            detect.return_value = PlatformInfo(name="linux", service_manager="systemd", supported=True)
-            unit = root / "do-again.service"
-            unit.write_text("[Service]\n")
-            unit_path.return_value = unit
-            with patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "home")}):
-                value = service_status(repo)
-            self.assertTrue(value["installed"])
-            self.assertTrue(value["running"])
-            self.assertEqual(value["pid"], 4321)
+    def test_loaded_launch_agent_is_not_running_or_stopped_and_uninstall_preserves_evidence(self):
+        layout, definition, manager = self._service_fixture("macos")
+        waiting = self._reply("state = waiting\n")
+        running = self._reply("state = running\n pid = 4321\n")
+        removed = self._reply(code=113, error=f'Could not find service "{layout.label}" in domain')
+        manager.side_effect = [waiting, running, waiting, self._reply(), removed, removed]
+        status = service_status(layout.repo)
+        self.assertFalse(status["running"])
+        self.assertFalse(status["stopped"])
+        self.assertEqual(service_status(layout.repo)["pid"], 4321)
+        self._assert_retained(runtime.uninstall_service(layout.repo))
+        self.assertFalse(definition.exists())
+        self.assertEqual([call.args[0][1] for call in manager.call_args_list].count("bootout"), 1)
 
-    @patch("do_again.service.runtime._windows_running", return_value=True)
-    @patch("do_again.service.runtime._windows_task_exists", return_value=True)
-    @patch("do_again.service.runtime.detect_platform")
-    @patch("do_again.service.runtime.find_repo")
-    def test_windows_status_reports_task_state(
-        self, find_repo_mock, detect, exists, running
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            find_repo_mock.return_value = repo.resolve()
-            detect.return_value = PlatformInfo(name="windows", service_manager="task-scheduler", supported=True)
-            with patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "home")}):
-                value = service_status(repo)
-            self.assertTrue(value["installed"])
-            self.assertTrue(value["running"])
-            self.assertIsNone(value["pid"])
+    def test_foreign_or_aliased_registration_cannot_be_removed(self):
+        layout, definition, manager = self._service_fixture("macos")
+        saved = definition.read_bytes()
+        definition.write_bytes(plistlib.dumps(dict(Label=layout.label, WorkingDirectory=str(layout.repo),
+                                                  ProgramArguments=["other"])))
+        with self.assertRaises(ServiceError):
+            runtime.uninstall_service(layout.repo)
+        definition.write_bytes(saved)
+        alias = definition.with_suffix(".alias")
+        alias.hardlink_to(definition)
+        with self.assertRaises(ServiceError):
+            runtime.uninstall_service(layout.repo)
+        manager.assert_not_called()
+        self.assertEqual(definition.read_bytes(), saved)
+        self.assertEqual(alias.read_bytes(), saved)
+
+    def test_unknown_manager_result_cannot_claim_a_successful_stop(self):
+        layout, definition, manager = self._service_fixture("macos")
+        manager.side_effect = [self._reply(code=1, error="permission denied")]
+        with self.assertRaisesRegex(ServiceError, "could not verify"):
+            runtime.uninstall_service(layout.repo)
+        self.assertTrue(definition.exists())
+        manager.assert_called_once()
+
+    def test_changed_registration_survives_stop_even_if_configuration_is_unreadable(self):
+        layout, definition, manager = self._service_fixture("macos")
+        (layout.repo / "do-again.toml").write_bytes(b"invalid configuration")
+
+        def change(argv, **kwargs):
+            if argv[1] == "bootout":
+                definition.write_bytes(b"interrupted replacement")
+                return self._reply()
+            if definition.read_bytes() == b"interrupted replacement":
+                return self._reply(code=113, error=f'Could not find service "{layout.label}" in domain')
+            return self._reply("state = running\npid = 4321")
+
+        manager.side_effect = change
+        with self.assertRaises(ServiceError):
+            runtime.uninstall_service(layout.repo)
+        self.assertEqual(definition.read_bytes(), b"interrupted replacement")
+
+    def test_systemd_uses_one_status_snapshot_and_preserves_runtime_after_confirmed_removal(self):
+        layout, definition, manager = self._service_fixture("linux")
+        active = self._reply("ActiveState=active\nMainPID=4321\nLoadState=loaded")
+        idle = self._reply("ActiveState=inactive\nMainPID=0\nLoadState=loaded")
+        removed = self._reply("ActiveState=inactive\nMainPID=0\nLoadState=not-found", code=4)
+        manager.side_effect = [active, active, self._reply(), idle, self._reply(), self._reply(), removed]
+        self.assertEqual(service_status(layout.repo)["pid"], 4321)
+        manager.assert_called_once()
+        self._assert_retained(runtime.uninstall_service(layout.repo))
+        self.assertEqual([call.args[0][2] for call in manager.call_args_list],
+                         ["show", "show", "stop", "show", "disable", "daemon-reload", "show"])
+        self.assertFalse(definition.exists())
+
+    def test_failed_disable_keeps_unit_and_runtime(self):
+        layout, definition, manager = self._service_fixture("linux")
+        idle = self._reply("ActiveState=inactive\nMainPID=0\nLoadState=loaded")
+        manager.side_effect = [idle, ServiceError("disable refused")]
+        with self.assertRaisesRegex(ServiceError, "disable refused"):
+            runtime.uninstall_service(layout.repo)
+        self.assertEqual(definition.read_text(), runtime._systemd_unit(layout))
+        self.assertTrue(all(path.is_file() for path in self.evidence))
+
+    def test_task_scheduler_requires_exact_launcher_and_confirmed_stop(self):
+        layout, _, manager = self._service_fixture("windows")
+        xml = ('<Task xmlns="urn:synthetic"><Actions><Exec><Command>"'
+               + str(layout.root / "run-agent.cmd") + '"</Command></Exec></Actions></Task>')
+        found = self._reply()
+        manager.side_effect = [found, self._reply(xml), found, self._reply("Status: Running"),
+                               found, found, self._reply("Status: Ready"), found, self._reply(xml), found,
+                               self._reply(code=1, error="The system cannot find the file specified.")]
+        with patch.object(runtime.shutil, "which", return_value=None):
+            self._assert_retained(runtime.uninstall_service(layout.repo))
+        commands = [call.args[0][1] for call in manager.call_args_list]
+        self.assertLess(commands.index("/End"), commands.index("/Delete"))
+        manager.side_effect = [found, self._reply(xml.replace("run-agent.cmd", "different.cmd"))]
+        with self.assertRaisesRegex(ServiceError, "does not match"):
+            runtime.uninstall_service(layout.repo)
+
+    def test_manager_timeout_is_bounded_and_cannot_be_misread_as_absence(self):
+        with patch.object(runtime.subprocess, "run", side_effect=subprocess.TimeoutExpired("manager", 15)) as call:
+            with self.assertRaisesRegex(ServiceError, "service manager timed out"):
+                runtime._run(["systemctl", "--user", "show"], check=False)
+        self.assertEqual(call.call_args.kwargs["timeout"], 15)
 
     @patch("do_again.service.runtime.detect_platform")
     def test_background_lifecycle_rejects_unknown_platform(self, detect) -> None:

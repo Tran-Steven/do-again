@@ -4,7 +4,6 @@ import hashlib
 import os
 import shutil
 import subprocess
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -236,7 +235,10 @@ def assess_upgrade(repo: Path, *, process_rows: list[dict[str, Any]] | None = No
     descendants = [row for row in descendants if row["pid"] not in shared_browser_pids]
 
     if not status.get("installed"):
-        blockers.append({"kind": "service_not_installed", "detail": "install the project service before staged upgrade"})
+        blockers.append({"kind": "service_not_installed", "detail": "keep the runtime held pending guarded migration"})
+    elif status.get("running") is not True and (status.get("running") is not False
+                                                or status.get("stopped", True) is not True):
+        blockers.append({"kind": "service_stop_unconfirmed"})
     if request_state["pending_requests"]:
         blockers.append({"kind": "pending_requests", "request_ids": request_state["pending_requests"]})
     if request_state["started_requests"]:
@@ -328,7 +330,7 @@ def _effective_upgrade_blockers(preflight: dict[str, Any], *, offline: bool) -> 
     blockers = list(preflight.get("blockers", []))
     if not offline:
         return blockers
-    if preflight["service"].get("running"):
+    if preflight["service"].get("running") is not False or preflight["service"].get("stopped", True) is not True:
         return [{"kind": "offline_requires_stopped_service"}]
     # Queued requests without a started local ledger do not execute while
     # the service remains stopped. Every other in-flight/uncertain signal
@@ -421,7 +423,8 @@ def _apply_upgrade(layout: RuntimeLayout, result: dict, stop: Callable, restart:
         return measured
 
     def stopped(status):
-        return status.get("installed") is True and status.get("running") is False and not status.get("pid")
+        return (status.get("installed") is True and status.get("running") is False
+                and status.get("stopped", True) is True and not status.get("pid"))
 
     def reserve(package):
         if package.parent.parent.is_symlink():

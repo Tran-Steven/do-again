@@ -24,6 +24,7 @@ from ..core.agent import Agent
 from ..core.control import CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, read_journal
 from ..core.persistence import reserve_bytes, sync_directory
 from ..core.schema import OperatorError, atomic_json, canonical_json, request_fingerprint, utc_now
+from ..core.schema import valid_record_id as _valid_receipt_id
 from ..browser import cdp
 from ..browser.errors import BrowserSubmissionUncertain
 from ..browser.notifications import challenge, marker_for
@@ -98,10 +99,6 @@ def _delivery_history(state_dir: Path) -> dict:
 
 def _delivered_receipts(state_dir: Path) -> dict[str, str]:
     return _delivery_history(state_dir)["receipts"]
-
-
-def _valid_receipt_id(request_id: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z0-9._-]{1,160}", request_id)) and request_id not in {".", ".."}
 
 
 def _stored_reply(repo: Path, receipts: list[dict], state: dict, stored: dict) -> None:
