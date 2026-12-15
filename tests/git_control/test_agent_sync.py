@@ -243,6 +243,46 @@ class AgentSyncTests(unittest.TestCase):
         self.assertNotIn("push", self.commands(spy))
         self.assertEqual(draft.read_text(), "keep me")
 
+    def test_hidden_or_absent_tracked_request_invalidates_the_last_synchronized_tip(self):
+        request, head = self.queued_status()
+        self.assertEqual(self.agent.synced_control_head(), head)
+        path = self.agent.requests_dir / (request["request_id"] + ".json")
+        relative = path.relative_to(self.control).as_posix()
+        original = path.read_bytes()
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                git(self.control, "update-index", "--" + flag, relative)
+                if flag == "assume-unchanged":
+                    path.write_bytes(b'{"request_id":"hidden"}')
+                else:
+                    path.unlink()
+                self.assertEqual(git(self.control, "status", "--porcelain"), "")
+                with self.assertRaisesRegex(OperatorError, "hidden or indirect"):
+                    self.agent.sync()
+                self.assertIsNone(self.agent.synced_control_head())
+                self.assertEqual(git(self.bare, "rev-parse", "operator-control"), head)
+                path.write_bytes(original)
+                git(self.control, "update-index", "--no-" + flag, relative)
+                self.agent.sync()
+                self.assertEqual(self.agent.synced_control_head(), head)
+
+    def test_ignored_receipt_cannot_clear_a_request_or_hide_behind_a_clean_status(self):
+        request, head = self.queued_status()
+        with (self.control / ".git/info/exclude").open("a") as rules:
+            rules.write("\n/automation/do_again/receipts/\n/private-cache/\n")
+        scratch = self.control / "private-cache/local.json"
+        atomic_json(scratch, {"keep": True})
+        self.agent.sync()
+        self.assertEqual(self.agent.synced_control_head(), head)
+        receipt = self.agent.receipts_dir / (request["request_id"] + ".json")
+        atomic_json(receipt, dict(request_id=request["request_id"], state="succeeded"))
+        self.assertEqual(git(self.control, "status", "--porcelain"), "")
+        with self.assertRaisesRegex(OperatorError, "untracked control"):
+            self.agent.sync()
+        self.assertIsNone(self.agent.synced_control_head())
+        self.assertTrue(receipt.exists())
+        self.assertTrue(scratch.exists())
+
     def test_isolated_observation_cannot_publish_a_local_only_commit(self):
         self.agent.policy["allowed_operations"] = ["isolated_patch"]
         git(self.seed, "commit", "--allow-empty", "-m", "remote progress")

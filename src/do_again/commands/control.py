@@ -19,7 +19,7 @@ from ..browser.runtime import _assistant_snapshot, _find_chatgpt_target, send_me
 from ..core import read_canary
 from ..core.persistence import reserve_bytes, sync_directory
 from ..core.control import (
-    CANCELLATION_BYTES, CONTROL_RECORD_BYTES, CONTROL_STATUS, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head,
+    CANCELLATION_BYTES, CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head,
     control_git, control_records_at, control_stat, push_control, read_record, single_path_commit, valid_cancellation,
     verified_control_address,
 )
@@ -265,11 +265,8 @@ def verify_project(path: str = ".", *, timeout_seconds: float = 90.0) -> int:
 
 
 def _control_guard(layout, head: str | None = None) -> None:
-    status = _verification_git(layout, *CONTROL_STATUS)
-    if status.returncode:
-        raise ServiceError("control checkout unavailable")
     try:
-        clean_control_head(status.stdout.decode(), layout.branch, head)
+        clean_control_head(layout.control_worktree, layout.branch, head)
     except OperatorError as exc:
         raise ServiceError(str(exc)) from exc
 

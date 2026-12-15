@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from do_again.core.agent import Agent
+from do_again.core.control import CONTROL_RECORD_BYTES
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 
 
@@ -87,6 +88,66 @@ class IsolatedControlEvidenceTests(unittest.TestCase):
                 read(self.rid)
         with self.assertRaisesRegex(OperatorError, "indirect"):
             self.agent.process_path(self.request_path)
+        self.agent.executor.execute.assert_not_called()
+
+    def test_ordinary_indirect_or_oversized_requests_are_never_opened_or_reported(self):
+        self.agent.policy["allowed_operations"] = ["status"]
+        private = self.root / "private"
+        private.write_bytes(b"private-fixture")
+        for case in ("oversized", "hardlink", "symlink"):
+            with self.subTest(case=case):
+                self.request_path.unlink()
+                if case == "oversized":
+                    with self.request_path.open("wb") as stream:
+                        stream.truncate(CONTROL_RECORD_BYTES + 1)
+                elif case == "hardlink":
+                    self.request_path.hardlink_to(private)
+                else:
+                    try:
+                        self.request_path.symlink_to(private)
+                    except OSError:
+                        self.skipTest("symlink creation unavailable")
+                with patch.object(Path, "open", side_effect=AssertionError("unsafe file opened")):
+                    for read in (self.agent.request_paths, lambda: self.agent.process_path(self.request_path),
+                                 lambda: self.agent.publish_invalid_request(self.request_path, "invalid"),
+                                 lambda: self.agent._current_request(self.rid, request_fingerprint(self.request))):
+                        with self.assertRaises(OperatorError):
+                            read()
+        self.agent.git.assert_not_called()
+        self.agent.executor.execute.assert_not_called()
+        self.assertEqual(private.read_bytes(), b"private-fixture")
+
+    def test_ordinary_discovery_cannot_create_directories_through_an_indirect_ancestor(self):
+        self.agent.policy["allowed_operations"] = ["status"]
+        root = self.agent.control_worktree / "automation"
+        other = self.root / "outside"
+        root.rename(other)
+        try:
+            root.symlink_to(other, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlink creation unavailable")
+        for read in (self.agent.request_paths, lambda: self.agent.process_path(self.request_path),
+                     lambda: self.agent.receipt_payload(self.rid), lambda: self.agent.claim_payload(self.rid)):
+            with self.assertRaisesRegex(OperatorError, "indirect"):
+                read()
+        self.assertEqual([item.name for item in (other / "do_again").iterdir()], ["requests"])
+        self.agent.git.assert_not_called()
+
+    def test_ordinary_existing_claim_receipt_and_invalid_report_are_bounded(self):
+        self.agent.policy["allowed_operations"] = ["status"]
+        report = self.agent.control_worktree / self.agent.invalid_relative(self.request_path)
+        self.request_path.write_bytes(b"{")
+        for path, read in ((self.claim_path, lambda: self.agent.claim_payload(self.rid)),
+                           (self.receipt_path, lambda: self.agent.receipt_exists(self.rid)),
+                           (report, lambda: self.agent.process_path(self.request_path))):
+            with self.subTest(directory=path.parent.name):
+                path.parent.mkdir(exist_ok=True)
+                with path.open("wb") as stream:
+                    stream.truncate(CONTROL_RECORD_BYTES + 1)
+                with self.assertRaisesRegex(OperatorError, "oversized"):
+                    read()
+                self.assertEqual(path.stat().st_size, CONTROL_RECORD_BYTES + 1)
+        self.agent.git.assert_not_called()
         self.agent.executor.execute.assert_not_called()
 
     def test_claim_refresh_rechecks_request_and_observes_late_receipt(self):

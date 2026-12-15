@@ -28,11 +28,11 @@ def parse_utc(value: str) -> datetime:
         text = text[:-1] + "+00:00"
     try:
         result = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise OperatorError(f"invalid UTC timestamp: {value!r}") from exc
-    if result.tzinfo is None:
-        raise OperatorError(f"timestamp must be timezone-aware: {value!r}")
-    return result.astimezone(timezone.utc)
+        if result.tzinfo is None:
+            raise OperatorError("timestamp must be timezone-aware")
+        return result.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise OperatorError("invalid UTC timestamp") from None
 
 
 def canonical_json(value: Any) -> bytes:

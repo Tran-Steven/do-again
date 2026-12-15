@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from do_again.core.agent import Agent
-from do_again.core.control import LEDGER_RECORD_BYTES
+from do_again.core.control import LEDGER_RECORD_BYTES, read_record_bytes
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 from do_again.service import daemon
 from receipt_fixture import ReceiptSurface
@@ -197,6 +198,63 @@ class AgentNotificationTests(unittest.TestCase):
         self.callback.assert_called_once_with(receipt)
         self.executor.execute.assert_not_called()
         self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+
+    def test_malformed_request_reports_one_bounded_observation_across_restart(self):
+        data = b'{"private-fixture":"first","private-fixture":"second"}'
+        self.path.write_bytes(data)
+        git(self.control, "add", str(self.path.relative_to(self.control)))
+        git(self.control, "commit", "-qm", "synthetic malformed request")
+        git(self.control, "push", "origin", "operator-control")
+        self.assertIn(self.path.resolve(), self.agent.request_paths())
+        with patch("do_again.core.agent.read_record_bytes", wraps=read_record_bytes) as read:
+            self.assertTrue(self.agent.process_path(self.path.resolve()))
+        self.assertEqual(sum(c.args[0] == self.path.resolve() for c in read.call_args_list), 1)
+        relative = self.agent.invalid_relative(self.path.resolve()).as_posix()
+        published = git(self.remote, "show", f"operator-control:{relative}")
+        self.assertNotIn("private-fixture", published)
+        report = json.loads(published)
+        self.assertEqual(report["request_file"], self.path.name)
+        self.assertEqual(report["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(report["size_bytes"], len(data))
+        self.assertEqual(report["state"], "invalid_request")
+        before = git(self.remote, "rev-parse", "operator-control")
+        self.assertFalse(self.new_agent().process_path(self.path.resolve()))
+        self.assertEqual(git(self.remote, "rev-parse", "operator-control"), before)
+        self.assertEqual(self.path.read_bytes(), data)
+        self.executor.execute.assert_not_called()
+
+    def test_invalid_request_diagnostics_never_echo_errors_or_unsafe_filenames(self):
+        path = self.agent.requests_dir / "private-fixture name.json"
+        path.write_bytes(b'{"value":"private-fixture"}')
+        with patch.object(self.agent, "publish_json") as publish:
+            self.assertTrue(self.agent.process_path(path))
+            self.assertTrue(self.agent.publish_invalid_request(path, ValueError("private-fixture")))
+            self.assertTrue(self.agent.publish_invalid_request(path, "private-fixture"))
+        self.assertNotIn("private-fixture", str(publish.call_args_list))
+        self.assertTrue(all(c.args[1]["size_bytes"] == path.stat().st_size for c in publish.call_args_list))
+        self.executor.execute.assert_not_called()
+
+    def test_blocked_timestamp_diagnostics_preserve_reason_without_the_input(self):
+        for index, (stamp, reason) in enumerate((
+                ("private-fixture", "invalid UTC timestamp"),
+                ("0001-01-01T00:00:00+01:00", "invalid UTC timestamp"),
+                ("2023-06-07T12:34:56", "timestamp must be timezone-aware"))):
+            with self.subTest(reason=reason):
+                rid = f"invalid-time-{index}"
+                path = self.agent.requests_dir / f"{rid}.json"
+                atomic_json(path, dict(self.request, request_id=rid, issued_at_utc=stamp))
+                with (
+                    patch.object(self.agent, "acquire_remote_claim", return_value=True),
+                    patch.object(self.agent, "publish_receipt") as publish,
+                    patch.object(self.agent, "notify_receipt"),
+                    patch.object(self.agent, "publish_status"),
+                ):
+                    self.assertTrue(self.agent.process_path(path))
+                receipt = publish.call_args.args[0]
+                self.assertEqual(receipt["state"], "blocked")
+                self.assertEqual(receipt["error"], "OperatorError: " + reason)
+                self.assertNotIn(stamp, json.dumps(receipt))
+        self.executor.execute.assert_not_called()
 
     def test_oversized_result_keeps_the_started_record_and_cannot_reexecute(self):
         self.executor.execute.return_value = {"result": {"output": "x" * LEDGER_RECORD_BYTES}}

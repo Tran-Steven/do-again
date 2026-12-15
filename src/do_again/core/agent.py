@@ -22,8 +22,8 @@ from typing import Any, Callable
 from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
 from .control import (
-    CONTROL_RECORD_BYTES, CONTROL_STATUS, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head, control_git,
-    control_records_at, control_stat, push_control, read_journal, single_path_commit,
+    CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head, control_git,
+    control_records_at, control_stat, decode_record, push_control, read_journal, read_record_bytes, single_path_commit,
 )
 from .persistence import replace_bytes
 from .progress import receipt_status
@@ -34,10 +34,12 @@ from .schema import (
     read_json,
     parse_utc,
     request_fingerprint,
-    unique_object,
     utc_now,
     validate_request,
 )
+
+
+_INVALID_REQUEST_ID = "request_id is missing or does not match the request filename"
 
 
 def _ledger_bytes(value: dict) -> bytes:
@@ -80,9 +82,9 @@ class Agent:
             policy_path=self.policy_path,
             state_dir=self.state_dir,
         )
-        self.requests_dir = (
-            self.control_worktree / "automation/do_again/requests"
-        )
+        requests = Path("automation/do_again/requests")
+        self.requests_dir = self.control_worktree / requests
+        self._configured_requests = control_worktree.absolute() / requests
         self.receipts_dir = (
             self.control_worktree / "automation/do_again/receipts"
         )
@@ -109,61 +111,65 @@ class Agent:
         """
         if not all(part in error.lower() for part in ("index.lock", "file exists")):
             return False
-        if sys.platform not in {"darwin", "linux"} or not shutil.which("lsof"):
+        lsof = shutil.which("lsof")
+        if sys.platform not in {"darwin", "linux"} or not lsof:
             return False
-        location = self.git("rev-parse", "--git-path", "index.lock", timeout=8)
-        if location.returncode != 0 or not location.stdout.strip():
-            return False
-        lock = Path(location.stdout.strip())
-        if not lock.is_absolute():
-            lock = self.control_worktree / lock
-        lock = lock.resolve()
-        try:
-            st = lock.stat()
-        except FileNotFoundError:
-            return False
-        if st.st_size != 0 or time.time() - st.st_mtime < 600:
-            return False
-        git_dir = self.git("rev-parse", "--absolute-git-dir", timeout=8)
-        if git_dir.returncode != 0:
-            return False
-        expected = Path(git_dir.stdout.strip()).resolve() / "index.lock"
-        if lock != expected:
-            return False
-        try:
+
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        def idle(lock):
             opened = subprocess.run(
-                ["lsof", "-n", "--", str(lock)],
+                [lsof, "-n", "-P", "-Fp", "--", str(lock)],
                 capture_output=True, text=True, timeout=8,
             )
-            if opened.returncode != 1 or opened.stdout.strip():
+            if opened.returncode != 1 or opened.stdout or opened.stderr:
                 return False
             processes = subprocess.run(
-                ["ps", "-axo", "pid=,ppid=,command="],
+                ["ps", "-axo", "pid=,comm="],
                 capture_output=True, text=True, timeout=8,
             )
-            if processes.returncode != 0:
+            if processes.returncode or processes.stderr:
                 return False
+            own_pid = str(os.getpid())
+            present = False
             for line in processes.stdout.splitlines():
-                fields = line.strip().split(None, 2)
-                if len(fields) != 3:
-                    continue
-                cmd = fields[2]
-                binary = Path(cmd.split(None, 1)[0]).name
-                if (binary == "git" or binary.startswith("git-")) and (
-                    str(self.control_worktree) in cmd or str(self.repo) in cmd
-                ):
+                fields = line.split(None, 1)
+                if len(fields) != 2 or not fields[0].isdecimal():
                     return False
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        # Re-stat immediately before unlinking, rejecting any changed owner.
+                if fields[0] == own_pid:
+                    present = True
+                binary = Path(fields[1].strip()).name
+                if binary == "git" or binary.startswith("git-"):
+                    return False
+            return present
+
         try:
-            current = lock.stat()
-            if (current.st_ino, current.st_mtime_ns, current.st_size) != (
-                st.st_ino, st.st_mtime_ns, st.st_size
-            ):
+            location = self.git("rev-parse", "--git-path", "index.lock", timeout=8)
+            git_dir = self.git("rev-parse", "--absolute-git-dir", timeout=8)
+            if any(p.returncode or p.stderr or len(p.stdout.splitlines()) != 1 for p in (location, git_dir)):
                 return False
-            lock.unlink()
-        except OSError:
+            lock = self.control_worktree / location.stdout.rstrip("\n")
+            parent = Path(git_dir.stdout.rstrip("\n"))
+            if (lock != parent / "index.lock" or str(lock) not in error or parent.resolve(strict=True) != parent
+                    or (self.control_worktree / ".git").is_symlink()):
+                return False
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                directory = os.fstat(fd)
+                before = os.lstat(lock.name, dir_fd=fd)
+                if (directory.st_uid != os.geteuid() or not stat.S_ISREG(before.st_mode)
+                        or before.st_uid != os.geteuid() or before.st_nlink != 1
+                        or before.st_size != 0 or time.time() - before.st_mtime < 600 or not idle(lock)):
+                    return False
+                if (parent.resolve(strict=True) != parent or identity(directory) != identity(parent.lstat())
+                        or identity(before) != identity(os.lstat(lock.name, dir_fd=fd))):
+                    return False
+                os.unlink(lock.name, dir_fd=fd)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
             return False
         atomic_json(self.state_dir / "stale_git_lock_recovery.json", {
             "schema_version": 1,
@@ -193,7 +199,7 @@ class Agent:
         return self._sync_control(fast_forward_only=self._isolated())
 
     def _require_clean_head(self, expected: str) -> None:
-        clean_control_head(self.require_git(*CONTROL_STATUS), self.branch, expected)
+        clean_control_head(self.control_worktree, self.branch, expected)
 
     def _fast_forward(self, base: str, target: str) -> str:
         if self.git("merge-base", "--is-ancestor", base, target).returncode:
@@ -310,33 +316,50 @@ class Agent:
     def _control_stat(self, path: Path) -> os.stat_result | None:
         return control_stat(self.control_worktree, path)
 
+    def _control_bytes(self, path: Path) -> bytes | None:
+        before = self._control_stat(path)
+        if before is None:
+            return None
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > CONTROL_RECORD_BYTES:
+            raise OperatorError("unsafe or oversized control evidence")
+        try:
+            data = read_record_bytes(path)
+        except OSError:
+            raise OperatorError("unreadable control evidence") from None
+        after = self._control_stat(path)
+        if (after is None or not os.path.samestat(before, after) or after.st_nlink != 1
+                or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns
+                or len(data) != before.st_size or after.st_size != before.st_size):
+            raise OperatorError("changed control evidence")
+        return data
+
+    def _control_record(self, path: Path) -> dict | None:
+        data = self._control_bytes(path)
+        if data is None:
+            return None
+        try:
+            return decode_record(data)
+        except (OperatorError, ValueError, RecursionError):
+            raise OperatorError("malformed control evidence") from None
+
+    def _request_bytes(self, path: Path) -> bytes:
+        if path.parent != self.requests_dir or path.suffix != ".json":
+            raise OperatorError("unexpected request path")
+        data = self._control_bytes(path)
+        if data is None:
+            raise OperatorError("missing control request")
+        return data
+
     def _isolated_record(self, path: Path) -> dict | None:
         if (path.parent not in {self.requests_dir, self.receipts_dir, self.claims_dir}
                 or path.suffix != ".json" or not REQUEST_ID_RE.fullmatch(path.stem)):
             raise OperatorError("invalid isolated control identity")
-        before = self._control_stat(path)
-        if before is None:
+        value = self._control_record(path)
+        if value is None:
             if path.parent == self.requests_dir:
                 raise OperatorError("missing isolated request")
             return None
-        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
-                or not 0 < before.st_size <= CONTROL_RECORD_BYTES):
-            raise OperatorError("unsafe isolated control evidence")
-        def invalid_constant(_):
-            raise OperatorError("non-finite isolated control value")
-
-        try:
-            with path.open("rb") as handle:
-                opened = os.fstat(handle.fileno())
-                raw = handle.read(before.st_size + 1)
-            after = self._control_stat(path)
-            if (after is None or not os.path.samestat(before, opened) or not os.path.samestat(opened, after)
-                    or before.st_mtime_ns != after.st_mtime_ns or len(raw) != before.st_size):
-                raise OperatorError("changed isolated control evidence")
-            value = json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
-        except (OSError, ValueError, RecursionError) as exc:
-            raise OperatorError("unreadable isolated control evidence") from exc
-        if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+        if (type(value.get("schema_version")) is not int
                 or value["schema_version"] != 1 or value.get("request_id") != path.stem):
             raise OperatorError("invalid isolated control identity")
         if path.parent != self.claims_dir and value.get("operation") != "isolated_patch":
@@ -354,7 +377,10 @@ class Agent:
                     or type(value.get("pid")) is not int or value["pid"] <= 0
                     or not isinstance(value.get("host"), str) or not value["host"]):
                 raise OperatorError("invalid isolated claim")
-            parse_utc(value.get("claimed_at_utc"))
+            try:
+                parse_utc(value.get("claimed_at_utc"))
+            except (OperatorError, ValueError, OverflowError):
+                raise OperatorError("invalid isolated claim timestamp") from None
         elif value.get("state") not in ("succeeded", "failed", "blocked", "error", "blocked_ambiguous_replay", "cancelled"):
             raise OperatorError("invalid isolated receipt")
         return value
@@ -436,36 +462,18 @@ class Agent:
         raise OperatorError("publication is uncertain; inspect the remote control branch")
 
     def receipt_exists(self, request_id: str) -> bool:
-        if self._isolated():
-            return self.receipt_payload(request_id) is not None
-        return (self.control_worktree / self.receipt_relative(request_id)).is_file()
+        return self.receipt_payload(request_id) is not None
 
     def receipt_payload(self, request_id: str) -> dict[str, Any] | None:
         path = self.control_worktree / self.receipt_relative(request_id)
-        if self._isolated():
-            return self._isolated_record(path)
-        if not path.is_file():
-            return None
-        try:
-            value = read_json(path)
-        except Exception:
-            return None
-        return value if isinstance(value, dict) else None
+        return self._isolated_record(path) if self._isolated() else self._control_record(path)
 
     def claim_relative(self, request_id: str) -> Path:
         return Path(f"automation/do_again/claims/{request_id}.json")
 
     def claim_payload(self, request_id: str) -> dict[str, Any] | None:
         path = self.control_worktree / self.claim_relative(request_id)
-        if self._isolated():
-            return self._isolated_record(path)
-        if not path.is_file():
-            return None
-        try:
-            value = read_json(path)
-        except Exception:
-            return None
-        return value if isinstance(value, dict) else None
+        return self._isolated_record(path) if self._isolated() else self._control_record(path)
 
     def cancellation_relative(self, request_id: str) -> Path:
         return Path(f"automation/do_again/cancellations/{request_id}.json")
@@ -478,13 +486,9 @@ class Agent:
 
     def _current_request(self, request_id: str, fingerprint: str) -> dict:
         path = self.requests_dir / f"{request_id}.json"
-        if self._isolated():
-            current = self._isolated_record(path)
-        else:
-            info = self._control_stat(path)
-            if info is None or not stat.S_ISREG(info.st_mode):
-                raise OperatorError("missing request before claim")
-            current = read_json(path)
+        current = self._isolated_record(path) if self._isolated() else self._control_record(path)
+        if current is None:
+            raise OperatorError("missing request before claim")
         if not isinstance(current, dict) or request_fingerprint(current) != fingerprint:
             raise OperatorError("request changed before claim")
         return current
@@ -568,10 +572,7 @@ class Agent:
         old = self.control_worktree / relative
 
         def same_published_conflict() -> bool:
-            try:
-                existing = read_json(old) if old.is_file() else None
-            except (OSError, json.JSONDecodeError):
-                return False
+            existing = self._control_record(old)
             return (
                 isinstance(existing, dict)
                 and existing.get("request_fingerprint") == fingerprint
@@ -614,38 +615,35 @@ class Agent:
         return True
 
     def invalid_relative(self, path: Path) -> Path:
-        return Path(f"automation/do_again/invalid/{path.name}.json")
+        if path.parent != self.requests_dir or path.suffix != ".json":
+            raise OperatorError("unexpected request path")
+        name = path.name
+        if not REQUEST_ID_RE.fullmatch(path.stem):
+            name = "invalid-" + hashlib.sha256(os.fsencode(name)).hexdigest() + ".json"
+        return Path("automation/do_again/invalid") / (name + ".json")
 
-    def publish_invalid_request(self, path: Path, error: Exception | str) -> bool:
-        try:
-            data = path.read_bytes()
-        except OSError:
-            return False
-        digest = hashlib.sha256(data).hexdigest()
+    def publish_invalid_request(self, path: Path, error: Exception | str, *, observed: bytes | None = None) -> bool:
         relative = self.invalid_relative(path)
-        existing_path = self.control_worktree / relative
-        if existing_path.is_file():
-            try:
-                existing = read_json(existing_path)
-            except Exception:
-                existing = None
-            if isinstance(existing, dict) and existing.get("sha256") == digest:
-                return False
+        data = self._control_bytes(path) if observed is None else observed
+        if data is None:
+            return False
+        if len(data) > CONTROL_RECORD_BYTES:
+            raise OperatorError("oversized control request")
+        digest = hashlib.sha256(data).hexdigest()
+        existing = self._control_record(self.control_worktree / relative)
+        if existing is not None and existing.get("sha256") == digest:
+            return False
         payload = {
             "schema_version": 1,
             "state": "invalid_request",
-            "request_file": path.name,
+            "request_file": relative.stem,
             "sha256": digest,
             "size_bytes": len(data),
-            "error": (
-                f"{type(error).__name__}: {error}"
-                if isinstance(error, Exception)
-                else str(error)
-            ),
+            "error": _INVALID_REQUEST_ID if error == _INVALID_REQUEST_ID else "request must be a valid JSON object",
             "observed_at_utc": utc_now().isoformat(),
             "agent_instance_id": self.instance_id,
         }
-        self.publish_json(relative, payload, f"Do Again invalid request {path.name}")
+        self.publish_json(relative, payload, f"Do Again invalid request {relative.stem}")
         return True
 
     def request_lock_path(self, request_id: str) -> Path:
@@ -991,34 +989,29 @@ class Agent:
         )
 
     def process_path(self, path: Path, *, expected_fingerprint: str | None = None) -> bool:
-        try:
-            if self._isolated():
-                if path.parent != self.requests_dir:
-                    raise OperatorError("unexpected isolated request path")
-                raw = self._isolated_record(path)
-            else:
-                raw = read_json(path)
-        except Exception as exc:
-            if self._isolated():
-                raise
-            if expected_fingerprint is not None:
-                raise OperatorError("scoped request is unreadable") from exc
-            return self.publish_invalid_request(path, exc)
-        if expected_fingerprint is not None and (
-            path.is_symlink() or not isinstance(raw, dict) or request_fingerprint(raw) != expected_fingerprint
-        ):
+        if path.parent != self.requests_dir and path.absolute().parent == self._configured_requests:
+            path = self.requests_dir / path.name
+        if self._isolated():
+            if path.parent != self.requests_dir:
+                raise OperatorError("unexpected isolated request path")
+            raw = self._isolated_record(path)
+            fingerprint = request_fingerprint(raw)
+        else:
+            observed = self._request_bytes(path)
+            try:
+                raw = decode_record(observed)
+                fingerprint = request_fingerprint(raw)
+            except (ValueError, RecursionError, OperatorError):
+                if expected_fingerprint is not None:
+                    raise OperatorError("scoped request is unreadable") from None
+                return self.publish_invalid_request(path, "malformed request", observed=observed)
+            if not REQUEST_ID_RE.fullmatch(path.stem) or raw.get("request_id") != path.stem:
+                if expected_fingerprint is not None:
+                    raise OperatorError("scoped request identity mismatch")
+                return self.publish_invalid_request(path, _INVALID_REQUEST_ID, observed=observed)
+        if expected_fingerprint is not None and fingerprint != expected_fingerprint:
             raise OperatorError("scoped request fingerprint mismatch")
-        if not isinstance(raw, dict):
-            return self.publish_invalid_request(path, "request must be an object")
-
-        request_id = str(raw.get("request_id") or "")
-        if not request_id or path.stem != request_id:
-            return self.publish_invalid_request(
-                path,
-                "request_id is missing or does not match the request filename",
-            )
-
-        fingerprint = request_fingerprint(raw)
+        request_id = raw["request_id"]
         existing_receipt = self.receipt_payload(request_id)
         if existing_receipt is not None:
             existing_fingerprint = str(
@@ -1130,12 +1123,8 @@ class Agent:
             try:
                 validate_request(
                     raw,
-                    max_ttl_seconds=int(
-                        self.policy.get("max_request_ttl_seconds", 3600)
-                    ),
-                    max_future_skew_seconds=int(
-                        self.policy.get("max_future_skew_seconds", 300)
-                    ),
+                    max_ttl_seconds=int(self.policy.get("max_request_ttl_seconds", 3600)),
+                    max_future_skew_seconds=int(self.policy.get("max_future_skew_seconds", 300)),
                 )
                 self.record_operator_progress(
                     raw,
@@ -1209,30 +1198,26 @@ class Agent:
             self.release_request_lock(request_id)
 
     def request_paths(self) -> list[Path]:
-        if self._isolated():
-            for directory in (self.requests_dir, self.receipts_dir, self.invalid_dir,
-                              self.conflicts_dir, self.claims_dir, self.cancellations_dir):
-                self._control_stat(directory)
-        self.requests_dir.mkdir(parents=True, exist_ok=True)
-        self.receipts_dir.mkdir(parents=True, exist_ok=True)
-        self.invalid_dir.mkdir(parents=True, exist_ok=True)
-        self.conflicts_dir.mkdir(parents=True, exist_ok=True)
-        self.claims_dir.mkdir(parents=True, exist_ok=True)
-        self.cancellations_dir.mkdir(parents=True, exist_ok=True)
+        directories = (self.requests_dir, self.receipts_dir, self.invalid_dir,
+                       self.conflicts_dir, self.claims_dir, self.cancellations_dir)
+        for directory in directories:
+            info = self._control_stat(directory)
+            if info is not None and not stat.S_ISDIR(info.st_mode):
+                raise OperatorError("invalid control directory")
+        for directory in directories:
+            directory.mkdir(parents=True, exist_ok=True)
         values = []
+        isolated = self._isolated()
         far_future = datetime.max.replace(tzinfo=timezone.utc)
         for path in self.requests_dir.glob("*.json"):
+            data = None if isolated else self._request_bytes(path)
             try:
-                value = self._isolated_record(path) if self._isolated() else read_json(path)
-                issued_raw = (
-                    str(value.get("issued_at_utc") or "")
-                    if isinstance(value, dict)
-                    else ""
-                )
+                value = self._isolated_record(path) if isolated else decode_record(data)
+                issued_raw = value.get("issued_at_utc")
                 issued = parse_utc(issued_raw) if issued_raw else far_future
-            except Exception:
-                if self._isolated():
-                    raise
+            except (OperatorError, ValueError, RecursionError, OverflowError):
+                if isolated:
+                    raise OperatorError("unreadable isolated request") from None
                 issued = far_future
             values.append((issued, path.name, path))
         values.sort()

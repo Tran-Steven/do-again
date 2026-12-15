@@ -19,11 +19,12 @@ from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint
 CANCELLATION_BYTES = 65536
 CONTROL_RECORD_BYTES = 1_048_576
 LEDGER_RECORD_BYTES = 2 * CONTROL_RECORD_BYTES
-CONTROL_STATUS = ("status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none")
 
 
-def clean_control_head(status: str, branch: str, expected: str | None) -> str:
-    lines = status.splitlines()
+def clean_control_head(control: Path, branch: str, expected: str | None) -> str:
+    """Check the dedicated checkout, including control records hidden from ordinary status."""
+    lines = _git_lines(control, "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2",
+                       "--branch", "--untracked-files=normal", "--ignore-submodules=none")
     heads = [line.removeprefix("# branch.head ") for line in lines if line.startswith("# branch.head ")]
     commits = [line.removeprefix("# branch.oid ") for line in lines if line.startswith("# branch.oid ")]
     if heads not in ([branch], ["(detached)"]):
@@ -31,6 +32,22 @@ def clean_control_head(status: str, branch: str, expected: str | None) -> str:
     if (len(commits) != 1 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commits[0])
             or expected is not None and commits[0] != expected or any(not line.startswith("# ") for line in lines)):
         raise OperatorError("control worktree changed during publication")
+    try:
+        index = control_git(control, "--no-optional-locks", "ls-files", "--cached", "--others", "--stage",
+                            "-v", "-z", "--", "automation/do_again", timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise OperatorError("unavailable control index") from exc
+    if index.returncode or index.stderr or (index.stdout and not index.stdout.endswith(b"\0")):
+        raise OperatorError("incomplete control index")
+    for entry in index.stdout.split(b"\0"):
+        if not entry:
+            continue
+        if entry.startswith(b"? "):
+            if entry.endswith(b".json"):
+                raise OperatorError("untracked control file cannot prove an exact committed request or terminal receipt")
+            continue
+        if not entry.startswith((b"H 100644 ", b"H 100755 ")):
+            raise OperatorError("hidden or indirect control record")
     return commits[0]
 
 

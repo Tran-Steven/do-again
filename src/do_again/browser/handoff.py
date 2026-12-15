@@ -11,7 +11,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from ..core.control import (
-    CONTROL_STATUS, clean_control_head, control_git, decode_record, queue_stamps, read_record_bytes,
+    clean_control_head, control_git, decode_record, queue_stamps, read_record_bytes,
     project_settings, verified_control_address,
 )
 from ..core.progress import STOP_STATES, cancellation_records, latest_goal, ordered_requests, receipt_status, receipt_time
@@ -151,8 +151,7 @@ def rollover_head(repo: Path, control: Path, record: dict, poll_head: PollHead |
                     _git(control, "rev-parse", "--verify", f"refs/remotes/{remote}/{branch}^{{commit}}"))
         if not expected:
             raise BrowserError("rollover requires a synchronized control checkout")
-        status = _git(control, "--no-optional-locks", *CONTROL_STATUS)
-        return clean_control_head(status or "", branch, expected)
+        return clean_control_head(control, branch, expected)
     except (OSError, OperatorError, subprocess.TimeoutExpired, ValueError) as exc:
         raise BrowserError("unavailable or changed rollover control checkout") from exc
 

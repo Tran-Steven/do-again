@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import hashlib
 import math
 from pathlib import Path
-import subprocess
 from typing import Callable, Iterator
 
 from ..browser import runtime
@@ -13,7 +12,7 @@ from ..browser.dispatch import check_destination, verified_chat_route
 from ..browser.errors import BrowserError
 from ..core.agent import Agent
 from ..core.control import (
-    CONTROL_STATUS, clean_control_head, control_git, queue_stamps, read_record, record_stamp as _stamp,
+    clean_control_head, queue_stamps, read_record, record_stamp as _stamp,
     verify_control_checkout,
 )
 from ..core.persistence import reserve_bytes
@@ -35,16 +34,6 @@ def transition(prior: dict | None, now: float, recovery_seconds: int) -> str:
     if now < since or now - since >= recovery_seconds:
         return "stall"
     return "observe"
-
-
-def _checkout_git(root: Path, *args: str) -> str:
-    try:
-        result = control_git(root, "--no-optional-locks", *args, text=True, timeout=3)
-    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
-        raise BrowserError("unavailable control checkout") from exc
-    if result.returncode:
-        raise BrowserError("unavailable control checkout")
-    return result.stdout
 
 
 def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, config: dict) -> Callable[[], bool]:
@@ -75,7 +64,7 @@ def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, 
         if identity() != source:
             return False
         try:
-            clean_control_head(_checkout_git(control, *CONTROL_STATUS), agent.branch, head)
+            clean_control_head(control, agent.branch, head)
         except OperatorError as exc:
             raise BrowserError("control checkout changed before wake") from exc
         return agent.synced_control_head() == head and identity() == source and not agent.stop_requested
