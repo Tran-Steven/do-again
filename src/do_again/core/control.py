@@ -14,6 +14,61 @@ from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint
 
 
 CANCELLATION_BYTES = 65536
+CONTROL_RECORD_BYTES = 1_048_576
+CONTROL_STATUS = ("status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none")
+
+
+def clean_control_head(status: str, branch: str, expected: str | None) -> str:
+    lines = status.splitlines()
+    heads = [line.removeprefix("# branch.head ") for line in lines if line.startswith("# branch.head ")]
+    commits = [line.removeprefix("# branch.oid ") for line in lines if line.startswith("# branch.oid ")]
+    if heads not in ([branch], ["(detached)"]):
+        raise OperatorError("control checkout switched to another branch")
+    if (len(commits) != 1 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commits[0])
+            or expected is not None and commits[0] != expected or any(not line.startswith("# ") for line in lines)):
+        raise OperatorError("control worktree changed during publication")
+    return commits[0]
+
+
+def control_git(control: Path, *args, timeout=10, text=False):
+    return subprocess.run(["git", "-C", str(control), *args], capture_output=True, text=text, timeout=timeout,
+                          env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
+                                   GIT_TERMINAL_PROMPT="0"))
+
+
+def _invalid_constant(_):
+    raise OperatorError("non-finite control value")
+
+
+def control_records_at(git, head: str, rid: str, kinds=("requests", "receipts")) -> dict:
+    """Read bounded ordinary JSON blobs from one exact control commit."""
+    if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head)
+            or not REQUEST_ID_RE.fullmatch(rid) or not kinds
+            or set(kinds) - {"requests", "claims", "receipts", "cancellations"}):
+        raise OperatorError("invalid control record identity")
+    paths = {f"automation/do_again/{kind}/{rid}.json": kind for kind in kinds}
+    listed = git("ls-tree", "-lz", head, "--", *paths)
+    if listed.returncode or (listed.stdout and not listed.stdout.endswith(b"\0")):
+        raise OperatorError("verification could not inspect the fetched control commit")
+    records = {}
+    for entry in listed.stdout.split(b"\0")[:-1]:
+        meta, filename = entry.split(b"\t", 1)
+        mode, kind, oid, size = meta.split()
+        key = paths.get(filename.decode())
+        limit = CANCELLATION_BYTES if key == "cancellations" else CONTROL_RECORD_BYTES
+        if mode != b"100644" or kind != b"blob" or not key or key in records or int(size) > limit:
+            raise OperatorError("verification requires bounded ordinary Git records")
+        obj = git("cat-file", "blob", oid.decode())
+        if obj.returncode or len(obj.stdout) != int(size):
+            raise OperatorError("verification could not read the exact control record")
+        try:
+            record = json.loads(obj.stdout, object_pairs_hook=unique_object, parse_constant=_invalid_constant)
+        except (ValueError, RecursionError, OperatorError) as exc:
+            raise OperatorError("malformed control record") from exc
+        if not isinstance(record, dict):
+            raise OperatorError("invalid control record")
+        records[key] = record
+    return records
 
 
 def read_record(path: Path) -> dict:

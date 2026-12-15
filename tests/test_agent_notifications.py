@@ -145,6 +145,40 @@ class AgentNotificationTests(unittest.TestCase):
             fingerprint=request_fingerprint(request),
         )
 
+    def continuation(self):
+        progress = dict(acknowledged_receipts=[self.request["request_id"]], goal_state="completed",
+                        goal_id="notification-goal-0001", summary="done")
+        request = dict(self.request, request_id="notification-request-0002", continuation=progress)
+        self.publish_request(request)
+        return request
+
+    def test_progress_requires_durable_acknowledged_receipts(self):
+        prior = self.terminal_receipt()
+        request = self.continuation()
+        relative = self.agent.receipt_relative(prior["request_id"])
+        with (self.control / ".git/info/exclude").open("a") as rules:
+            rules.write("\n/" + relative.as_posix() + "\n")
+        atomic_json(self.control / relative, prior)
+        self.assertEqual(git(self.control, "status", "--porcelain"), "")
+        with self.assertRaisesRegex(OperatorError, "terminal receipt"):
+            self.record_progress(request)
+        atomic_json(self.control / relative, dict(prior, request_fingerprint="a"*64))
+        git(self.control, "add", "-f", relative.as_posix())
+        git(self.control, "commit", "-qm", "receipt for the wrong input")
+        git(self.control, "push", "origin", "operator-control")
+        with self.assertRaisesRegex(OperatorError, "terminal receipt"):
+            self.record_progress(request)
+        self.assertFalse((self.state / "operator_progress.json").exists())
+
+    def test_progress_is_durable_and_receipt_echoes_semantics(self):
+        self.agent.publish_receipt(self.terminal_receipt())
+        request = self.continuation()
+        self.record_progress(request)
+        progress = json.loads((self.state / "operator_progress.json").read_text())
+        self.assertEqual({k: progress[k] for k in request["continuation"]}, request["continuation"])
+        receipt = self.agent.make_receipt(request=request, state="succeeded", started_at=request["issued_at_utc"])
+        self.assertEqual(receipt["operator_progress"], request["continuation"])
+
     def test_execution_notifies_only_after_publication_and_marks_acceptance(self):
         self.assertEqual(self.agent.run(once=True), 0)
         self.executor.execute.assert_called_once_with(self.request)
@@ -172,20 +206,85 @@ class AgentNotificationTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 1, "", "simulated rejection")
             return original_git(*args, **kwargs)
 
-        with patch.object(self.agent, "git", side_effect=fail_push), patch(
-            "do_again.core.agent.time.sleep"
-        ):
-            with self.assertRaisesRegex(OperatorError, "simulated rejection"):
+        with patch.object(self.agent, "git", side_effect=fail_push) as calls:
+            with self.assertRaisesRegex(OperatorError, "uncertain"):
                 self.agent.process_path(self.path)
+        self.assertEqual(sum(c.args[0] == "push" for c in calls.call_args_list), 1)
         self.callback.assert_not_called()
         self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
-        self.assertTrue((self.control / self.agent.receipt_relative(self.request["request_id"])).exists())
+        self.assertEqual(self.read_ledger()["receipt"], receipt)
+        self.assertFalse((self.control / self.agent.receipt_relative(self.request["request_id"])).exists())
+        self.assertEqual(git(self.control, "status", "--porcelain"), "")
         with self.assertRaises(subprocess.CalledProcessError):
             self.remote_receipt(self.request["request_id"])
         self.assertEqual(self.new_agent().run(once=True), 0)
         self.callback.assert_called_once_with(receipt)
         self.executor.execute.assert_not_called()
         self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+
+    def test_old_unpushed_receipt_commit_recovers_only_with_exact_terminal_ledger(self):
+        receipt = self.terminal_receipt()
+        rid = receipt["request_id"]
+        path = self.agent.receipt_relative(rid)
+        atomic_json(self.control / path, receipt)
+        git(self.control, "add", path.as_posix())
+        git(self.control, "commit", "-qm", f"Do Again receipt {rid}: succeeded")
+        saved = self.read_ledger()
+        intended = git(self.control, "rev-parse", "HEAD")
+        atomic_json(self.agent.ledger_path(rid), dict(saved, receipt=dict(receipt, state="failed")))
+        with patch("sys.stderr"):
+            self.assertEqual(self.new_agent().run(once=True), 1)
+        self.assertNotEqual(git(self.remote, "rev-parse", "operator-control"), intended)
+        self.callback.assert_not_called()
+        atomic_json(self.agent.ledger_path(rid), saved)
+        self.assertEqual(self.new_agent().run(once=True), 0)
+        self.assertEqual(git(self.remote, "rev-parse", "operator-control"), intended)
+        self.callback.assert_called_once_with(receipt)
+        self.executor.execute.assert_not_called()
+
+    def test_lost_receipt_response_and_later_remote_commit_recover_the_exact_receipt_once(self):
+        receipt = self.terminal_receipt()
+        run = self.agent.git
+
+        def advance(*args, **kwargs):
+            result = run(*args, **kwargs)
+            if args[0] == "push":
+                self.assertEqual(result.returncode, 0)
+                tip = git(self.remote, "rev-parse", "operator-control")
+                tree = git(self.control, "rev-parse", tip + "^{tree}")
+                after = git(self.control, "commit-tree", tree, "-p", tip, "-m", "other progress")
+                git(self.control, "push", "origin", after + ":refs/heads/operator-control")
+                raise subprocess.TimeoutExpired("git push", 90)
+            return result
+
+        with patch.object(self.agent, "git", side_effect=advance) as calls:
+            self.assertTrue(self.agent.process_path(self.path))
+        self.assertEqual(sum(c.args[0] == "push" for c in calls.call_args_list), 1)
+        self.assertFalse(self.new_agent().process_path(self.path))
+        self.callback.assert_called_once_with(receipt)
+        self.executor.execute.assert_not_called()
+
+    def test_recovery_cannot_overwrite_or_notify_a_different_terminal_receipt(self):
+        receipt = self.terminal_receipt()
+        different = dict(receipt, state="failed")
+        self.agent.publish_receipt(different)
+        with self.assertRaisesRegex(OperatorError, "different terminal"):
+            self.agent.publish_receipt(receipt)
+        with self.assertRaisesRegex(OperatorError, "original published"):
+            self.agent.notify_receipt(receipt)
+        self.assertEqual(self.remote_receipt(receipt["request_id"]), different)
+        self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "pending")
+        self.callback.assert_not_called()
+
+    def test_remote_request_change_after_execution_blocks_stale_receipt(self):
+        receipt = self.terminal_receipt()
+        self.publish_request(dict(self.request, args={"changed": True}))
+        with self.assertRaisesRegex(OperatorError, "committed request"):
+            self.agent.publish_receipt(receipt)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.remote_receipt(receipt["request_id"])
+        self.assertEqual(self.read_ledger()["receipt"], receipt)
+        self.callback.assert_not_called()
 
     def test_failed_callback_retries_published_receipt_without_execution(self):
         self.callback.side_effect = OSError("queue unavailable")
@@ -224,6 +323,7 @@ class AgentNotificationTests(unittest.TestCase):
     def test_legacy_delivery_fingerprint_cannot_complete_an_unconfirmed_callback_or_renew_wake(self):
         from do_again.service.wakes import queue_revision
         receipt = self.terminal_receipt()
+        self.agent.publish_receipt(receipt)
         rid = receipt["request_id"]
         legacy = self.state / "browser_deliveries.json"
         atomic_json(legacy, dict(schema_version=1, receipts={rid: request_fingerprint(receipt)}))

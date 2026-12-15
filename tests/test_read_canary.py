@@ -126,6 +126,29 @@ class ReadCanaryTests(unittest.TestCase):
         self.ui.enter.assert_called_once()
         self.ui.notify.assert_not_called()
 
+    def test_changed_terminal_ledger_blocks_publication_until_exact_recovery(self):
+        ledger = self.state / "ledger" / (self.rid + ".json")
+        publish = Agent.publish_receipt
+        original = []
+
+        def change_ledger(agent, receipt):
+            saved = json.loads(ledger.read_bytes())
+            original.append(saved)
+            atomic_json(ledger, dict(saved, receipt=dict(receipt, state="failed")))
+            publish(agent, receipt)
+
+        with patch.object(Agent, "publish_receipt", new=change_ledger):
+            self.invoke(2)
+        self.assertEqual(git(self.remote, "rev-list", "--count", self.initial_tip + ".." + self.tip()), "1")
+        self.assertEqual(git(self.control, "status", "--porcelain"), "")
+        self.issue.assert_called_once()
+        self.ui.enter.assert_not_called()
+        atomic_json(ledger, original[0])
+        self.invoke(0)
+        self.assertEqual(git(self.remote, "rev-list", "--count", self.initial_tip + ".." + self.tip()), "2")
+        self.issue.assert_called_once()
+        self.ui.enter.assert_called_once()
+
     def test_restart_rejects_incomplete_committed_turn_evidence(self):
         self.invoke(0)
         record = self.history / "confirmed.json"

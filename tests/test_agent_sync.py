@@ -143,6 +143,7 @@ class AgentSyncTests(unittest.TestCase):
         remote = git(self.bare, "rev-parse", "operator-control")
         pushes = [c.args for c in spy.call_args_list if c.args[0] == "push"]
         self.assertEqual(len(pushes), 1)
+        self.assertNotIn("fetch", self.commands(spy))
         self.assertIn(f"{remote}:refs/heads/operator-control", pushes[0])
         self.assertEqual(git(self.bare, "rev-parse", remote + "^"), base)
         path = self.agent.claim_relative(request["request_id"]).as_posix()
@@ -164,6 +165,43 @@ class AgentSyncTests(unittest.TestCase):
         self.assertTrue({"push", "reset", "rebase"}.isdisjoint(self.commands(spy)))
         self.assertEqual(git(self.control, "rev-parse", "HEAD"), local)
         self.assertEqual(git(self.bare, "rev-parse", "operator-control"), base)
+
+    def test_poll_status_and_conflict_cannot_publish_unrelated_local_work(self):
+        request, remote = self.queued_status()
+        (self.control / "local.txt").write_text("unrelated\n")
+        git(self.control, "add", "local.txt")
+        git(self.control, "commit", "-qm", "private draft")
+        local = git(self.control, "rev-parse", "HEAD")
+        with patch.object(self.agent, "git", wraps=self.agent.git) as spy, patch("sys.stderr"):
+            with self.assertRaisesRegex(OperatorError, "local-only"):
+                self.agent.publish_status("ready")
+            with self.assertRaisesRegex(OperatorError, "local-only"):
+                self.agent.publish_conflict(request=request, reason="test", existing_fingerprint=None)
+            self.assertEqual(self.agent.run(once=True), 1)
+        self.assertTrue({"push", "reset", "rebase", "add", "commit"}.isdisjoint(self.commands(spy)))
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), local)
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control"), remote)
+
+    def test_ignored_unpublished_request_cannot_be_claimed(self):
+        request = dict(request_id="ignored-test", operation="status", schema_version=1)
+        with (self.control / ".git/info/exclude").open("a") as rules:
+            rules.write("\n/automation/do_again/requests/\n")
+        atomic_json(self.agent.requests_dir / "ignored-test.json", request)
+        self.assertEqual(git(self.control, "status", "--porcelain"), "")
+        with patch.object(self.agent, "git", wraps=self.agent.git) as spy:
+            with self.assertRaisesRegex(OperatorError, "exact committed request"):
+                self.agent.acquire_remote_claim(request)
+        self.assertNotIn("push", self.commands(spy))
+
+    def test_user_status_settings_cannot_hide_untracked_control_edits(self):
+        git(self.control, "config", "status.showUntrackedFiles", "no")
+        draft = self.control / "operator-draft.txt"
+        draft.write_text("keep me")
+        with patch.object(self.agent, "git", wraps=self.agent.git) as spy:
+            with self.assertRaisesRegex(OperatorError, "worktree changed"):
+                self.agent.publish_status("ready")
+        self.assertNotIn("push", self.commands(spy))
+        self.assertEqual(draft.read_text(), "keep me")
 
     def test_isolated_observation_cannot_publish_a_local_only_commit(self):
         self.agent.policy["allowed_operations"] = ["isolated_patch"]
@@ -202,6 +240,12 @@ class AgentSyncTests(unittest.TestCase):
 
     def test_isolated_push_cannot_publish_a_concurrent_local_commit(self):
         self.agent.policy["allowed_operations"] = ["isolated_patch"]
+        self.check_status_publication_during_local_commit()
+
+    def test_ordinary_status_preserves_a_concurrent_local_commit(self):
+        self.check_status_publication_during_local_commit()
+
+    def check_status_publication_during_local_commit(self):
         base = git(self.bare, "rev-parse", "operator-control")
         target = Path("automation/do_again/agent_status.json")
         run = self.agent.git
@@ -214,7 +258,7 @@ class AgentSyncTests(unittest.TestCase):
             return run(*args, **kwargs)
 
         with patch.object(self.agent, "git", side_effect=race) as spy, self.assertRaises(OperatorError):
-            self.agent.publish_json(target, {"state": "ready"}, "isolated status")
+            self.agent.publish_json(target, {"state": "ready"}, "agent status")
         remote = git(self.bare, "rev-parse", "operator-control")
         self.assertEqual(git(self.bare, "rev-parse", remote + "^"), base)
         self.assertEqual(git(self.bare, "diff", "--name-only", base, remote), target.as_posix())
@@ -307,6 +351,34 @@ class AgentSyncTests(unittest.TestCase):
             ).stdout,
             "local update\n",
         )
+
+    def test_explicit_sync_requires_reconciliation_on_divergence(self):
+        git(self.control, "commit", "--allow-empty", "-qm", "local work")
+        local = git(self.control, "rev-parse", "HEAD")
+        git(self.seed, "commit", "--allow-empty", "-qm", "concurrent remote work")
+        git(self.seed, "push", "relay", "operator-control")
+        with patch.object(self.agent, "git", wraps=self.agent.git) as spy:
+            with self.assertRaisesRegex(OperatorError, "local-only"):
+                self.agent.sync()
+        self.assertTrue({"push", "reset", "rebase"}.isdisjoint(self.commands(spy)))
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), local)
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control"), git(self.seed, "rev-parse", "HEAD"))
+
+    def test_explicit_sync_pushes_only_the_selected_commit_even_if_head_changes(self):
+        git(self.control, "commit", "--allow-empty", "-qm", "intended publication")
+        selected = git(self.control, "rev-parse", "HEAD")
+        run = self.agent.git
+
+        def race(*args, **kwargs):
+            if args[0] == "push":
+                git(self.control, "commit", "--allow-empty", "-qm", "later work")
+            return run(*args, **kwargs)
+
+        with patch.object(self.agent, "git", side_effect=race) as spy, self.assertRaisesRegex(OperatorError, "changed"):
+            self.agent.sync()
+        self.assertEqual(self.commands(spy).count("push"), 1)
+        self.assertEqual(git(self.control, "rev-parse", "HEAD^"), selected)
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control"), selected)
 
     def test_publish_uses_configured_remote(self):
         self.agent.publish_json(Path("automation/do_again/agent_status.json"), {"state": "ready"}, "ready")

@@ -32,8 +32,8 @@ class RequestFingerprintTests(unittest.TestCase):
         agent.publish_json = lambda relative, value, message: atomic_json(self.control / relative, value)
         # This fixture models the control store with local JSON rather than Git.
         # Explicitly mock synchronization when exercising conflict publishing.
-        agent.sync = lambda: None
         agent._pinned_head = lambda: "a" * 40
+        agent._publish_pinned = lambda base, *args: agent.publish_json(*args)
         agent.acquire_remote_claim = lambda request: atomic_json(self.control / agent.claim_relative(request["request_id"]), {"request_fingerprint": request_fingerprint(request)}) or True
 
         def execute(request):

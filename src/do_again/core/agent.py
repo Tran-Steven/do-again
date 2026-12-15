@@ -20,7 +20,11 @@ from typing import Any, Callable
 
 from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
-from .control import cancellation_status, control_stat, single_path_commit
+from .control import (
+    CONTROL_RECORD_BYTES, CONTROL_STATUS, cancellation_status, clean_control_head, control_git,
+    control_records_at, control_stat, single_path_commit,
+)
+from .progress import receipt_status
 from .schema import (
     OperatorError,
     REQUEST_ID_RE,
@@ -78,12 +82,7 @@ class Agent:
         self.poll_seconds = max(1.0, float(self.policy.get("poll_seconds", 3)))
 
     def git(self, *args: str, timeout: float = 60) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["git", "-C", str(self.control_worktree), *args],
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-        )
+        return control_git(self.control_worktree, *args, text=True, timeout=timeout)
 
     def _recover_stale_index_lock(self, error: str) -> bool:
         """Repair only a demonstrably orphaned Git worktree lock.
@@ -174,14 +173,11 @@ class Agent:
         return proc.stdout
 
     def sync(self) -> str | None:
+        """Explicit ordinary sync can publish a clean local fast-forward. Polling is separate."""
         return self._sync_control(fast_forward_only=self._isolated())
 
     def _require_clean_head(self, expected: str) -> None:
-        if self.require_git("branch", "--show-current").strip() not in {"", self.branch}:
-            raise OperatorError("control checkout switched to another branch")
-        if (self.require_git("rev-parse", "HEAD").strip() != expected
-                or self.require_git("status", "--porcelain").strip()):
-            raise OperatorError("control worktree changed during publication")
+        clean_control_head(self.require_git(*CONTROL_STATUS), self.branch, expected)
 
     def _fast_forward(self, base: str, target: str) -> str:
         if self.git("merge-base", "--is-ancestor", base, target).returncode:
@@ -191,63 +187,62 @@ class Agent:
         self._require_clean_head(target)
         return target
 
-    def _sync_control(self, *, fast_forward_only: bool) -> str | None:
-        status = self.require_git("status", "--porcelain")
-        if status.strip():
-            raise OperatorError("operator control worktree is dirty")
+    def _remote_tip(self) -> str:
         remote_ref = f"refs/heads/{self.branch}"
-        remote = self.require_git("ls-remote", "--heads", self.remote, self.branch)
-        matches = [
-            line.split("\t", 1)[0]
-            for line in remote.splitlines()
-            if line.endswith(f"\t{remote_ref}")
-        ]
-        if len(matches) != 1:
+        remote = self.require_git("ls-remote", "--heads", self.remote, remote_ref)
+        head, _, ref = remote.strip().partition("\t")
+        if ref != remote_ref or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head):
             raise OperatorError(f"control branch {self.branch!r} is missing from remote {self.remote!r}")
+        return head
+
+    def _push_commit(self, commit: str) -> None:
+        """The remote readback determines success, including when the push response is lost."""
+        try:
+            self.git("push", "--no-follow-tags", self.remote, f"{commit}:refs/heads/{self.branch}", timeout=90)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def _prior_receipt_commit(self, local: str, remote: str) -> bool:
+        """Recognize the previous publisher's one pending terminal receipt, never arbitrary local work."""
+        if self.require_git("rev-list", "--parents", "-1", local).split() != [local, remote]:
+            return False
+        message = self.require_git("show", "-s", "--format=%B", local).rstrip("\n")
+        match = re.fullmatch(r"Do Again receipt ([A-Za-z0-9._-]{8,160}): ([a-z_]+)", message)
+        if not match:
+            return False
+        rid, state = match.groups()
+        paths = self.require_git("diff", "--no-renames", "--ignore-submodules=none", "--name-status",
+                                 remote, local).splitlines()
+        if paths != ["A\t" + self.receipt_relative(rid).as_posix()]:
+            return False
+        request, receipt = self._receipt_pair(local, rid)
+        return receipt["state"] == state and self.matching_receipt_ledger(request, receipt) is not None
+
+    def _sync_control(self, *, fast_forward_only: bool, recover_receipt: bool = False) -> str | None:
         local_head = self.require_git("rev-parse", "HEAD").strip()
-        if matches[0] == local_head:
-            return local_head if fast_forward_only else None
-        if fast_forward_only:
-            self.require_git("fetch", "--quiet", "--no-tags", self.remote, remote_ref)
-            fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
-            if fetched_head != matches[0]:
+        remote = self._remote_tip()
+        if local_head != remote:
+            self.require_git("fetch", "--quiet", "--no-tags", self.remote, f"refs/heads/{self.branch}")
+            if self.require_git("rev-parse", "FETCH_HEAD").strip() != remote:
                 raise OperatorError("control changed during synchronization")
-            return self._fast_forward(local_head, fetched_head)
-        self.require_git("fetch", "--quiet", self.remote, self.branch)
-        fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
-        self.require_git("rebase", fetched_head)
-        if self.require_git("rev-parse", "HEAD").strip() == fetched_head:
-            return
-        push = self.git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
-        if push.returncode != 0:
-            self.require_git("fetch", "--quiet", self.remote, self.branch)
-            self.require_git("rebase", "FETCH_HEAD")
-            self.require_git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
+            if ((not fast_forward_only or recover_receipt)
+                    and self.git("merge-base", "--is-ancestor", remote, local_head).returncode == 0):
+                if fast_forward_only and not self._prior_receipt_commit(local_head, remote):
+                    raise OperatorError("control contains local-only commits; reconcile before publishing")
+                self._require_clean_head(local_head)
+                if self.require_git("branch", "--show-current").strip() != self.branch:
+                    raise OperatorError("cannot publish detached local control work")
+                self._push_commit(local_head)
+                if self._remote_tip() != local_head:
+                    raise OperatorError("publication is uncertain; inspect the remote control branch")
+            else:
+                target = self._fast_forward(local_head, remote)
+                return target if fast_forward_only else None
+        self._require_clean_head(local_head)
+        return local_head if fast_forward_only else None
 
     def publish_json(self, relative: Path, value: dict[str, Any], message: str) -> None:
-        if self._isolated():
-            self._publish_pinned(self.sync(), relative, value, message)
-            return
-        for attempt in range(4):
-            try:
-                self.sync()
-                target = self.control_worktree / relative
-                atomic_json(target, value)
-                self.require_git("add", str(relative))
-                commit = self.git("commit", "-m", message, timeout=60)
-                if commit.returncode != 0:
-                    combined = f"{commit.stdout}\n{commit.stderr}".lower()
-                    if "nothing to commit" not in combined:
-                        raise OperatorError(
-                            f"git commit failed rc={commit.returncode}: "
-                            f"{(commit.stderr or commit.stdout).strip()}"
-                        )
-                self.require_git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
-                return
-            except Exception:
-                if attempt == 3:
-                    raise
-                time.sleep(1.5 * (attempt + 1))
+        self._publish_pinned(self._pinned_head(), relative, value, message)
 
     def status_payload(self, state: str, **extra: Any) -> dict[str, Any]:
         return {
@@ -294,7 +289,7 @@ class Agent:
                 raise OperatorError("missing isolated request")
             return None
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
-                or not 0 < before.st_size <= 1_048_576):
+                or not 0 < before.st_size <= CONTROL_RECORD_BYTES):
             raise OperatorError("unsafe isolated control evidence")
         def invalid_constant(_):
             raise OperatorError("non-finite isolated control value")
@@ -336,36 +331,69 @@ class Agent:
     def _pinned_head(self) -> str:
         return self.sync() if self._isolated() else self._sync_control(fast_forward_only=True)
 
+    def _records_at(self, head: str, rid: str, kinds=("requests", "receipts")) -> dict:
+        return control_records_at(lambda *args: control_git(self.control_worktree, *args), head, rid, kinds)
+
+    def _receipt_pair(self, head: str, rid: str, proposal: dict | None = None) -> tuple[dict, dict]:
+        records = self._records_at(head, rid)
+        request, saved = records.get("requests"), records.get("receipts")
+        if proposal is not None and saved is not None and request_fingerprint(saved) != request_fingerprint(proposal):
+            raise OperatorError("a different terminal receipt is already published")
+        receipt = saved if saved is not None else proposal
+        if (request is None or receipt is None or not receipt.get("request_fingerprint")
+                or receipt.get("operation") != request.get("operation")
+                or receipt_status(rid, request, receipt) == "conflict"):
+            raise OperatorError("terminal receipt is missing or does not match its committed request")
+        return request, receipt
+
     def _check_publication(self, base: str, relative: Path, value: dict) -> None:
         if isinstance(self.executor, BrokerExecutor) and (self.control_worktree / relative).parent == self.claims_dir:
             self.executor.check_authority()
         self._require_clean_head(base)
 
-    def _observe_publication(self, base: str, commit: str) -> str:
+    def _observe_publication(self, base: str, commit: str, relative: Path) -> str:
+        tip = self._remote_tip()
+        if tip == commit:
+            return self._fast_forward(base, commit)
+        if tip == base:
+            self._require_clean_head(base)
+            return base
         return self._pinned_head()
 
     def _publish_pinned(self, base: str, relative: Path, value: dict, message: str) -> bool:
         target = self.control_worktree / relative
         existing = self._control_stat(target)
         immutable = target.parent in {self.requests_dir, self.receipts_dir, self.claims_dir}
-        if immutable and existing is not None:
+        if self._isolated() and immutable and existing is not None:
             if request_fingerprint(self._isolated_record(target)) != request_fingerprint(value):
                 raise OperatorError("isolated control evidence already exists with different contents")
+        if target.parent == self.receipts_dir:
+            self._receipt_pair(base, target.stem, value)
+        elif target.parent == self.claims_dir:
+            current = self._records_at(base, target.stem, ("requests", "receipts", "cancellations"))
+            if request_fingerprint(current.get("requests")) != value["request_fingerprint"]:
+                raise OperatorError("claim requires the exact committed request")
+            if "receipts" in current or "cancellations" in current:
+                return False
         raw = (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
+        if immutable and len(raw) > CONTROL_RECORD_BYTES:
+            raise OperatorError("control evidence is too large to verify")
         commit = single_path_commit(self.control_worktree, base, relative, raw, message, immutable=immutable)
         if commit == base:
+            self._require_clean_head(base)
             return True
 
         self._check_publication(base, relative, value)
         if target.parent == self.claims_dir and not self._claimable(target.stem, value["request_fingerprint"]):
             return False
-        try:
-            self.git("push", "--no-follow-tags", self.remote, f"{commit}:refs/heads/{self.branch}", timeout=90)
-        except subprocess.TimeoutExpired:
-            pass
-        observed = self._observe_publication(base, commit)
+        self._push_commit(commit)
+        observed = self._observe_publication(base, commit, relative)
         if observed == commit:
             return True
+        if target.parent == self.receipts_dir and observed != base:
+            _, saved = self._receipt_pair(observed, target.stem)
+            if request_fingerprint(saved) == request_fingerprint(value):
+                return True
         if target.parent == self.claims_dir:
             if not self._claimable(target.stem, value["request_fingerprint"]):
                 return False
@@ -526,7 +554,7 @@ class Agent:
         # Fetch authoritative control state once when a conflict is first
         # encountered or its root fingerprint/reason changed.
         if claim_base is None:
-            self.sync()
+            claim_base = self._pinned_head()
             if same_published_conflict():
                 return False
         payload = {
@@ -540,10 +568,7 @@ class Agent:
             "agent_instance_id": self.instance_id,
         }
         message = f"Do Again conflict {request_id}"
-        if claim_base is None:
-            self.publish_json(relative, payload, message)
-        else:
-            self._publish_pinned(claim_base, relative, payload, message)
+        self._publish_pinned(claim_base, relative, payload, message)
         atomic_json(
             self.state_dir / "stale_request_blocked.json",
             {
@@ -708,7 +733,7 @@ class Agent:
             ledger is None
             or ledger.get("state") != "terminal"
             or receipt.get("request_id") != request_id
-            or ledger.get("receipt") != receipt
+            or request_fingerprint(ledger.get("receipt")) != request_fingerprint(receipt)
             or not self._request_matches_fingerprint(
                 request, str(ledger.get("request_fingerprint") or "")
             )
@@ -785,12 +810,14 @@ class Agent:
         if not isinstance(continuation, dict):
             return
         acknowledged = list(continuation.get("acknowledged_receipts", []))
-        missing = [value for value in acknowledged if not self.receipt_exists(value)]
-        if missing:
-            raise OperatorError(
-                "continuation acknowledges receipts that are not durably published: "
-                + ", ".join(missing)
-            )
+        if acknowledged:
+            head = self._pinned_head()
+            current = self._records_at(head, request_id, ("requests",))
+            if request_fingerprint(current.get("requests")) != fingerprint or request_fingerprint(request) != fingerprint:
+                raise OperatorError("continuation differs from the published request")
+            for rid in acknowledged:
+                self._receipt_pair(head, rid)
+            self._require_clean_head(head)
         atomic_json(
             self.state_dir / "operator_progress.json",
             {
@@ -882,7 +909,7 @@ class Agent:
         if (
             ledger is None
             or ledger.get("state") != "terminal"
-            or ledger.get("receipt") != receipt
+            or request_fingerprint(ledger.get("receipt")) != request_fingerprint(receipt)
         ):
             return
         notification = ledger.get("receipt_notification")
@@ -892,6 +919,10 @@ class Agent:
             or notification.get("request_fingerprint") != ledger.get("request_fingerprint")
         ):
             return
+        request, saved = self._receipt_pair(self._pinned_head(), request_id)
+        if (request_fingerprint(saved) != request_fingerprint(receipt)
+                or self.matching_receipt_ledger(request, saved) != ledger):
+            raise OperatorError("notification requires the original published receipt")
         try:
             self.receipt_callback(receipt)
             self.write_ledger(
@@ -1192,7 +1223,10 @@ class Agent:
             print(f"do-again initial status publish failed: {exc}", file=sys.stderr, flush=True)
         while not self.stop_requested:
             try:
-                self.sync()
+                if only_request is not None or self._isolated():
+                    self._pinned_head()
+                else:
+                    self._sync_control(fast_forward_only=True, recover_receipt=True)
                 if only_request is not None:
                     request_id, fingerprint = only_request
                     self.process_path(self.requests_dir / (request_id + ".json"),

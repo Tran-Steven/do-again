@@ -131,11 +131,11 @@ class TerminalConflictRegressionTests(unittest.TestCase):
             control = agent.control_worktree
             control.mkdir()
             publishes = []
-            agent.sync = lambda: None
-            def publish(relative, payload, message):
+            agent._pinned_head = lambda: "a" * 40
+            def publish(base, relative, payload, message):
                 publishes.append(payload)
                 atomic_json(control / relative, payload)
-            agent.publish_json = publish
+            agent._publish_pinned = publish
             request = {"request_id": "request-123", "operation": "status"}
             self.assertTrue(agent.publish_conflict(request=request, reason="one", existing_fingerprint="old"))
             self.assertFalse(agent.publish_conflict(request=request, reason="one", existing_fingerprint="old"))
