@@ -3,15 +3,18 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
+import json
 from typing import Callable
 import re
 import sys
 import time
-from pathlib import Path
+import unicodedata
+from pathlib import Path, PurePosixPath
 
-from ..core.schema import OperatorError, request_fingerprint
+from ..core.schema import OperatorError, canonical_json, request_fingerprint, unique_object
 from .authority import project_identity
-from .macos_execution import EXECUTION_ROOT
+from .macos_execution import EXECUTION_ROOT, ExecutionBlocked
 from .macos_client import broker_request, project_channel
 
 
@@ -66,6 +69,23 @@ def _check_role(grant, project):
         raise OperatorError("invalid delivery role")
 
 
+def _registered_assignment(config, role):
+    grant = role["chat_assignment"]
+    _check_role(grant, role.get("key"))
+    rows = config.get("projects")
+    approvals = config.get("dependency_artifacts", {})
+    if (set(role) != {"key", "repo", "account", "uid", "gid", "worktree", "executables",
+                     "source_sha", "goal_revision", "chat_assignment"}
+            or role["uid"] != grant["uid"] or role["source_sha"] != grant["authority"]["repo_head"]
+            or role["goal_revision"] != grant["goal_revision"] or config.get("source_sha") != grant["source_sha"]
+            or not isinstance(config.get("python"), str) or role["executables"] != [config["python"]]
+            or "fixture" in config or not isinstance(approvals, dict) or role["key"] in approvals
+            or not isinstance(rows, list) or not all(isinstance(p, dict) for p in rows)
+            or canonical_json([p for p in rows if p.get("key") == role["key"]]) != canonical_json([role])):
+        raise ExecutionBlocked("conflicting permissions for embedded delivery")
+    return grant
+
+
 def check_assignment(grant, project, status):
     """Validate the separately approved, time-limited role against the native project."""
     _check_role(grant, project)
@@ -106,6 +126,109 @@ def preflight_embedded(repo: Path, grant: dict, *, current=None) -> dict:
         raise OperatorError("delivery route differs from the project")
     return dict(proposal_sha256=request_fingerprint(grant), project=project, profile=inputs,
                 native_admission="unchecked", active=False)
+
+
+def _compare_parent(row, source, status, review):
+    from ..service.rollout import _confirmed_stopped
+    journal = status["effect_journal"]
+    if (status["operator_intent"] != "maintenance" or status["production_ready"] is not False
+            or type(status["epoch"]) is not int or status["epoch"] < 1
+            or status["source_sha"] != source or type(status["uid"]) is not int
+            or status["authority"]["repo_head"] != row["source_sha"]
+            or status["enforcement_blocker"] is not None or status["controller_enabled"] is not False
+            or status["canary_authorized"] is not False or "chat_assignment" in status or "chat_assignment" in row
+            or any(status[k] != row[k] for k in ("uid", "goal_revision", "worktree", "executables"))
+            or any(status[k] != [] for k in ("unresolved_executions", "inflight_request_ids",
+                                              "quarantined_publications"))
+            or type(journal["schema_version"]) is not int or journal["schema_version"] != 1
+            or not re.fullmatch("[a-f0-9]{64}", journal["sha256"])
+            or any(type(journal["counts"][k]) is not int or journal["counts"][k] < 0
+                   for k in ("execution", "capability_intent"))
+            or review["repo"] != row["repo"] or review["service"]["repo"] != row["repo"]
+            or review["safe"] is not True
+            or not _confirmed_stopped(review["service"])
+            or any(review[k] != [] for k in ("blockers", "pending_requests", "started_requests", "outbox_pending"))):
+        raise OperatorError("parent maintenance or outstanding work is unresolved")
+
+
+def _compare_routes(config):
+    from .fixture import ACCOUNT
+    from .macos_execution import INSTALL_ROOT, SOCKET_ROOT
+    home = PurePosixPath(config["operator_home"])
+    if (home.anchor != "/" or home.as_posix() != config["operator_home"] or ".." in home.parts or home == home.parent
+            or any(type(config[k]) is not int or config[k] <= 0 for k in ("operator_uid", "operator_gid"))
+            or config["python"] != (INSTALL_ROOT / "current/runtimes/python/bin/python3").as_posix()):
+        raise OperatorError("invalid externally supplied operator identity")
+    fixture = home / ".do-again-read-fixture"
+
+    def key(path):
+        return hashlib.sha256(path.as_posix().encode()).hexdigest()
+
+    def equivalent(path):
+        return PurePosixPath(unicodedata.normalize("NFD", path.as_posix()).casefold())
+
+    prefixes = {key(fixture / "fixture")[:12]}
+    accounts, ids = {ACCOUNT}, {config["operator_uid"], config["operator_gid"]}
+    paths = [equivalent(p) for p in (fixture, home / ".do_again", INSTALL_ROOT, EXECUTION_ROOT, SOCKET_ROOT)]
+    for row in config["projects"]:
+        path, uid, account = PurePosixPath(row["repo"]), row["uid"], row["account"]
+        folded, prefix = equivalent(path), key(path)[:12]
+        if (path.anchor != "/" or path.as_posix() != row["repo"] or ".." in path.parts or "\0" in row["repo"]
+                or row["key"] != key(path) or prefix in prefixes
+                or not re.fullmatch("[a-f0-9]{40}", row["source_sha"])
+                or not isinstance(row["goal_revision"], str) or not row["goal_revision"].strip()
+                or row["worktree"] != (EXECUTION_ROOT / row["key"] / "worktree").as_posix()
+                or not re.fullmatch(r"_doagain_[a-z0-9]{2,20}", account) or account in accounts
+                or type(uid) is not int or type(row["gid"]) is not int or uid != row["gid"]
+                or not 400 <= uid < 500 or uid in ids
+                or any(folded.is_relative_to(p) or p.is_relative_to(folded) for p in paths)):
+            raise OperatorError("conflicting supplied project or host identity")
+        prefixes.add(prefix)
+        accounts.add(account)
+        ids.add(uid)
+        paths.append(folded)
+
+
+def compare_embedded_upgrade(*, config_bytes: bytes, manifest_bytes: bytes, manifest_sha256: str,
+                             proposed: dict, preflight: dict, statuses: dict, assessments: dict) -> dict:
+    """Compare externally supplied records only. No native inspection, admission or cutover."""
+    from .macos_execution import INSTALL_ROOT
+    try:
+        if (any(type(b) is not bytes or not 0 < len(b) <= 2 * 1024**2 for b in (config_bytes, manifest_bytes))
+                or hashlib.sha256(manifest_bytes).hexdigest() != manifest_sha256):
+            raise OperatorError("previous manifest pin is unavailable or changed")
+        prior, manifest = (json.loads(b, object_pairs_hook=unique_object) for b in (config_bytes, manifest_bytes))
+        parents, rows = prior["projects"], proposed["projects"]
+        keys = {p["key"] for p in parents}
+        if (manifest["files"]["config.json"] != hashlib.sha256(config_bytes).hexdigest()
+                or manifest["source_sha"] != prior["source_sha"] or not re.fullmatch("[a-f0-9]{40}", prior["source_sha"])
+                or any(type(d["schema_version"]) is not int or d["schema_version"] != 1 for d in (manifest, prior))
+                or prior["production_ready"] is not False or "fixture" in prior
+                or any(prior.get(k) is not None for k in ("controller_scope", "development_scope", "live_canary", "codex_canary"))
+                or prior["authority_path"] != (INSTALL_ROOT / "state/supervisor.sqlite").as_posix()
+                or type(parents) is not list or len(parents) != 3 or len(keys) != len(parents)
+                or type(rows) is not list or len(rows) != len(parents) + 1
+                or keys != statuses.keys() or keys != assessments.keys()):
+            raise OperatorError("incomplete or incompatible protected installation metadata")
+        role = rows[-1]
+        grant = _registered_assignment(proposed, role)
+        expected = dict(prior, projects=[*parents, role], source_sha=grant["source_sha"])
+        if (canonical_json(proposed) != canonical_json(expected) or grant["epoch"] != 2
+                or preflight["project"] != role["key"] or preflight["active"] is not False
+                or preflight["native_admission"] != "unchecked" or preflight["proposal_sha256"] != request_fingerprint(grant)
+                or set(preflight["profile"]) != {"do-again.toml", "do-again-chat-route.json"}
+                or not all(re.fullmatch("[a-f0-9]{40}", oid) for oid in preflight["profile"].values())):
+            raise OperatorError("proposal must preserve every parent and add only the supplied delivery role")
+        _compare_routes(proposed)
+        for row in parents:
+            _compare_parent(row, prior["source_sha"], statuses[row["key"]], assessments[row["key"]])
+        external = dict(manifest=manifest_sha256, proposed=proposed, policy=preflight,
+                        statuses=statuses, assessments=assessments)
+        return dict(external_inputs_sha256=request_fingerprint(external),
+                    host_inventory="unverified", registration_epoch="unverified", native_admission="unchecked",
+                    installable=False, active=False)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
+        raise OperatorError("missing or invalid external migration evidence") from None
 
 
 def require_embedded(repo: Path, grant: dict, *, through=None, current=None) -> tuple:

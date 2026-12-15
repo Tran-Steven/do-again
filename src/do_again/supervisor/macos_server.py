@@ -81,14 +81,8 @@ class ProjectBroker:
     def __init__(self, config: dict, project: dict):
         self.config = config
         if "chat_assignment" in project:
-            self.chat_assignment = project["chat_assignment"]
-            from .admission import _check_role
-            _check_role(self.chat_assignment, project["key"])
-            if (self.chat_assignment["uid"] != project["uid"]
-                    or self.chat_assignment["source_sha"] != config["source_sha"]
-                    or "github_repository" in project or "fixture" in project or "fixture" in config
-                    or config.get("dependency_artifacts", {}).get(project["key"])):
-                raise ExecutionBlocked("conflicting permissions for embedded delivery")
+            from .admission import _registered_assignment
+            self.chat_assignment = _registered_assignment(config, project)
         self.project = project_from_dict(project)
         self.project.validate(config['operator_uid'])
         self.registry = AuthorityRegistry(Path(config['authority_path']), owner_uid=0)
@@ -117,6 +111,8 @@ class ProjectBroker:
                     'enforcement_verified': self._verified(),
                     'enforcement_blocker': self._probe_blocker(),
                     'unresolved_executions': self.ledger.pending(self.project.key)}
+        if self.chat_assignment is not None:
+            raise ExecutionBlocked("embedded delivery does not grant worker capabilities")
         if packet == {'operation': 'probe'}:
             if self.registry.status(self.project.repo)['intent'] != 'maintenance':
                 raise ExecutionBlocked('installation probes require maintenance intent')
@@ -135,8 +131,6 @@ class ProjectBroker:
                 (self.state / 'enforcement-blocker.json').unlink(missing_ok=True)
                 atomic_json(self.state / 'enforcement.json', {'identity': machine_identity(self.config), 'result': result})
                 return result
-        if self.chat_assignment is not None:
-            raise ExecutionBlocked("embedded delivery does not grant worker capabilities")
         if packet == {'operation':'qualify_capabilities'}:
             from .capability_probe import qualify_capabilities
             return qualify_capabilities(self)

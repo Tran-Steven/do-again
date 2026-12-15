@@ -22,6 +22,14 @@ The sealed table must bind each canonical checkout, full project key, socket pre
 
 The broker checks active intent and production enforcement, consumes each turn at most once in SQLite and holds the pause lock through a short connection. The client rechecks the live connection and remaining time immediately before writing the key-down frame. A lost reply or expired connection leaves the spent permit intact. A zero balance prevents a new draft while still allowing the original receipt to settle. The maximum assignment is 64 permissions over ten hours. These are upper bounds for a separately approved project. The single-read fixture retains its one-gesture limit.
 
+### Offline comparison for a proposed fourth project
+
+[compare_embedded_upgrade](../src/do_again/supervisor/admission.py) compares externally supplied records only. It takes the previous config and manifest bytes, an independent manifest digest, the proposed config, the inactive embedded preflight, and per-project [recovery broker status](https://github.com/Tran-Steven/do-again/blob/00b4cf9beafa4c19ac6232a293bf5e41fb64a723/src/do_again/supervisor/macos_server.py) and [upgrade assessments](../src/do_again/service/rollout.py) keyed by full project identity. It checks the original three rows in order, including their permissions, and permits only a source revision change and one appended delivery role in the comparison. A prior scoped controller grant, active service, unsettled outbox, in-flight effect or quarantined publication blocks it.
+
+The result fingerprints the supplied inputs and always reports installation and activation as false. It cannot verify ownership, completeness, freshness, actual host collisions or a live registry. Epoch 2 models only a fresh registration entering maintenance at epoch 1 followed by its first activation. A prior registration needs separate reconciliation.
+
+Installation remains blocked. The ordinary installer accepts two projects. The [native probe](../src/do_again/supervisor/macos_probe.py) requires Git execution and a synthetic promotion under the closed production gate. The delivery proposal has no Git executable. Changing the sealed gate also changes the manifest bound to the enforcement proof. A future maintenance upgrade needs independent, credential-free delivery qualification and a separately approved activation bound to the installed identity. Preserve every original account, journal and pending effect.
+
 ## Prepare and install
 
 Use a clean, committed and CI-validated source checkout. Preparation requires no administrator access:
