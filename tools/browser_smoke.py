@@ -103,7 +103,8 @@ def wait_title(cdp_module, target, expected: str, timeout: float = 15.0) -> None
     )
 
 
-def verify_receipt_turn(fixture, route: dict) -> None:
+def verify_receipt_turn(fixture, route: dict, first: str) -> None:
+    from do_again.browser.observations import review_tail
     from do_again.browser import cdp
     from do_again.browser.notifications import challenge
     from do_again.browser.runtime import send_message
@@ -116,7 +117,18 @@ def verify_receipt_turn(fixture, route: dict) -> None:
                  before_dispatch=lambda: reservations.append(dict(proof)), verify_reservation=True)
     if len(reservations) != 1 or stable_turn(fixture, fixture.url, reservations[0], prompt, expected) is None:
         raise RuntimeError("bound receipt acknowledgment missing")
+    def sha(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+    turns = [("msg-0", "msg-1", sha(first), sha("DO_AGAIN_BROWSER_OK")),
+             ("msg-2", "msg-3", sha(prompt), sha(expected))]
+    if not review_tail(fixture, turns):
+        raise RuntimeError("two exact review exchanges were not observed")
+    cdp.evaluate(fixture, "document.querySelector('#messages').children[1].lastChild.textContent += ' changed'")
+    if review_tail(fixture, turns) or not review_tail(fixture, turns[1:]):
+        raise RuntimeError("an altered early answer was accepted or an unaffected pair was lost")
     cdp.evaluate(fixture, "document.querySelector('#messages').lastElementChild.previousElementSibling.lastChild.textContent += ' suffix'")
+    if review_tail(fixture, turns[1:]):
+        raise RuntimeError("an edited prompt was accepted")
     if stable_turn(fixture, fixture.url, reservations[0], prompt, expected) is not None:
         raise RuntimeError("altered receipt suffix was accepted")
 
@@ -301,7 +313,7 @@ def run_smoke() -> int:
                     raise RuntimeError(f"{variant} visible receipt text was not detected")
                 if _page_contains(fixture, "request_id=not-posted state="):
                     raise RuntimeError(f"{variant} reported an unposted receipt")
-                verify_receipt_turn(fixture, route)
+                verify_receipt_turn(fixture, route, prompt)
                 cdp.evaluate(fixture, "addMessage('user', 'another turn'); addMessage('assistant', 'unrelated')")
                 try:
                     _answer_state(fixture, prompt, 1)

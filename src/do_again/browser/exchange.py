@@ -17,6 +17,7 @@ from . import runtime
 from .dispatch import chat_id, check_destination, reply_turn, valid_turn_id, verified_chat_route, verified_dispatch
 from .errors import BrowserError, BrowserSubmissionUncertain
 from .handoff import CHATGPT_URL, PROMPT_LIMIT
+from .observations import review_tail
 from .storage import utc_now
 
 
@@ -353,7 +354,7 @@ class Review:
                 or any(_record(root / name) is not None for name in (
                     "review.owner", "pending.json", identity["run"] + ".unresolved"))):
             raise BrowserSubmissionUncertain("review is missing or unresolved")
-        return self._history(root, identity, render)
+        return self._history(root, identity, render, completed=True)
 
     def advance(self, root: Path, target, *, guard: Callable[[], bool], render, interpret, fence=None) -> dict:
         """One observation or submission per call. Only the project can interpret a decision."""
@@ -410,10 +411,10 @@ class Review:
         registered = _record(header)
         if registered.get("contract") != contract:
             raise BrowserSubmissionUncertain("changed review cannot reset a previous allowance")
-        prior = self._history(root, identity)
+        prior = self._history(root, identity, render)
         if isinstance(prior, dict):
             return prior
-        history, spent, parent = prior
+        history, spent, parent, tail, previous = prior
         index = len(history) + 1
         key = f"review:{run}:{index}"
         path = root / f"{run}.{index}.decision"
@@ -441,9 +442,9 @@ class Review:
         receipt = _accepted_receipt(receipt_path)
         if receipt is None:
             try:
-                previous = None
-                if history and _record(root / "pending.json") is None:
-                    previous = self._previous(root, key, index, target, render(tuple(history[:-1])))
+                check_destination(self.destination, target.url)
+                if tail and _record(root / "pending.json") is None and not review_tail(target, tail):
+                    raise BrowserSubmissionUncertain("the reviewed Chat history is no longer current")
                 deliver(root, target, prompt, predecessor=previous, fence=fence, **options)
             except BrowserSubmissionUncertain:
                 pending = _record(root / "pending.json")
@@ -474,46 +475,32 @@ class Review:
                      accepted_at=receipt["accepted_at"])
         _admit(owner_current)
         _reserve(path, event)
-        self._check_event(root, key, event, parent, index, spent, prompt)
+        self._check_event(root, key, event, parent, index, spent, prompt, previous)
         return self._result(event, spent + size)
 
-    def _history(self, root, identity, render=None):
+    def _history(self, root, identity, render, *, completed=False):
         run = identity["run"]
         history, spent, parent = [], 0, identity["contract"]
+        tail, previous = [], None
         for index in range(1, self.turns + 1):
             event = _record(root / f"{run}.{index}.decision")
             if event is None:
-                if render is not None:
+                if completed:
                     raise BrowserSubmissionUncertain("review has no terminal decision")
-                return history, spent, parent
-            prompt = None if render is None else render(tuple(history))
-            if render is not None and not isinstance(prompt, str):
+                return history, spent, parent, tail, previous
+            prompt = render(tuple(history))
+            if not isinstance(prompt, str):
                 raise BrowserSubmissionUncertain("missing approved prompt projection")
-            self._check_event(root, f"review:{run}:{index}", event, parent, index, spent, prompt)
+            key = f"review:{run}:{index}"
+            previous, turn = self._check_event(root, key, event, parent, index, spent, prompt, previous)
+            tail.append(turn)
             spent += event["prompt_bytes"]
             if event["decision"]["action"] != "continue" or index == self.turns:
                 return self._result(event, spent)
             history.append(event["decision"])
             parent = request_fingerprint(event)
 
-    @staticmethod
-    def _previous(root, key, index, target=None, prompt=None):
-        path = _receipt(root, f"{key.rsplit(':', 1)[0]}:{index-1}")
-        saved, proof = _accepted_receipt(path), _record(path.with_suffix(".reply"))
-        if not saved or not proof or proof.get("receipt_sha256") != request_fingerprint(saved):
-            raise BrowserSubmissionUncertain("review predecessor is missing")
-        dispatch = saved["dispatch"]
-        if target is not None:
-            observed = stable_reply(target, saved["chat_url"], dispatch, prompt)
-            if (observed is None or observed.user_id != saved["user_id"]
-                    or observed.assistant_id != proof["assistant_id"]
-                    or hashlib.sha256(observed.text.encode()).hexdigest() != proof["reply_sha256"]):
-                raise BrowserSubmissionUncertain("the last reviewed answer is no longer current")
-        return dict(prior_user_turns=dispatch["prior_user_turns"] + 1, prior_user_id=saved["user_id"],
-                    prior_assistant_turns=dispatch["prior_assistant_turns"] + 1,
-                    prior_assistant_id=proof["assistant_id"])
-
-    def _check_event(self, root, key, event, parent, index, spent, prompt):
+    def _check_event(self, root, key, event, parent, index, spent, prompt, previous):
         receipt = _accepted_receipt(_receipt(root, key))
         proof = _record(_receipt(root, key).with_suffix(".reply"))
         if (event.get("parent") != parent or type(event.get("index")) is not int or event["index"] != index
@@ -534,14 +521,15 @@ class Review:
                 or proof.get("receipt_sha256") != event["receipt_sha256"]
                 or proof.get("reply_sha256") != event.get("reply_sha256")):
             raise BrowserSubmissionUncertain("review history is incomplete or inconsistent")
-        expected = dict(receipt["request"])
-        if prompt is not None:
-            raw = prompt.encode()
-            expected.update(prompt_bytes=len(raw), prompt_sha256=hashlib.sha256(raw).hexdigest())
+        raw = prompt.encode()
+        expected = dict(receipt["request"], prompt_bytes=len(raw), prompt_sha256=hashlib.sha256(raw).hexdigest())
         _accepted(receipt, expected)
-        if index > 1 and any(receipt["dispatch"].get(k) != v
-                             for k, v in self._previous(root, key, index).items()):
+        dispatch = receipt["dispatch"]
+        if previous and any(dispatch.get(k) != v for k, v in previous.items()):
             raise BrowserSubmissionUncertain("successive review turns are unrelated")
+        turn = (receipt["user_id"], proof["assistant_id"], expected["prompt_sha256"], proof["reply_sha256"])
+        return dict(prior_user_turns=dispatch["prior_user_turns"] + 1, prior_user_id=turn[0],
+                    prior_assistant_turns=dispatch["prior_assistant_turns"] + 1, prior_assistant_id=turn[1]), turn
 
     def _result(self, event, spent):
         index, action = event["index"], event["decision"]["action"]

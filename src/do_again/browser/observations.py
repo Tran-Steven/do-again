@@ -131,6 +131,32 @@ return {url:location.href, surfaces, controls, users:users.length, accepted,
     return state
 
 
+def review_tail(target, turns) -> bool:
+    """Compare only the exact contiguous turns. No page text leaves the tab."""
+    if not 0 < len(turns) <= 12:
+        raise BrowserError("invalid review length")
+    expression = ("(async () => {" + _CONTROLS_JS + "const expected = " + json.dumps(target.url)
+                  + ";const turns = " + json.dumps(turns) + ";" + r"""
+if (busy || location.href !== expected) return false;
+const nodes = messageNodes().slice(-2 * turns.length);
+const digest = async text => {
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length > 65536) return null;
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(hash, b => b.toString(16).padStart(2, '0')).join('');
+};
+for (const [idx, [user, assistant, promptHash, replyHash]] of turns.entries()) {
+  const q = nodes[idx*2], a = nodes[idx*2+1];
+  if (roles.get(q) !== 'user' || roles.get(a) !== 'assistant' ||
+      turnId(q) !== user || turnId(a) !== assistant) return false;
+  const reply = (a.innerText || a.textContent || '').trim().replace(/^ChatGPT said:[\r\n]+/, '').trim();
+  if (await digest(userText(q)) !== promptHash || await digest(reply) !== replyHash) return false;
+}
+return true;
+})()""")
+    return cdp.evaluate(target, expression, timeout=5) is True
+
+
 def _page_contains(target: cdp.Target, text: str) -> bool:
     needle = json.dumps(text)
     expected_url = json.dumps(target.url)

@@ -30,6 +30,13 @@ class ProjectExchangeTests(unittest.TestCase):
                              busy=False, surfaces=["Chat"], controls=["GPT-6.2 High"], latest="check case B")
         self.ui.answers.side_effect = None
         self.ui.answers.return_value = self.response
+        self.observed = self.enterContext(patch.object(exchange, "review_tail", side_effect=self.matches))
+
+    def matches(self, target, turns):
+        live = self.ui.answers.return_value
+        def sha(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+        return turns == [(live["user_id"], live["assistant_id"], sha(self.ui.messages[0]), sha(live["latest"]))]
 
     def deliver(self, **changes):
         return exchange.deliver(self.root, self.ui.target, self.prompt, **(self.options | changes))
@@ -241,6 +248,20 @@ class ProjectExchangeTests(unittest.TestCase):
                     self.step(review)
         self.ui.enter.assert_called_once()
         self.assertFalse(self.ui.draft)
+
+    def test_third_inspection_rechecks_both_prior_pairs_and_rejects_a_truncated_thread(self):
+        review = self.review(turns=3)
+        for state in ("submitted", "ready", "submitted"):
+            self.assertEqual(self.step(review)["state"], state)
+        self.ui.answers.return_value = self.response | dict(users=6, count=6, user_id="question-6",
+                                                           previous_user_id="question-5", assistant_id="reply-6")
+        self.assertEqual(self.step(review)["state"], "ready")
+        with self.assertRaisesRegex(BrowserSubmissionUncertain, "no longer current"):
+            self.step(review)
+        turns = self.observed.call_args.args[-1]
+        self.assertEqual([row[:2] for row in turns], [("question-5", "reply-5"), ("question-6", "reply-6")])
+        self.assertEqual(self.ui.enter.call_count, 2)
+        self.assertEqual(self.ui.draft, "")
 
     def test_loss_of_acceptance_or_active_file_cannot_open_another_submission(self):
         self.deliver()
