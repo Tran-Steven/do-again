@@ -795,7 +795,10 @@ def send_message(
             if dispatch_fence is not None and (not callable(active) or active() is not True):
                 raise BrowserError("embedded admission expired before dispatch")
             dispatch_started = True
-            cdp.press_enter(target)
+            if dispatch_fence is None:
+                cdp.press_enter(target)
+            else:
+                cdp.press_enter(target, permit=active)
         for _ in range(20):
             time.sleep(0.1)
             sent = _composer_state(target, text)

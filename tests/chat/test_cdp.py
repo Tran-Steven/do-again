@@ -93,6 +93,25 @@ class WebSocketTests(unittest.TestCase):
             call.return_value = {"success": True}
             self.assertTrue(cdp.close_target(9223, "first"))
 
+    def test_embedded_keydown_rechecks_permit_after_socket_handshake(self):
+        from do_again.supervisor.admission import DispatchWindow
+        target = cdp.Target("tab", "about:blank", "", "ws://127.0.0.1:9223/devtools/page/tab")
+        for expired, connected in ((True, True), (False, False)):
+            with self.subTest(expired=expired), patch.object(cdp.time, "time", return_value=100), patch.object(
+                    cdp.time, "monotonic", return_value=10) as monotonic, patch.object(
+                    cdp.socket, "create_connection") as connect:
+                live = Mock(return_value=True)
+                window = DispatchWindow(12, 100, 120, live)
+                def delay(*args):
+                    live.return_value = connected
+                    monotonic.return_value = 12.5 if expired else 10.5
+                with patch.object(cdp.WebSocket, "_handshake", side_effect=delay):
+                    with self.assertRaisesRegex(cdp.CdpError, "expired"):
+                        cdp.press_enter(target, permit=window)
+                connect.assert_called_once_with(("127.0.0.1", 9223), timeout=2)
+                connect.return_value.sendall.assert_not_called()
+                connect.return_value.close.assert_called_once()
+
     def test_event_stream_cannot_extend_call_deadline(self):
         ws = Mock()
         ws.recv_text.return_value = json.dumps({"method": "event"})

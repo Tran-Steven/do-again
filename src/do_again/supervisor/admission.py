@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Callable
 import re
 import sys
 import time
@@ -94,18 +96,34 @@ def require_embedded(repo: Path, grant: dict) -> tuple:
     return grant["route"], grant["goal_revision"], grant["epoch"], request_fingerprint(grant)
 
 
+@dataclass(frozen=True)
+class DispatchWindow:
+    deadline: float
+    issued: float
+    expires: int
+    connected: Callable[[], bool]
+
+    def remaining(self):
+        if not self.connected():
+            return 0.0
+        now = time.time()
+        return min(self.deadline - time.monotonic(), self.expires - now, self.issued + 4 - now) if now >= self.issued else 0.0
+
+    def __call__(self):
+        return self.remaining() > 0
+
+
 @contextmanager
 def reserve_embedded(repo: Path, assignment: str, request: dict, proof: dict):
     """Cross the operator pause boundary exactly once for an already journaled local turn."""
     packet = dict(operation="reserve_chat", assignment=assignment, turn=request_fingerprint(request["key"]),
                   evidence=request_fingerprint([request, proof]))
-    start = time.time()
+    deadline, start = time.monotonic() + 4, time.time()
     with project_channel(repo, packet, timeout=4, watch=True) as (result, connected):
-        def active():
-            now = time.time()
-            return 0 <= now - start < 4 and now < result["expires"] and connected()
         if (not isinstance(result, dict) or set(result) != {"permit", "expires"}
-                or result["permit"] != request_fingerprint(packet) or type(result["expires"]) is not int
-                or not active()):
+                or result["permit"] != request_fingerprint(packet) or type(result["expires"]) is not int):
             raise OperatorError("embedded admission is unconfirmed or expired")
+        active = DispatchWindow(deadline, start, result["expires"], connected)
+        if not active():
+            raise OperatorError("embedded admission expired")
         yield active

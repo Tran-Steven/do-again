@@ -201,7 +201,7 @@ class WebSocket:
         del self._buffer[:length]
         return data
 
-    def send_text(self, text: str) -> None:
+    def send_text(self, text: str, *, permit=None) -> None:
         payload = text.encode("utf-8")
         mask = os.urandom(4)
         length = len(payload)
@@ -216,6 +216,8 @@ class WebSocket:
             frame.extend(struct.pack("!Q", length))
         frame.extend(mask)
         frame.extend(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+        if permit is not None:
+            self.sock.settimeout(_write_window(permit, self.deadline - time.monotonic()))
         self.sock.sendall(frame)
 
     def recv_text(self) -> str:
@@ -265,7 +267,17 @@ class WebSocket:
         self.sock.sendall(frame)
 
 
-def call(url: str, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
+def _write_window(permit, timeout):
+    remaining = min(permit.remaining(), timeout)
+    if not 0 < remaining <= 4:
+        raise CdpError("embedded admission expired before key dispatch")
+    return remaining
+
+
+def call(url: str, method: str, params: dict[str, Any] | None = None, *,
+         timeout: float = 30.0, permit=None) -> dict[str, Any]:
+    if permit is not None:
+        timeout = _write_window(permit, timeout)
     deadline = time.monotonic() + timeout
     try:
         ws = WebSocket(url, timeout=timeout)
@@ -274,15 +286,7 @@ def call(url: str, method: str, params: dict[str, Any] | None = None, *, timeout
     try:
         ws.deadline = deadline
         message_id = int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF
-        ws.send_text(
-            json.dumps(
-                {
-                    "id": message_id,
-                    "method": method,
-                    "params": params or {},
-                }
-            )
-        )
+        ws.send_text(json.dumps({"id": message_id, "method": method, "params": params or {}}), permit=permit)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -387,8 +391,8 @@ def insert_text(target: Target, text: str) -> None:
     target_call(target, "Input.insertText", {"text": text}, timeout=30.0)
 
 
-def press_enter(target: Target) -> None:
+def press_enter(target: Target, *, permit=None) -> None:
     for event in ("keyDown", "keyUp"):
-        target_call(target, "Input.dispatchKeyEvent",
-                    dict(type=event, key="Enter", code="Enter", windowsVirtualKeyCode=13, nativeVirtualKeyCode=13),
-                    timeout=10.0)
+        call(target.websocket_url, "Input.dispatchKeyEvent",
+             dict(type=event, key="Enter", code="Enter", windowsVirtualKeyCode=13, nativeVirtualKeyCode=13),
+             timeout=10.0 if permit is None else 4.0, permit=permit if event == "keyDown" else None)

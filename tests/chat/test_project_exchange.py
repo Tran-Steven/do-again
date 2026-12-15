@@ -125,13 +125,13 @@ class ProjectExchangeTests(unittest.TestCase):
         def recover():
             return exchange.reopen(self.root, 9223, self.ui.url, project="test", revision="round-1",
                                    guard=self.guard)
-        with patch.object(runtime.cdp, "targets", return_value=[]) as tabs, patch.object(
-                runtime.cdp, "create_target", side_effect=TimeoutError("lost")) as create:
+        self.ui.find.return_value = None
+        with patch.object(runtime.cdp, "create_target", side_effect=TimeoutError("lost")) as create:
             with self.assertRaises(TimeoutError):
                 recover()
             with self.assertRaisesRegex(BrowserError, "previous target"):
                 recover()
-            tabs.return_value = [self.ui.target]
+            self.ui.find.return_value = self.ui.target
             self.assertIs(recover(), self.ui.target)
             create.assert_called_once_with(9223, self.ui.url, background=True)
 
