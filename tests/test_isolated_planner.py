@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from receipt_fixture import offline_pass
+
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain
 from do_again.core.schema import OperatorError
@@ -236,7 +238,7 @@ class IsolatedPlannerTests(unittest.TestCase):
              patch("do_again.browser.runtime.send_message",
                    side_effect=fake_send) as send, \
              patch("do_again.service.isolated_cycle._docker_test",
-                   return_value=True) as tested:
+                   side_effect=offline_pass) as tested:
             plan = plan_isolated_request(**task)
             agent = create_isolated_worker(
                 repo=self.repo, control_worktree=control, state_dir=self.state,

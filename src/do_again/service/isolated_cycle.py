@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tarfile
 import tempfile
+import threading
+import time
 
 from ..core.schema import OperatorError, atomic_json
 
@@ -35,12 +36,42 @@ TEST_COMMANDS = {
 }
 
 
-def _git(cwd: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+def _limited_output(argv: list[str], *, limit: int, timeout: int, env=None) -> subprocess.CompletedProcess:
+    expired = threading.Event()
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT if env is None else subprocess.DEVNULL, env=env) as proc:
+        def stop():
+            expired.set()
+            proc.kill()
+
+        timer = threading.Timer(timeout, stop)
+        timer.start()
+        try:
+            data = io.BytesIO()
+            while block := proc.stdout.read1(65536):
+                if data.tell() + len(block) > limit:
+                    proc.kill()
+                    raise OperatorError("isolated process exceeded its output limit")
+                data.write(block)
+            code = proc.wait()
+            if expired.is_set():
+                raise OperatorError("isolated process exceeded its time limit")
+            return subprocess.CompletedProcess(argv, code, data.getvalue(), b"")
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            timer.join()
+
+
+def _git(cwd: Path, *args: str, stdin: bytes | None = None, limit: int | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-               GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
-    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null",
-                             "-c", "commit.gpgsign=false", "-C", str(cwd), *args],
-                            input=stdin, capture_output=True, timeout=90, env=env)
+               GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+    argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-C", str(cwd), *args]
+    if limit is not None:
+        result = _limited_output(argv, limit=limit, timeout=90, env=env)
+    else:
+        result = subprocess.run(argv, input=stdin, capture_output=True, timeout=90, env=env)
     if result.returncode:
         raise OperatorError("isolated Git operation failed: " + args[0])
     return result
@@ -58,9 +89,7 @@ def _path(value: str) -> PurePosixPath:
 
 
 def _export(repo: Path, workspace: Path, sha: str) -> set[str]:
-    archive = _git(repo, "archive", "--format=tar", sha).stdout
-    if len(archive) > 100_000_000:
-        raise OperatorError("source snapshot exceeds 100 MB")
+    archive = _git(repo, "archive", "--format=tar", sha, limit=100_000_000).stdout
     tracked = set()
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
         for member in tar:
@@ -90,19 +119,109 @@ def _export(repo: Path, workspace: Path, sha: str) -> set[str]:
     return tracked
 
 
-def _docker_test(workspace: Path, image: str, argv: list[str]) -> bool:
+def _python_counts(lines: list[str]) -> tuple[int, int, int] | None:
+    summaries = [item for item in lines if item.startswith("Ran ")]
+    if len(summaries) != 1 or not lines or len(lines) < 2 or lines[-2] != summaries[0]:
+        return None
+    ran = re.fullmatch(r"Ran (\d{1,8}) tests? in [\d.]+s", lines[-2])
+    end = re.fullmatch(r"OK(?: \(([^()]*)\))?", lines[-1])
+    if not ran or not end:
+        return None
+    excluded = {}
+    if end[1]:
+        for field in end[1].split(", "):
+            row = re.fullmatch(r"(skipped|expected failures)=(\d{1,8})", field)
+            if not row or row[1] in excluded:
+                return None
+            excluded[row[1]] = int(row[2])
+    return int(ran[1]) - sum(excluded.values()), excluded.get("skipped", 0), excluded.get("expected failures", 0)
+
+
+def _summary_counts(lines: list[str], suite: str) -> tuple[int, int, int] | None:
+    if suite == "python":
+        return _python_counts(lines)
+    if suite == "bun":
+        values = {}
+        for line in lines:
+            row = re.fullmatch(r"(\d{1,8}) (pass|fail|skip|todo)", line)
+            if row:
+                if row[2] in values:
+                    return None
+                values[row[2]] = int(row[1])
+        if values.get("fail") != 0:
+            return None
+        return values.get("pass", 0), values.get("skip", 0) + values.get("todo", 0), 0
+    if suite == "pytest":
+        rows = [line.strip("= ") for line in lines
+                if re.match(r"^\d+ \w+.* in [0-9.]+s", line.strip("= "))]
+        if len(rows) != 1 or not re.fullmatch(r".+ in [0-9.]+s(?: \([0-9:]+\))?", rows[0]):
+            return None
+        stats = rows[0].rsplit(" in ", 1)[0]
+        total = None
+    else:
+        rows = [line for line in lines if re.match(r"^Tests(?:\s|:)", line)]
+        if len(rows) != 1:
+            return None
+        npm = re.fullmatch(r"Tests:?\s+(.+?)(?:\s+\((\d{1,8})\)|,\s*(\d{1,8}) total)", rows[0])
+        if not npm:
+            return None
+        stats, total = npm[1], int(npm[2] or npm[3])
+    counts = {}
+    for item in re.split(r"\s*[,|]\s*", stats):
+        row = re.fullmatch(r"(\d{1,8}) (passed|skipped|todo|xfailed|warnings?)", item)
+        if not row or row[2] in counts:
+            return None
+        counts[row[2]] = int(row[1])
+    passed = counts.get("passed", 0)
+    skipped = counts.get("skipped", 0) + counts.get("todo", 0)
+    expected = counts.get("xfailed", 0)
+    if total is not None and passed + skipped + expected != total:
+        return None
+    return passed, skipped, expected
+
+
+def _test_report(argv: list[str], output: bytes, elapsed_ms: int) -> dict | None:
+    suite = next((name for name, cmd in FIXED_TEST_SUITES.items() if tuple(argv) == cmd), "python")
+    text = re.sub(r"\033\[[0-9;]*m", "", output.decode("utf-8", "replace"))
+    if re.search(r"(?im)^\s*(?:FAILED\b|FAIL\b|no tests (?:found|ran)\b)|\b[1-9]\d* (?:fail(?:ed)?|errors?)\b", text):
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    counts = _summary_counts(lines, suite)
+    if not counts or counts[0] <= 0:
+        return None
+    return {
+        "suite": suite, "passed": counts[0], "skipped": counts[1],
+        "expected_failures": counts[2], "elapsed_ms": elapsed_ms,
+        "output_bytes": len(output), "output_sha256": hashlib.sha256(output).hexdigest(),
+    }
+
+def _container_result(cmd: list[str]) -> subprocess.CompletedProcess:
+    with tempfile.TemporaryDirectory(prefix="do-again-test-") as root:
+        cid = Path(root) / "id"
+        try:
+            return _limited_output([*cmd[:2], "--cidfile=" + str(cid), *cmd[2:]],
+                                   limit=1_048_576, timeout=240)
+        except (OSError, OperatorError) as exc:
+            if cid.is_file() and re.fullmatch(r"[a-f0-9]{64}", value := cid.read_text().strip()):
+                subprocess.run(["docker", "rm", "--force", value], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=15)
+            raise OperatorError("bounded offline container test unavailable") from exc
+
+
+def _docker_test(workspace: Path, image: str, argv: list[str]) -> dict | None:
     if not IMAGE_RE.fullmatch(image):
         raise OperatorError("test image must be pinned by immutable SHA-256 digest")
-    if not isinstance(argv, list) or tuple(argv) not in TEST_COMMANDS:
+    if (not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv)
+            or tuple(argv) not in TEST_COMMANDS):
         raise OperatorError("test command is not an admitted fixed test runner")
     # Never pull automatically: image preparation is an explicit user action.
     inspect = subprocess.run(["docker", "image", "inspect", image],
-                             capture_output=True, timeout=15)
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
     if inspect.returncode:
         raise OperatorError("pinned offline test image is not installed")
     cmd = [
         "docker", "run", "--rm", "--pull=never", "--network=none",
-        "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--read-only", "--log-driver=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
         "--pids-limit=128", "--memory=2g", "--cpus=2",
         "--user=65534:65534",
         "--tmpfs=/tmp:rw,nosuid,nodev,size=64m,mode=1777",
@@ -113,22 +232,11 @@ def _docker_test(workspace: Path, image: str, argv: list[str]) -> bool:
         "--mount=type=bind,source=" + str(workspace) + ",target=/workspace,readonly",
         "--workdir=/workspace", image, *argv,
     ]
-    try:
-        result = subprocess.run(cmd, capture_output=True, timeout=240)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise OperatorError("bounded offline container test unavailable") from exc
-    if result.returncode != 0:
-        return False
-    # unittest exits zero even when it discovers zero tests. Such a run must
-    # never be counted as a successful verified coding cycle.
-    report = (result.stdout + result.stderr).decode("utf-8", "replace")
-    if argv[0] in {"python", "python3"} and "unittest" in argv:
-        return bool(re.search(r"Ran [1-9][0-9]* tests?\b", report))
-    if tuple(argv) == FIXED_TEST_SUITES["pytest"]:
-        return bool(re.search(r"\b[1-9][0-9]* passed\b", report))
-    if tuple(argv) == FIXED_TEST_SUITES["bun"]:
-        return bool(re.search(r"(?m)^\s*[1-9][0-9]* pass(?:ed)?\b", report))
-    return True
+    started = time.monotonic_ns()
+    result = _container_result(cmd)
+    if result.returncode:
+        return None
+    return _test_report(argv, result.stdout, (time.monotonic_ns() - started) // 1_000_000)
 
 
 def run_isolated_cycle(repo: Path, manifest: dict, *, image: str, output_dir: Path) -> dict:
@@ -181,8 +289,8 @@ def run_isolated_cycle(repo: Path, manifest: dict, *, image: str, output_dir: Pa
              "user.email=do-again@invalid.example", "commit", "-qm", "isolated baseline")
         for name, content in planned.items():
             (snapshot / name).write_bytes(content)
-        passed = _docker_test(snapshot, image, manifest["test_command"])
-        if not passed:
+        report = _docker_test(snapshot, image, manifest["test_command"])
+        if not report:
             raise OperatorError("isolated coding test failed; no patch commit or receipt")
         for name, content in planned.items():
             if (snapshot / name).read_bytes() != content:
@@ -194,7 +302,7 @@ def run_isolated_cycle(repo: Path, manifest: dict, *, image: str, output_dir: Pa
         _git(snapshot, "-c", "user.name=Do Again Fixture", "-c",
              "user.email=do-again@invalid.example", "commit", "-qm", "validated isolated change")
         commit = _git(snapshot, "rev-parse", "HEAD").stdout.decode().strip()
-        patch = _git(snapshot, "format-patch", "-1", "--stdout").stdout
+        patch = _git(snapshot, "format-patch", "-1", "--stdout", limit=800_000).stdout
         if len(patch) > 800_000:
             raise OperatorError("candidate patch exceeds output bound")
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -208,6 +316,7 @@ def run_isolated_cycle(repo: Path, manifest: dict, *, image: str, output_dir: Pa
             "state": "verified_isolated_patch", "source_head": manifest["expected_head"],
             "candidate_commit": commit, "patch_sha256": hashlib.sha256(patch).hexdigest(),
             "patch_file": patch_path.name, "tested_offline": True,
+            "test_report": report, "image_sha256": image.rsplit(":", 1)[-1],
             "files": sorted(planned), "production_deployed": False,
             "automatic_merge": False, "chatgpt_planning_verified": False,
         }

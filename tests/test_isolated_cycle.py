@@ -2,13 +2,16 @@
 import hashlib
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from receipt_fixture import offline_pass
+
 from do_again.core.schema import OperatorError
-from do_again.service.isolated_cycle import FIXED_TEST_SUITES, run_isolated_cycle, _docker_test
+from do_again.service.isolated_cycle import FIXED_TEST_SUITES, run_isolated_cycle, _docker_test, _limited_output
 
 
 class IsolatedCycleTests(unittest.TestCase):
@@ -44,11 +47,13 @@ class IsolatedCycleTests(unittest.TestCase):
         self.image = "python@sha256:" + "a" * 64
 
     def test_patch_commit_receipt_is_isolated_from_live_repo(self):
-        with patch("do_again.service.isolated_cycle._docker_test", return_value=True) as test:
+        with patch("do_again.service.isolated_cycle._docker_test", side_effect=offline_pass) as test:
             result = run_isolated_cycle(
                 self.repo, self.manifest, image=self.image, output_dir=self.output)
         test.assert_called_once()
         self.assertEqual(result["state"], "verified_isolated_patch")
+        self.assertEqual(result["test_report"]["passed"], 1)
+        self.assertEqual(result["image_sha256"], "a" * 64)
         self.assertFalse(result["production_deployed"])
         self.assertFalse(result["automatic_merge"])
         self.assertFalse(result["chatgpt_planning_verified"])
@@ -96,53 +101,70 @@ class IsolatedCycleTests(unittest.TestCase):
                                    output_dir=self.repo / "output")
         test.assert_not_called()
 
-    def test_container_is_offline_nonroot_and_image_pinned(self):
-        image = self.image
-        calls = []
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, b"", b"Ran 1 test in 0.001s\\nOK")
+    def _offline(self, suite, report, code=0):
+        command = list(FIXED_TEST_SUITES[suite])
+        run = subprocess.CompletedProcess([], code, report, b"")
         with patch("do_again.service.isolated_cycle.subprocess.run",
-                   side_effect=fake_run):
-            self.assertTrue(_docker_test(self.repo, image,
-                ["python", "-m", "unittest", "discover"]))
-        command = calls[-1]
-        for required in ("--network=none", "--read-only", "--cap-drop=ALL",
-                         "--security-opt=no-new-privileges", "--user=65534:65534"):
-            self.assertIn(required, command)
-        self.assertTrue(any("readonly" in part for part in command))
-        self.assertIn("--pull=never", command)
-        self.assertIn(image, command)
+                   return_value=subprocess.CompletedProcess([], 0)), \
+             patch("do_again.service.isolated_cycle._limited_output", return_value=run) as execute:
+            observed = _docker_test(self.repo, self.image, command)
+        args = execute.call_args
+        self.assertEqual(args.kwargs, {"limit": 1_048_576, "timeout": 240})
+        runner = args.args[0]
+        for flag in ("--network=none", "--read-only", "--pull=never", "--log-driver=none",
+                     "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534"):
+            self.assertIn(flag, runner)
+        self.assertTrue(any("readonly" in part for part in runner))
+        self.assertIn(self.image, runner)
+        self.assertEqual(runner[-len(command):], command)
+        return observed
 
-    def test_bun_and_pytest_require_positive_execution_receipts(self):
-        cases = (
-            ("pytest", b"2 passed in 0.03s", True),
-            ("pytest", b"no tests ran in 0.03s", False),
-            ("pytest", b"0 passed in 0.03s", False),
-            ("bun", b" 3 pass\\n 0 fail\\n", True),
-            ("bun", b" 0 pass\\n 0 fail\\n", False),
-            ("bun", b"No tests found!", False),
+    def test_positive_reports_retain_counts_without_transcript(self):
+        examples = (
+            ("python", b"Ran 4 tests in 0.010s\n\nOK (skipped=1, expected failures=1)\n", 2, 1, 1),
+            ("pytest", b"2 passed, 1 skipped in 0.03s", 2, 1, 0),
+            ("bun", b" 3 pass\n 0 fail\n", 3, 0, 0),
+            ("npm", b"Tests: 1 skipped, 5 passed, 6 total", 5, 1, 0),
+            ("npm", b"\x1b[32mTests  2 passed | 1 skipped (3)\x1b[0m", 2, 1, 0),
         )
-        for suite, report, expected in cases:
+        for suite, output, passed, skipped, expected in examples:
+            with self.subTest(suite=suite, passed=passed):
+                content = b"synthetic private detail\n" + output
+                proof = self._offline(suite, content)
+                self.assertEqual(proof["suite"], suite)
+                self.assertEqual((proof["passed"], proof["skipped"], proof["expected_failures"]),
+                                 (passed, skipped, expected))
+                self.assertEqual(proof["output_sha256"], hashlib.sha256(content).hexdigest())
+                self.assertEqual(proof["output_bytes"], len(content))
+                self.assertNotIn("private detail", json.dumps(proof))
+                self.assertIsNone(self._offline(suite, content, code=1))
+
+    def test_ambiguous_empty_and_all_skipped_reports_fail_closed(self):
+        for suite, report in (
+            ("python", b"Ran 1 test in 0.0s\n\nOK (skipped=1)"),
+            ("python", b"Ran 1 test in 0.0s\n\nOK (expected failures=1)"),
+            ("python", b"Ran 5 tests in 0.0s\nOK\nRan 0 tests in 0.0s\nOK"),
+            ("python", b"Ran 1 test in 0.0s"),
+            ("pytest", b"1 failed, 3 passed in 2.0s"),
+            ("pytest", b"no tests ran in 0.03s"),
+            ("pytest", b"0 passed in 0.03s"),
+            ("pytest", b"2 passed in 0.03s\n1 skipped in 0.01s"),
+            ("bun", b" 3 pass\n 1 fail\n"),
+            ("bun", b" 0 pass\n 0 fail\n"),
+            ("bun", b"No tests found!"),
+            ("npm", b""),
+            ("npm", b"No tests found"),
+            ("npm", b"Tests 1 passed (2)"),
+            ("npm", b"Tests 2 failed | 3 passed (5)"),
+        ):
             with self.subTest(suite=suite, report=report):
-                calls = []
-                def fake_run(argv, **kwargs):
-                    calls.append(argv)
-                    return subprocess.CompletedProcess(argv, 0, report, b"")
-                with patch(
-                    "do_again.service.isolated_cycle.subprocess.run",
-                    side_effect=fake_run
-                ):
-                    self.assertEqual(
-                        _docker_test(self.repo, self.image, list(FIXED_TEST_SUITES[suite])),
-                        expected)
-                runner = calls[-1]
-                for flag in ("--network=none", "--read-only", "--pull=never",
-                             "--cap-drop=ALL", "--user=65534:65534"):
-                    self.assertIn(flag, runner)
-                self.assertEqual(
-                    runner[-len(FIXED_TEST_SUITES[suite]):],
-                    list(FIXED_TEST_SUITES[suite]))
+                self.assertIsNone(self._offline(suite, report))
+
+    def test_command_limit_rejects_oversize_instead_of_scoring_a_prefix(self):
+        command = [sys.executable, "-IB", "-c", "print('a' * 4096)"]
+        with self.assertRaisesRegex(OperatorError, "output limit"):
+            _limited_output(command, limit=4096, timeout=10)
+        self.assertEqual(len(_limited_output(command, limit=4100, timeout=10).stdout.strip()), 4096)
 
     def test_unapproved_test_runner_variants_never_start_containers(self):
         for command in (

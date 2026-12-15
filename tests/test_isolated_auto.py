@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from receipt_fixture import offline_pass
+
 from do_again.browser.errors import BrowserSubmissionUncertain
 from do_again.core.schema import OperatorError
 from do_again.service.isolated_auto import run_isolated_auto
@@ -122,7 +124,7 @@ class BoundedAutoTests(unittest.TestCase):
             "do_again.browser.runtime.send_message", side_effect=sender))
         tested = stack.enter_context(patch(
             "do_again.service.isolated_cycle._docker_test",
-            return_value=True))
+            side_effect=offline_pass))
         return sent, tested
 
     def test_interrupted_advance_recovers_the_exact_commit_then_continues(self):

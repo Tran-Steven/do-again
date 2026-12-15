@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from receipt_fixture import offline_pass
+
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain
 from do_again.core.schema import OperatorError
@@ -78,7 +80,7 @@ class IsolatedFullCycleTests(unittest.TestCase):
         sent = stack.enter_context(patch(
             "do_again.browser.runtime.send_message", side_effect=callback))
         tested = stack.enter_context(patch(
-            "do_again.service.isolated_cycle._docker_test", return_value=True))
+            "do_again.service.isolated_cycle._docker_test", side_effect=offline_pass))
         return sent, tested
 
     def reply(self, task, head, before_sha, chat, *, failure=None):

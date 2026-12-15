@@ -7,6 +7,8 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from receipt_fixture import offline_pass
+
 from do_again.core.schema import OperatorError, utc_now
 from do_again.service.isolated_sandbox import (
     advance_isolated_sandbox, create_isolated_sandbox,
@@ -88,7 +90,7 @@ class IsolatedSandboxTests(unittest.TestCase):
             Path("automation/do_again/requests") / (self.request_id + ".json"),
             request, "synthetic isolated request")
         with patch("do_again.service.isolated_cycle._docker_test",
-                   return_value=True) as tested:
+                   side_effect=offline_pass) as tested:
             self.assertEqual(self.agent.run(once=True), 0)
         tested.assert_called_once()
         receipt = self.agent.receipt_payload(self.request_id)

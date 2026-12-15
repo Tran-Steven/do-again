@@ -14,6 +14,10 @@ from do_again.service import daemon
 PIN = {"surface": "Chat", "model": "GPT-6.2", "effort": "High"}
 
 
+def offline_pass(workspace, image, argv):
+    from do_again.service.isolated_cycle import _test_report
+    return _test_report(argv, b"Ran 1 test in 0.001s\n\nOK\n", 1)
+
 def terminal(rid, state=None):
     digest = hashlib.sha256(rid.encode()).hexdigest()
     row = {"request_id": rid, "request_fingerprint": digest, "state": "succeeded"}
