@@ -327,26 +327,38 @@ class ExecutionLedger:
                        ('terminal', json.dumps(result), project, request, 'started'))
 
 
-def receive_packet(connection: socket.socket) -> dict[str, Any]:
-    connection.settimeout(10)
+def receive_packet(connection: socket.socket, *, deadline=None, limit=MAX_PACKET) -> dict[str, Any]:
+    """Read one bounded request or response. Partial reads never renew its deadline."""
+    if deadline is None:
+        deadline = time.monotonic() + 10
     data = bytearray()
-    while b'\n' not in data:
-        part = connection.recv(min(65536, MAX_PACKET + 1 - len(data)))
-        if not part:
-            raise ExecutionBlocked('incomplete broker packet')
+    while True:
+        connection.settimeout(remaining_time(deadline))
+        part = connection.recv(min(65536, limit + 1 - len(data)))
+        if not part or time.monotonic() >= deadline:
+            raise ExecutionBlocked("incomplete or late broker packet")
         data.extend(part)
-        if len(data) > MAX_PACKET:
-            raise ExecutionBlocked('broker packet exceeds limit')
-    head, tail = bytes(data).split(b'\n', 1)
-    if tail:
-        raise ExecutionBlocked('one request per authenticated connection')
+        if len(data) > limit:
+            raise ExecutionBlocked("broker packet exceeds limit")
+        end = part.find(b"\n")
+        if end != -1:
+            if end != len(part) - 1:
+                raise ExecutionBlocked("one packet per authenticated connection")
+            break
     try:
-        packet = json.loads(head, object_pairs_hook=unique_object)
+        packet = json.loads(data, object_pairs_hook=unique_object)
     except (ValueError, RecursionError) as exc:
-        raise ExecutionBlocked("ambiguous or malformed broker request") from exc
+        raise ExecutionBlocked("ambiguous or malformed broker packet") from exc
     if not isinstance(packet, dict):
-        raise ExecutionBlocked('broker request must be an object')
+        raise ExecutionBlocked("broker packet must be an object")
     return packet
+
+
+def remaining_time(deadline):
+    remaining = deadline - time.monotonic()
+    if not 0 < remaining < math.inf:
+        raise ExecutionBlocked("broker packet deadline exceeded")
+    return remaining
 
 
 def capture(spec: dict[str, Any], timeout: float, *, processes: Any = None, process: Any = None, start_guard: Any = None) -> dict[str, Any]:

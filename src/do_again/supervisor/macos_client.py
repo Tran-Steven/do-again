@@ -1,12 +1,13 @@
 from __future__ import annotations
 from contextlib import contextmanager
-import json
+import time
 import socket
 import select
 from pathlib import Path
 from .authority import project_identity
-from .macos_execution import ExecutionBlocked, MAX_PACKET, MAX_OUTPUT, SOCKET_ROOT, peer_uid
-from ..core.schema import canonical_json, unique_object
+from .macos_execution import (ExecutionBlocked, MAX_PACKET, MAX_OUTPUT, SOCKET_ROOT, peer_uid,
+                              receive_packet, remaining_time)
+from ..core.schema import canonical_json
 
 
 def broker_request(repo: Path, packet: dict, *, timeout: float | None = None) -> dict:
@@ -41,26 +42,21 @@ def _channel(path, packet, *, timeout, watch=False):
     if len(payload) > MAX_PACKET:
         raise ExecutionBlocked('request exceeds broker limit')
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(timeout if timeout is not None else
-                              600 if packet == {'operation':'qualify_capabilities'}
-                              else float(packet.get('timeout', 60)) + 30)
+        budget = timeout if timeout is not None else (
+            600 if packet == {'operation':'qualify_capabilities'} else float(packet.get('timeout', 60)) + 30)
+        deadline = time.monotonic() + budget
+        connection.settimeout(remaining_time(deadline))
         try:
             connection.connect(str(path))
             if peer_uid(connection) != 0:
                 raise ExecutionBlocked('broker peer is not root')
+            connection.settimeout(remaining_time(deadline))
             connection.sendall(payload)
-            data = bytearray()
-            while b'\n' not in data:
-                part = connection.recv(65536)
-                if not part or len(data) + len(part) > 12 * MAX_OUTPUT + 65536:
-                    raise ExecutionBlocked('invalid or incomplete broker response')
-                data.extend(part)
-            response = json.loads(bytes(data).split(b'\n', 1)[0], object_pairs_hook=unique_object)
+            response = receive_packet(connection, deadline=deadline, limit=12 * MAX_OUTPUT + 65536)
         except (OSError, ValueError) as exc:
             raise ExecutionBlocked('supervisor unavailable; execution remains blocked') from exc
-        if not isinstance(response, dict) or response.get('ok') is not True or 'result' not in response:
-            raise ExecutionBlocked(response.get('error', 'supervisor refused execution')
-                                   if isinstance(response, dict) else 'invalid supervisor response')
+        if set(response) != {"ok", "result"} or response["ok"] is not True:
+            raise ExecutionBlocked(response.get("error", "invalid supervisor response"))
         if watch:
             yield response["result"], lambda: not select.select([connection], [], [], 0)[0]
         else:

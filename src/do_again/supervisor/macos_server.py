@@ -316,81 +316,69 @@ def serve_project(config: dict, project: dict, broker: ProjectBroker) -> None:
     key = project.get("key")
     if key != broker.project.key or project_from_dict(project) != broker.project:
         raise ExecutionBlocked("broker identity changed before socket binding")
-    path = SOCKET_ROOT / f'{key[:24]}.sock'
+    _serve(config, SOCKET_ROOT / f"{key[:24]}.sock", broker=broker)
+
+
+def serve_operator(config: dict, brokers: dict) -> None:
+    _serve(config, SOCKET_ROOT / "operator.sock", operators=brokers)
+
+
+def _operator_action(brokers, packet):
+    broker = brokers.get(packet.get("project"))
+    if broker is None:
+        raise ExecutionBlocked("project is excluded or unregistered")
+    if set(packet) == {"operation", "project", "intent"} and packet["operation"] == "set_intent":
+        return broker.operator_intent(packet["intent"])
+    if set(packet) == {"operation", "project", "token"} and packet["operation"] == "set_github_token":
+        return broker.operator_github_token(packet["token"])
+    raise ExecutionBlocked("unknown operator operation")
+
+
+def _serve(config, path, *, broker=None, operators=None):
+    if (operators is None) == (broker is None):
+        raise ExecutionBlocked("one socket role is required")
     if path.exists() or path.is_symlink():
-        if path.is_symlink() or not stat.S_ISSOCK(path.lstat().st_mode) or path.lstat().st_uid != config['operator_uid']:
-            raise ExecutionBlocked('unexpected socket path; refusing replacement')
-        probe = socket.socket(socket.AF_UNIX)
-        try:
-            probe.connect(str(path))
-        except ConnectionRefusedError:
-            path.unlink()
-        else:
-            raise ExecutionBlocked('existing broker is live')
-        finally:
-            probe.close()
+        original = path.lstat()
+        if not stat.S_ISSOCK(original.st_mode) or original.st_uid != config["operator_uid"]:
+            raise ExecutionBlocked("unexpected socket path, refusing replacement")
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(2)
+            try:
+                probe.connect(str(path))
+            except ConnectionRefusedError:
+                if not os.path.samestat(original, path.lstat()):
+                    raise ExecutionBlocked("socket changed during liveness check")
+                path.unlink()
+            else:
+                raise ExecutionBlocked("existing broker is live")
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))
-        os.chown(path, config['operator_uid'], config['operator_gid'])
+        os.chown(path, config["operator_uid"], config["operator_gid"])
         os.chmod(path, 0o600)
-        listener.listen(8)
+        listener.listen(4 if operators is not None else 8)
         while True:
             connection, _ = listener.accept()
             with connection:
                 try:
                     uid = peer_uid(connection)
-                    if uid != config['operator_uid']:
-                        raise ExecutionBlocked('untrusted broker peer')
+                    if uid != config["operator_uid"]:
+                        raise ExecutionBlocked("untrusted broker peer")
                     packet = receive_packet(connection)
-                    if packet.get("operation") == "reserve_chat" and isinstance(broker, ProjectBroker):
+                    if operators is not None:
+                        result = _operator_action(operators, packet)
+                    elif packet.get("operation") == "reserve_chat" and isinstance(broker, ProjectBroker):
                         broker.chat_permit(packet, uid, connection)
                         continue
-                    result = broker.dispatch(packet, uid)
-                    response = {'ok': True, 'result': result}
+                    else:
+                        result = broker.dispatch(packet, uid)
+                    response = {"ok": True, "result": result}
                 except Exception as exc:
-                    response = {'ok': False, 'blocked': True, 'error': str(exc)}
+                    response = {"ok": False, "blocked": True, "error": str(exc)}
                 try:
-                    connection.sendall(canonical_json(response) + b'\n')
+                    connection.settimeout(10)
+                    connection.sendall(canonical_json(response) + b"\n")
                 except OSError:
-                    pass  # Durable execution ledger survives a lost client.
-
-
-def serve_operator(config: dict, brokers: dict) -> None:
-    path = SOCKET_ROOT / 'operator.sock'
-    if path.exists() or path.is_symlink():
-        if path.is_symlink() or not stat.S_ISSOCK(path.lstat().st_mode) or path.lstat().st_uid != config['operator_uid']:
-            raise ExecutionBlocked('unexpected operator socket path; refusing replacement')
-        probe = socket.socket(socket.AF_UNIX)
-        try:
-            probe.connect(str(path))
-        except ConnectionRefusedError:
-            path.unlink()
-        else:
-            raise ExecutionBlocked('existing operator broker is live')
-        finally:
-            probe.close()
-    with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind(str(path));os.chown(path,config['operator_uid'],config['operator_gid']);os.chmod(path,0o600)
-        listener.listen(4)
-        while True:
-            connection,_ = listener.accept()
-            with connection:
-                try:
-                    if peer_uid(connection) != config['operator_uid']:
-                        raise ExecutionBlocked('untrusted administrative peer')
-                    packet=receive_packet(connection)
-                    broker=brokers.get(packet['project'])
-                    if broker is None:raise ExecutionBlocked('project is excluded or unregistered')
-                    if set(packet)=={'operation','project','intent'} and packet['operation']=='set_intent':
-                        result=broker.operator_intent(packet['intent'])
-                    elif set(packet)=={'operation','project','token'} and packet['operation']=='set_github_token':
-                        result=broker.operator_github_token(packet['token'])
-                    else:raise ExecutionBlocked('unknown operator operation')
-                    response={'ok':True,'result':result}
-                except Exception as exc:
-                    response={'ok':False,'blocked':True,'error':str(exc)}
-                try:connection.sendall(canonical_json(response)+b'\n')
-                except OSError:pass
+                    pass
 
 
 def load_brokers(config: dict) -> dict[str, ProjectBroker]:

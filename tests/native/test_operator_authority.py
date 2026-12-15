@@ -9,7 +9,7 @@ import time
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from do_again.core.schema import OperatorError, request_fingerprint
 from do_again.supervisor import admission, macos_server as server
@@ -133,6 +133,35 @@ class EmbeddedAdmissionTests(unittest.TestCase):
         self.broker = server.ProjectBroker(self.config, self.project)
         self.packet = dict(operation="reserve_chat", assignment=request_fingerprint(self.grant),
                            turn="4"*64, evidence="5"*64)
+
+    def test_operator_and_project_packets_cannot_change_socket_roles(self):
+        operators = {self.project["key"]: self.broker}
+        pause = dict(operation="set_intent", project=self.project["key"], intent="paused")
+        with self.assertRaises(OperatorError):
+            self.broker.dispatch(pause, 501)
+        with self.assertRaises(OperatorError):
+            server._operator_action(operators, self.packet)
+        self.assertEqual(server._operator_action(operators, pause)["intent"], "paused")
+        with self.assertRaises(OperatorError):
+            server._serve(self.config, self.root / "unused", broker=self.broker, operators=operators)
+
+    def test_connections_share_one_deadline_and_reject_multiple_responses(self):
+        from do_again.supervisor import macos_client, macos_execution
+        connection = Mock()
+        connection.recv.side_effect = [b'{"ok":', b'true}\n']
+        with patch.object(macos_execution.time, "monotonic", side_effect=[1, 3, 4, 5]), self.assertRaises(OperatorError):
+            server.receive_packet(connection, deadline=5)
+        self.assertEqual([call.args[0] for call in connection.settimeout.call_args_list], [4, 1])
+        for data in (b'{"ok":true,"result":{}}\n{}\n', b'{"ok":true,"result":{},"other":1}\n',
+                     b'{"ok":true,"ok":false,"result":{}}\n'):
+            left, right = socket.socketpair()
+            with left, right, patch.object(macos_client.socket, "socket") as opened, patch.object(
+                    macos_client, "peer_uid", return_value=0):
+                transport = opened.return_value.__enter__.return_value
+                transport.recv = left.recv
+                right.sendall(data)
+                with self.assertRaises(OperatorError):
+                    macos_client._request(self.root / "unused.sock", {"operation": "status"}, timeout=1)
 
     def test_delivery_role_never_grants_an_executor_or_publication_credential(self):
         self.broker.operator_intent("active")
