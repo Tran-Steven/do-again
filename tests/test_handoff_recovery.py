@@ -132,6 +132,48 @@ class HandoffRecoveryTests(unittest.TestCase):
         put(5, goal="goal-beta", summary="Other work")
         self.assertNotIn("review_references", handoff()["latest_operator_progress"])
 
+    def test_only_active_work_guides_next_action_and_rejected_reviews_stay_withheld(self):
+        from do_again.core.schema import request_fingerprint
+
+        root = browser._control_worktree_for_repo(self.repo) / "automation/do_again"
+        for folder in ("requests", "receipts", "cancellations"):
+            (root / folder).mkdir(parents=True)
+        note = dict(protocol="optional-review-notice-1", origin="human_diagnostic", scope="development_only",
+                    status="unresolved", certainty="unverified", basis="recollection",
+                    case_sha256="a" * 64, revision_sha256="b" * 64)
+
+        def put(index, state, goal="goal-alpha", **fields):
+            rid = f"request-{index}"
+            request = dict(request_id=rid, issued_at_utc=f"2025-11-01T16:0{index}:00Z",
+                           continuation=dict(goal_id=goal, goal_state="in_progress", **fields))
+            (root / "requests" / (rid + ".json")).write_text(json.dumps(request))
+            if state:
+                (root / "receipts" / (rid + ".json")).write_text(json.dumps(
+                    dict(request_id=rid, request_fingerprint=request_fingerprint(request), state=state)))
+
+        def handoff():
+            return browser._checkpoint_transfer_view(
+                browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="test"))
+
+        put(1, None, "other-goal", summary="Ignore this former task")
+        put(2, "failed", "other-goal", summary="Ignore this failure")
+        put(3, "succeeded", summary="Check the synthetic result")
+        put(4, None, review_notice=note)
+        self.assertEqual(handoff()["objective"], "Check the synthetic result")
+        put(5, "blocked", review_notice=dict(note, revision_sha256="c" * 64))
+        put(6, "succeeded", summary="Inspect the matching receipt")
+        view = handoff()
+        self.assertNotIn("review_references", view["latest_operator_progress"])
+        self.assertEqual(view["goal_pending_count"], 1)
+        self.assertEqual(view["goal_unresolved_count"], 1)
+        self.assertEqual(view["pending_request_count"], 2)
+        self.assertEqual(view["unresolved_count"], 2)
+        (root / "cancellations" / "request-4.json").write_text("{}")
+        self.assertIn("request-5", handoff()["next_action"])
+        (root / "cancellations" / "request-5.json").write_text("{}")
+        self.assertNotIn("request-", handoff()["next_action"])
+        self.assertNotIn("review_references", handoff()["latest_operator_progress"])
+
     def test_checkpoint_uses_same_goal_as_watchdog_and_retains_latest_receipt(self):
         from do_again.service import liveness
         from do_again.core.schema import request_fingerprint
@@ -175,6 +217,61 @@ class HandoffRecoveryTests(unittest.TestCase):
         }))
         with self.assertRaisesRegex(browser.BrowserError, "does not match"):
             browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="test2")
+
+    def test_cancelled_goal_and_ci_attempt_are_preserved_in_the_successor(self):
+        from do_again.core.schema import request_fingerprint
+        control = browser._control_worktree_for_repo(self.repo)
+        root = control / "automation/do_again"
+        for name in ("requests", "receipts", "cancellations"):
+            (root / name).mkdir(parents=True)
+        rid = "request-42"
+        ci = {"repository": "fixture/code", "head_sha": "a" * 40, "run_id": 9, "run_attempt": 3,
+              "extra": "unrelated note"}
+        request = {"request_id": rid, "continuation": {
+            "goal_id": "goal-alpha", "goal_state": "waiting_for_ci", "ci": ci,
+            "acknowledged_receipts": [{"summary": "unrelated note"}],
+        }}
+        (root / "requests" / (rid + ".json")).write_text(json.dumps(request))
+        (root / "receipts" / (rid + ".json")).write_text(json.dumps({
+            "request_id": rid, "request_fingerprint": request_fingerprint(request), "state": "succeeded",
+        }))
+
+        def build():
+            cp = browser._build_rollover_checkpoint(self.repo, self.bind(self.old), token="test")
+            self.assertNotIn("unrelated note", json.dumps(cp))
+            return browser._checkpoint_transfer_view(cp)
+
+        view = build()
+        self.assertEqual(view["latest_operator_progress"]["ci"]["run_attempt"], 3)
+        self.assertEqual(view["goal_receipt"]["binding"], "matched")
+        (root / "cancellations" / (rid + ".json")).write_text("{}")
+        stopped = build()
+        self.assertEqual(stopped["latest_operator_progress"]["goal_state"], "cancelled")
+        self.assertIn("Do not resume", stopped["next_action"])
+        self.assertNotIn("ci", stopped["latest_operator_progress"])
+
+    def test_long_ids_are_budgeted_by_encoded_bytes_and_keep_current_failure(self):
+        from do_again.browser import handoff
+        ids = [f"task-{n:03}" + "x" * 150 for n in range(102)]
+        receipts = {rid: dict(state="blocked", sha256="e" * 64) for rid in ids[:61]}
+        checkpoint = {
+            "handoff_token": "abc", "goal_request_id": ids[0], "completed_request_ids": ids[:61],
+            "pending_request_ids": ids[61:], "objective": "界" * 1800, "receipts": receipts,
+            "latest_operator_progress": {"acknowledged_receipts": ids[:60]},
+            "unresolved_issues": [dict(request_id=key, **receipt) for key, receipt in receipts.items()],
+        }
+        message = handoff.prompt("project", checkpoint)
+        self.assertLessEqual(len(message.encode()), 32768)
+        result, _ = json.JSONDecoder().raw_decode(message.split("Checkpoint JSON:\n")[1])
+        self.assertEqual(result["goal_receipt"], receipts[ids[0]])
+        self.assertEqual(result["pending_request_ids"][-1], ids[-1])
+        self.assertEqual(result["unresolved_count"], 61)
+        self.assertEqual(result["unresolved_issues"][-1]["request_id"], ids[60])
+        self.assertEqual(result["completed_request_count"], 61)
+        self.assertLess(len(result["completed_request_ids"]), 40)
+        self.assertEqual(len(checkpoint["receipts"]), 61)
+        with self.assertRaises(browser.BrowserError):
+            handoff.prompt("p" * 32768, checkpoint)
 
     def test_actual_rollover_prompt_uses_bounded_transfer_and_keeps_full_checkpoint(self):
         record = self.bind(self.old)

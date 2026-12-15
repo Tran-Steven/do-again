@@ -8,6 +8,7 @@ import re
 import stat
 from urllib.parse import urlsplit
 
+from ..core.schema import unique_object
 from .errors import BrowserError
 
 
@@ -36,11 +37,18 @@ def check_destination(expected: str, observed: str, *, after: bool = False) -> N
     raise BrowserError("live tab differs from the authorized ChatGPT destination")
 
 
-def _unique_fields(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate project route field")
-    return result
+def _qualified_route(route: object) -> bool:
+    return (isinstance(route, dict) and set(route) == {"surface", "model", "effort"}
+            and route["surface"] == "Chat" and isinstance(route["model"], str)
+            and re.fullmatch(r"GPT-[0-9]+[.][0-9]+", route["model"]) is not None
+            and route["effort"] in ("Low", "Medium", "High", "Extra High"))
+
+
+def verified_chat_route(proof: dict, required: dict | None) -> bool:
+    """A complete observation must match the recorded pin, including explicit absence."""
+    return (isinstance(proof, dict) and "required_route" in proof and proof["required_route"] == required
+            and _qualified_route(proof.get("observed_route"))
+            and (required is None or proof["observed_route"] == required))
 
 
 def project_route(repo: Path) -> dict | None:
@@ -62,14 +70,10 @@ def project_route(repo: Path) -> dict | None:
         if (not os.path.samestat(original, opened) or not os.path.samestat(opened, after)
                 or original.st_mtime_ns != after.st_mtime_ns or len(raw) != original.st_size):
             raise BrowserError("project Chat route pin changed while reading")
-        policy = json.loads(raw, object_pairs_hook=_unique_fields)
+        policy = json.loads(raw, object_pairs_hook=unique_object)
     except (OSError, ValueError, RecursionError) as exc:
         raise BrowserError("unreadable project Chat route pin") from exc
-    if (not isinstance(policy, dict) or set(policy) != {"surface", "model", "effort"}
-            or policy["surface"] != "Chat"
-            or not isinstance(policy["model"], str)
-            or not re.fullmatch(r"GPT-[0-9]+[.][0-9]+", policy["model"])
-            or policy["effort"] not in ("Low", "Medium", "High", "Extra High")):
+    if not _qualified_route(policy):
         raise BrowserError("invalid project Chat route pin")
     return policy
 

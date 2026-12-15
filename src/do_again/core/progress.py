@@ -2,50 +2,105 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from typing import Any
 
-from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint
+from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint, unique_object
 
 
-def record_time(path: Path, field: str, payload: dict | None = None) -> float:
-    try:
-        if payload is None:
-            payload = json.loads(path.read_bytes())
-        if isinstance(payload, dict):
-            return parse_utc(payload.get(field)).timestamp()
-    except (OSError, ValueError, OperatorError, OverflowError):
-        pass
-    return path.stat().st_mtime
+TERMINAL_STATES = ("succeeded", "failed", "blocked", "blocked_ambiguous_replay", "error", "cancelled")
+STOP_STATES = {"completed", "validated_complete", "paused", "cancelled", "blocked"}
 
 
-def ordered_requests(control: Path, now: float) -> list[tuple[float, str, dict[str, Any]]]:
+def receipt_time(path: Path, payload: dict, issued: float | None, now: float) -> float:
+    """Use explicit timestamps for chronology and fall back only when absent."""
+    if "finished_at_utc" not in payload:
+        return path.stat().st_mtime
+    at = parse_utc(payload["finished_at_utc"]).timestamp()
+    if at > now + 300 or (issued is not None and at < issued):
+        raise OperatorError("inconsistent receipt time")
+    return at
+
+
+def ordered_requests(control: Path, now: float, *, invalid: list[str] | None = None) -> list[tuple[float, str, dict[str, Any]]]:
     """Oldest first. Legacy requests missing the timestamp retain the mtime fallback."""
     rows = []
     for path in (control / "automation/do_again/requests").glob("*.json"):
         try:
-            if path.is_symlink():
-                continue
-            payload = json.loads(path.read_bytes())
-            if not isinstance(payload, dict) or payload.get("request_id", path.stem) != path.stem:
-                continue
+            if not re.fullmatch("[A-Za-z0-9_.-]{1,160}", path.stem) or path.stem in {".", ".."}:
+                raise OperatorError("invalid request filename")
+            payload = read_record(path)
+            if payload.get("request_id", path.stem) != path.stem:
+                raise OperatorError("unrelated request")
             if "issued_at_utc" in payload:
                 issued = parse_utc(payload["issued_at_utc"]).timestamp()
                 if issued > now + 300:
-                    continue
+                    raise OperatorError("future request")
             else:
                 issued = path.stat().st_mtime
-        except (OSError, ValueError, OperatorError, OverflowError):
+        except (OSError, ValueError, OperatorError, OverflowError, RecursionError):
+            if invalid is not None:
+                invalid.append(path.stem)
             continue
         rows.append((issued, path.stem, payload))
     return sorted(rows, key=lambda row: row[:2])
 
 
-def _object(path: Path) -> dict:
+def receipt_status(rid: str, request: dict, receipt: dict) -> str:
+    """Classify a receipt against its request, including unbound historical records."""
+    if (request.get("request_id", rid) != rid or receipt.get("request_id", rid) != rid
+            or "state" in receipt and receipt["state"] not in TERMINAL_STATES):
+        return "conflict"
+    if "request_fingerprint" not in receipt:
+        return "legacy"
+    if request.get("request_id") != rid or receipt.get("request_id") != rid or "state" not in receipt:
+        return "conflict"
+    if receipt["request_fingerprint"] == request_fingerprint(request):
+        return "matched"
+    legacy = {"args": {}, "expected": {}, "limits": {}} | request
+    return "legacy" if receipt["request_fingerprint"] == request_fingerprint(legacy) else "conflict"
+
+
+def latest_goal(control: Path, requests: dict[str, dict], receipts: dict[str, dict]) -> dict:
+    """Use the same ordered inputs for wake decisions and successor context."""
+    for rid, request in reversed(requests.items()):
+        if "continuation" not in request or request["continuation"] is None:
+            continue
+        continuation = request["continuation"]
+        if not isinstance(continuation, dict):
+            continuation = {"goal_state": "blocked"}
+        state = continuation.get("goal_state", "in_progress")
+        goal_id = continuation.get("goal_id")
+        if (not isinstance(state, str) or state not in STOP_STATES | {
+                "in_progress", "waiting_for_execution", "waiting_for_ci"}):
+            state = "blocked"
+        if goal_id is not None and (not isinstance(goal_id, str) or goal_id in {".", ".."}
+                                    or not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", goal_id)):
+            state, goal_id = "blocked", None
+        receipt = receipts.get(rid)
+        status = receipt_status(rid, request, receipt) if receipt is not None else "pending"
+        accepted = status == "matched" and receipt.get("state") == "succeeded"
+        cancellation = control / "automation/do_again/cancellations" / (rid + ".json")
+        if cancellation.exists() or cancellation.is_symlink() or (receipt or {}).get("state") == "cancelled":
+            state, accepted = "cancelled", False
+        elif state not in STOP_STATES and (
+                status == "conflict" or (receipt or {}).get("state") in ("blocked", "blocked_ambiguous_replay", "error")
+                or state == "waiting_for_ci" and receipt is not None and not accepted):
+            state = "blocked"
+        result = {"request_id": rid, "request_fingerprint": request_fingerprint(request),
+                  "goal_state": state, "goal_id": goal_id, "accepted": accepted}
+        if isinstance(continuation.get("ci"), dict):
+            result["ci"] = dict(continuation["ci"])
+        return result
+    return {}
+
+
+def read_record(path: Path) -> dict:
     if path.is_symlink() or path.parent.is_symlink():
         raise OperatorError("indirect progress evidence")
-    value = json.loads(path.read_bytes())
+    value = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
     if not isinstance(value, dict):
         raise OperatorError("invalid progress evidence")
     return value
@@ -55,23 +110,58 @@ def inputs_digest(request: dict) -> str:
     return request_fingerprint({k: request.get(k) for k in ("operation", "args", "expected", "limits")})
 
 
-def blocker(control: Path, receipt_id: str) -> str | None:
-    root = control / "automation/do_again"
-    if not REQUEST_ID_RE.fullmatch(receipt_id):
-        return None
-    try:
-        request = _object(root / "requests" / (receipt_id + ".json"))
-        receipt = _object(root / "receipts" / (receipt_id + ".json"))
-    except FileNotFoundError:
-        return None
+def _blocker(request: dict, receipt: dict) -> str | None:
     decision = receipt.get("state")
     if (decision not in ("failed", "blocked", "error", "blocked_ambiguous_replay")
-            or request.get("request_id") != receipt_id or receipt.get("request_id") != receipt_id
-            or receipt.get("request_fingerprint") != request_fingerprint(request)):
+            or receipt["binding"] != "matched"):
         return None
     continuation = request.get("continuation")
     return request_fingerprint({"inputs": inputs_digest(request), "decision": decision,
                                 "goal": continuation.get("goal_id") if isinstance(continuation, dict) else None})
+
+
+@dataclass(frozen=True)
+class QueueSnapshot:
+    goal: dict
+    pending: dict[str, float]
+    finished: dict[str, float]
+    receipts: dict[str, dict]
+    invalid: int
+    latest: tuple[float, str]
+
+    @property
+    def latest_blocker(self) -> str | None:
+        return self.receipts.get(self.latest[1], {}).get("blocker")
+
+    def stale(self, now: float, timeout: float = 7200.0) -> bool:
+        return bool(self.pending) and now - min(self.pending.values()) > timeout
+
+
+def queue_snapshot(control: Path, now: float) -> QueueSnapshot:
+    """Read the queue once. Retain identifiers and dispositions, never command output."""
+    invalid = []
+    issued, requests, finished, receipts = {}, {}, {}, {}
+    for at, rid, request in ordered_requests(control, now, invalid=invalid):
+        issued[rid], requests[rid] = at, request
+    for path in (control / "automation/do_again/receipts").glob("*.json"):
+        rid = path.stem
+        try:
+            raw = read_record(path)
+            status = receipt_status(rid, requests.get(rid, {}), raw)
+            if (status == "conflict" or raw.get("request_id") != rid
+                    or rid in requests and "state" not in raw and "finished_at_utc" not in raw):
+                raise OperatorError("unrelated or incomplete receipt")
+            explicit_issue = issued[rid] if "issued_at_utc" in requests.get(rid, {}) else None
+            finished[rid] = receipt_time(path, raw, explicit_issue, now)
+            receipts[rid] = {key: raw[key] for key in ("request_id", "state", "request_fingerprint", "finished_at_utc")
+                             if key in raw}
+            receipts[rid]["binding"] = status if rid in requests else "orphan"
+            receipts[rid]["blocker"] = _blocker(requests.get(rid, {}), receipts[rid])
+        except (OSError, ValueError, OperatorError, OverflowError, RecursionError):
+            invalid.append(rid)
+    latest = max(((at, rid) for rid, at in finished.items()), default=(0.0, ""))
+    pending = {rid: at for rid, at in issued.items() if rid not in receipts}
+    return QueueSnapshot(latest_goal(control, requests, receipts), pending, finished, receipts, len(invalid), latest)
 
 
 def _hypotheses(values: list) -> set[str]:
@@ -82,10 +172,17 @@ def _hypotheses(values: list) -> set[str]:
     return set(values)
 
 
-def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now: float) -> tuple[str, float] | None:
+@dataclass(frozen=True)
+class ReviewedProgress:
+    key: str
+    finished_at: float
+    kind: str
+
+
+def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now: float) -> ReviewedProgress | None:
     """Use only operator-owned assessments bound to the executed and published record."""
     try:
-        review = _object(state / "progress_review.json")
+        review = read_record(state / "progress_review.json")
     except FileNotFoundError:
         return None
     if review.get("goal_revision") != revision or review.get("goal_id") != goal.get("goal_id"):
@@ -97,15 +194,17 @@ def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now
             or not goal.get("goal_id") or not isinstance(decision, str) or not re.fullmatch("[0-9a-f]{64}", decision)):
         raise OperatorError("review lacks a goal-bound decision identity")
     root = control / "automation/do_again"
-    request = _object(root / "requests" / (rid + ".json"))
-    receipt = _object(root / "receipts" / (rid + ".json"))
-    ledger = _object(state / "ledger" / (rid + ".json"))
+    request = read_record(root / "requests" / (rid + ".json"))
+    receipt = read_record(root / "receipts" / (rid + ".json"))
+    ledger = read_record(state / "ledger" / (rid + ".json"))
     fingerprint = request_fingerprint(request)
     result = receipt.get("result")
     finished = parse_utc(receipt.get("finished_at_utc")).timestamp()
     if (finished > now or request.get("request_id") != rid or receipt.get("request_id") != rid
-            or request.get("continuation", {}).get("goal_id") != goal["goal_id"]
-            or ledger.get("state") != "terminal" or ledger.get("receipt") != receipt
+            or not isinstance(request.get("continuation"), dict)
+            or request["continuation"].get("goal_id") != goal["goal_id"]
+            or ledger.get("state") != "terminal" or not isinstance(ledger.get("receipt"), dict)
+            or request_fingerprint(ledger["receipt"]) != request_fingerprint(receipt)
             or not isinstance(result, dict) or not isinstance(result.get("result"), dict)
             or any(row.get("request_fingerprint") != fingerprint for row in (ledger, receipt, review, result))
             or review.get("receipt_sha256") != request_fingerprint(receipt)
@@ -117,10 +216,15 @@ def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now
     observation = result["result"]
     kind = review.get("kind")
     if kind == "correction_applied":
-        before = result.get("authority_before", {}).get("repo_head")
-        after = result.get("authority_after", {}).get("repo_head")
+        if (not isinstance(result.get("authority_before"), dict)
+                or not isinstance(result.get("authority_after"), dict)
+                or not isinstance(observation.get("authority"), dict)):
+            raise OperatorError("missing correction authority")
+        before = result["authority_before"].get("repo_head")
+        after = result["authority_after"].get("repo_head")
         if (request.get("operation") != "git_commit" or receipt.get("state") != "succeeded"
-                or observation.get("state") != "succeeded" or observation.get("returncode") != 0
+                or observation.get("state") != "succeeded" or type(observation.get("returncode")) is not int
+                or observation["returncode"] != 0 or observation.get("timed_out", False) is not False
                 or observation.get("base_sha") != before or observation.get("authority", {}).get("repo_head") != after
                 or not isinstance(before, str) or not isinstance(after, str)
                 or not re.fullmatch("[0-9a-f]{40}", before) or not re.fullmatch("[0-9a-f]{40}", after)
@@ -134,4 +238,4 @@ def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now
             raise OperatorError("no reviewed reduction in uncertainty")
     else:
         raise OperatorError("no consequential progress")
-    return request_fingerprint({"inputs": inputs_digest(request), "decision": decision}), finished
+    return ReviewedProgress(request_fingerprint({"inputs": inputs_digest(request), "decision": decision}), finished, kind)

@@ -72,12 +72,69 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         stack.enter_context(patch.object(liveness.browser, "ensure_browser_running", return_value={"port": 9223}))
         stack.enter_context(patch.object(liveness.browser, "project_record", return_value={"chat_url": "https://chatgpt.com/c/owned-project"}))
         stack.enter_context(patch.object(liveness.browser, "_find_chatgpt_target", return_value={"id": "target"}))
+        stack.enter_context(patch.object(liveness.browser, "_assistant_snapshot", return_value={"busy": False}))
+        stack.enter_context(patch.object(liveness.browser, "_context_limit_warning", return_value=""))
         contains = stack.enter_context(patch.object(liveness.browser, "_page_contains", return_value=False))
         send = stack.enter_context(patch.object(liveness.browser, "send_message"))
         return send, contains
 
     def snapshot(self):
         return json.loads((self.state / "liveness.json").read_text())
+
+    def test_same_run_attempt_survives_changed_goal_label_head_and_mirror_loss(self):
+        send, _ = self.mocks()
+        self.tick()
+        self.assertIn("run 101 attempt 1", send.call_args.args[1])
+        self.assertIn("a" * 40, send.call_args.args[1])
+        for number, (label, head) in enumerate((("different", "a"), ("fix-12", "f")), 2):
+            (self.state / "liveness.json").unlink()
+            self.request["request_id"] = f"wait-{number}"
+            self.request["continuation"]["goal_id"] = label
+            self.request["continuation"]["ci"]["head_sha"] = head * 40
+            self.publish()
+            with patch.object(liveness, "_github_actions_run", return_value=TERMINAL | {"head_sha": head * 40}):
+                self.assertEqual(self.tick(), "stalled_ci_handoff")
+        send.assert_called_once()
+
+    def test_preupgrade_attempt_remains_reserved_under_new_label(self):
+        send, _ = self.mocks()
+        self.tick()
+        original = next((self.state / "wake-history").glob("ci-*.json"))
+        row = json.loads(original.read_bytes())
+        row["identity"]["event"].update(head=row.pop("head"), goal_id=row.pop("goal_id"))
+        row["marker"] = liveness.wakes.marker_for(row["identity"])
+        old_key = liveness.request_fingerprint(row["identity"])
+        original.with_name(f"ci-{old_key}.json").write_text(json.dumps(row))
+        original.unlink()
+        (self.state / "liveness.json").unlink()
+        self.request["continuation"]["goal_id"] = "another-label"
+        self.publish()
+        self.assertEqual(self.tick(), "stalled_ci_handoff")
+        send.assert_called_once()
+
+    def test_busy_or_unknown_chat_does_not_consume_ci_attempt(self):
+        send, _ = self.mocks()
+        for snapshot, expected in (({}, "blocked"), ({"busy": "false"}, "blocked"), ({"busy": True}, "generating")):
+            with patch.object(liveness.browser, "_assistant_snapshot", return_value=snapshot):
+                self.assertEqual(self.tick(), expected)
+        self.assertFalse((self.state / "wake-history").exists())
+        self.assertEqual(self.tick(), "recovering")
+        send.assert_called_once()
+
+    def test_missing_dispatch_proof_or_repeated_callback_does_not_authorize_a_gesture(self):
+        send, _ = self.mocks()
+        gestures = []
+
+        def fake(*args, before_dispatch, **kwargs):
+            before_dispatch()
+            gestures.append(1)
+
+        send.side_effect = fake
+        with self.assertRaisesRegex(liveness.browser.BrowserError, "unverified"):
+            self.tick()
+        self.assertEqual(self.tick(), "ci_delivery_uncertain")
+        self.assertEqual(gestures, [])
+        send.assert_called_once()
 
     def test_activity_and_unrelated_receipts_never_renew_ci_wake(self):
         send, _ = self.mocks()
@@ -223,6 +280,9 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         send.assert_called_once()
 
     def test_legacy_marker_and_lost_gesture_result_never_replay(self):
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from do_again.service.session_summary import build_summary
         send, _ = self.mocks()
         old = "Tran-Steven/do-again:101:" + "a" * 40 + ":failure"
         (self.state / "liveness.json").write_text(json.dumps({"ci_terminal_fingerprint": old}))
@@ -233,9 +293,15 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         self.publish()
         gestures = []
 
-        def fake(*args, before_dispatch, **kwargs):
+        def fake(target, text, *, before_dispatch, evidence, expected_chat_url, required_route, **kwargs):
+            import hashlib
+            evidence.update(chat_url=expected_chat_url, required_route=required_route, prior_matches=0,
+                            observed_route={"surface": "Chat", "model": "GPT-6.2", "effort": "High"},
+                            prompt_sha256=hashlib.sha256(text.encode()).hexdigest())
             before_dispatch()
             gestures.append(1)
+            with self.assertRaisesRegex(liveness.browser.BrowserError, "repeated"):
+                before_dispatch()
             raise TimeoutError
 
         send.side_effect = fake
@@ -244,6 +310,14 @@ class CiUncertainDeliveryTests(unittest.TestCase):
         (self.state / "liveness.json").unlink()
         self.assertEqual(self.tick(), "ci_delivery_uncertain")
         self.assertEqual(gestures, [1])
+        layout = SimpleNamespace(repo=self.repo, control_worktree=self.control, state_dir=self.state, browser_enabled=True)
+        report = build_summary(layout, since=datetime.now(timezone.utc) - timedelta(minutes=1))
+        self.assertEqual(report["wake_evidence"], {
+            "ci": 1, "idle": 0, "verified_routes": 1, "uncertain": 1,
+            "submitted_unverified": 0, "observed": 0, "invalid": 0,
+        })
+        self.assertEqual(report["latest_review"], "none")
+        self.assertNotIn("chatgpt.com", json.dumps(report))
 
     def test_timeout_on_send_does_not_stall_silently_forever(self):
         send, contains = self.mocks()

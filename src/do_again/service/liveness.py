@@ -11,9 +11,9 @@ from typing import Any
 
 from ..browser import cdp
 from ..browser import runtime as browser
-from ..core.progress import blocker, ordered_requests, record_time as _record_time, reviewed_progress
+from ..core.progress import STOP_STATES, QueueSnapshot, queue_snapshot, read_record, reviewed_progress
 from ..core.persistence import reserve_bytes
-from ..core.schema import atomic_json, canonical_json, request_fingerprint
+from ..core.schema import OperatorError, atomic_json, canonical_json, checked_ci, request_fingerprint, unique_object
 from . import wakes
 
 
@@ -47,24 +47,9 @@ def _settings(repo: Path) -> dict[str, Any]:
 
 def _read_state(path: Path) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        return read_record(path)
     except FileNotFoundError:
         return {}
-    if not isinstance(value, dict):
-        raise ValueError("invalid liveness state")
-    return value
-
-
-def _activity(control: Path) -> tuple[str, float, bool]:
-    requests = control / "automation/do_again/requests"
-    receipts = control / "automation/do_again/receipts"
-    done = {p.stem for p in receipts.glob("*.json")} if receipts.is_dir() else set()
-    pending = any(p.stem not in done for p in requests.glob("*.json")) if requests.is_dir() else False
-    latest = max(
-        ((_record_time(path, "finished_at_utc"), path.name, path) for path in receipts.glob("*.json")),
-        default=None,
-    ) if receipts.is_dir() else None
-    return (latest[2].stem, latest[0], pending) if latest is not None else ("", 0.0, pending)
 
 
 def _decision(
@@ -73,7 +58,7 @@ def _decision(
     receipt_id: str,
     receipt_time: float,
     pending: bool,
-    busy: bool,
+    busy: bool | None,
     now: float,
     idle_seconds: int,
     recovery_seconds: int,
@@ -93,20 +78,22 @@ def _decision(
             return value, "report_busy"
         value["state"] = "generating"
         return value, "wait"
-    value.pop("busy_since", None)
-    if now - float(value["progress_at"]) < idle_seconds:
-        value["state"] = "idle_grace"
-        return value, "wait"
+    if busy is False:
+        value.pop("busy_since", None)
     attempts = int(value.get("attempts", 0))
     # A browser send can have succeeded before its CDP response timed out.
     # Never submit the same idle-continuation intent a second time merely
     # because no Git receipt has arrived; escalate for operator inspection.
     if attempts:
-        if now - float(value.get("last_resume_at", 0)) < recovery_seconds:
+        reserved = value.get("idle_resume_at", value.get("last_resume_at"))
+        if wakes.transition({"reserved_at": reserved}, now, recovery_seconds) == "observe":
             value["state"] = "recovering"
             return value, "wait"
         value["state"] = "stalled_idle_handoff"
         return value, "report"
+    if now - float(value["progress_at"]) < idle_seconds:
+        value["state"] = "idle_grace"
+        return value, "wait"
     value["state"] = "continuation_due"
     return value, "resume"
 
@@ -176,52 +163,18 @@ def _report_stall(repo: Path, config: dict[str, Any], state: dict[str, Any], rea
 
 
 def _latest_goal(control: Path) -> dict[str, Any]:
-    for _, request_id, request in reversed(ordered_requests(control, time.time())):
-        continuation = request.get("continuation")
-        if not isinstance(continuation, dict):
-            continue
-        goal_state = str(continuation.get("goal_state") or "in_progress")
-        result = {
-            "request_id": request_id,
-            "request_fingerprint": request_fingerprint(request),
-            "goal_state": goal_state,
-            "goal_id": continuation.get("goal_id"),
-        }
-        base = control / "automation/do_again"
-        cancellation = base / "cancellations" / (request_id + ".json")
-        if cancellation.exists() or cancellation.is_symlink():
-            result["goal_state"] = "cancelled"
-        receipt_path = base / "receipts" / (request_id + ".json")
-        if goal_state == "waiting_for_ci" and receipt_path.is_file():
-            receipt = _read_state(receipt_path)
-            result["accepted"] = (
-                not receipt_path.is_symlink() and receipt.get("request_id") == request_id
-                and receipt.get("state") == "succeeded"
-                and receipt.get("request_fingerprint") == result["request_fingerprint"]
-            )
-        if isinstance(continuation.get("ci"), dict):
-            result["ci"] = dict(continuation["ci"])
-        return result
-    return {}
+    return queue_snapshot(control, time.time()).goal
 
 
 def _github_actions_run(ci: dict[str, Any]) -> dict[str, Any]:
-    repository = ci.get("repository")
-    run_id = ci.get("run_id")
-    head_sha = ci.get("head_sha")
-    run_attempt = ci.get("run_attempt", 1)
-    if (
-        not isinstance(repository, str)
-        or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", repository)
-        or any(part in {".", ".."} for part in repository.split("/"))
-        or type(run_id) is not int
-        or run_id <= 0
-        or type(run_attempt) is not int or run_attempt <= 0
-        or not isinstance(head_sha, str)
-        or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha)
-    ):
+    try:
+        ci = checked_ci(ci)
+    except OperatorError:
         return {"state": "invalid", "error": "invalid durable CI wait metadata"}
-    expected_head = head_sha.lower()
+    repository = ci["repository"]
+    run_id = ci["run_id"]
+    run_attempt = ci.get("run_attempt", 1)
+    expected_head = ci["head_sha"]
     try:
         proc = subprocess.run(
             [
@@ -240,8 +193,8 @@ def _github_actions_run(ci: dict[str, Any]) -> dict[str, Any]:
     if proc.returncode != 0:
         return {"state": "unavailable", "error": "github_actions_query_failed"}
     try:
-        value = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+        value = json.loads(proc.stdout, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
         return {"state": "unavailable", "error": "github_actions_invalid_response"}
     if not isinstance(value, dict):
         return {"state": "unavailable", "error": "github_actions_invalid_response"}
@@ -285,11 +238,27 @@ def _legacy_ci_history(state: dict, state_dir: Path) -> None:
         pass
 
 
-def _ci_delivery(fence: wakes.Fence, goal: dict) -> wakes.Reservation:
-    ci = goal["ci"]
-    event = {"repo": ci["repository"].lower(), "run": ci["run_id"], "head": ci["head_sha"].lower(),
-             "attempt": ci.get("run_attempt", 1), "goal_id": goal.get("goal_id")}
-    return fence.reservation("ci", event)
+def _ci_delivery(fence: wakes.Fence, ci: dict) -> tuple[wakes.Reservation, dict | None]:
+    event = {"repo": ci["repository"].lower(), "run": ci["run_id"], "attempt": ci.get("run_attempt", 1)}
+    delivery = fence.reservation("ci", event)
+    prior = delivery.read()
+    if prior is not None:
+        return delivery, prior
+    for old, row in fence.goal_history("ci"):
+        if all(old.identity["event"].get(k) == v for k, v in event.items()):
+            return old, row
+    return delivery, None
+
+
+def _unbound_ci_attempt(directory: Path, ci: dict) -> bool:
+    for path in directory.glob("legacy-*.json"):
+        fingerprint = read_record(path).get("ci_terminal_fingerprint")
+        if not isinstance(fingerprint, str) or fingerprint.count(":") != 3:
+            return True
+        repo, run, _, _ = fingerprint.split(":")
+        if repo.lower() == ci["repository"].lower() and int(run) == ci["run_id"]:
+            return True
+    return False
 
 
 def _handle_goal_lifecycle(
@@ -299,11 +268,10 @@ def _handle_goal_lifecycle(
     state: dict[str, Any],
     config: dict[str, Any],
     *,
-    fence: wakes.Fence | None = None,
-    goal: dict | None = None,
+    queue: QueueSnapshot | None = None,
 ) -> tuple[dict[str, Any], str | None]:
-    if goal is None:
-        goal = _latest_goal(control)
+    queue = queue or queue_snapshot(control, time.time())
+    goal = queue.goal
     goal_state = str(goal.get("goal_state") or "in_progress")
     state["goal_state"] = goal_state
     if goal.get("goal_id") is not None:
@@ -311,12 +279,13 @@ def _handle_goal_lifecycle(
     else:
         state.pop("goal_id", None)
 
-    if goal_state in {"completed", "validated_complete", "paused", "cancelled"}:
+    state.pop("queue_error", None)
+    if goal_state in STOP_STATES:
         state["state"] = goal_state
         return state, "stop"
 
-    if goal_state == "blocked":
-        state["state"] = "blocked"
+    if queue.invalid:
+        state.update(state="blocked", queue_error="Inconsistent or unreadable queue evidence")
         return state, "stop"
 
     if goal_state == "waiting_for_execution":
@@ -324,17 +293,16 @@ def _handle_goal_lifecycle(
         # the entire continuous project forever after its own receipt and
         # later requests have completed. Check the actual Git-backed queue.
         goal_request_id = str(goal.get("request_id") or "")
-        receipt_path = control / "automation/do_again/receipts" / (goal_request_id + ".json")
-        latest_receipt_id, latest_receipt_time, pending = _activity(control)
-        if pending:
-            if _pending_stale(control, time.time()):
+        latest_receipt_time, latest_receipt_id = queue.latest
+        if queue.pending:
+            if queue.stale(time.time()):
                 state["state"] = "stalled_pending"
                 state = _report_stall(repo, config, state, reason="pending")
                 return state, "stop"
             state["state"] = "waiting_for_execution"
             return state, "wait"
-        if receipt_path.is_file():
-            completed_at = _record_time(receipt_path, "finished_at_utc")
+        completed_at = queue.finished.get(goal_request_id)
+        if completed_at is not None:
             if (latest_receipt_id != goal_request_id and latest_receipt_time > completed_at) or (
                 time.time() - completed_at >= config["recovery_seconds"]
             ):
@@ -352,136 +320,257 @@ def _handle_goal_lifecycle(
         state["state"] = "waiting_for_execution"
         return state, "wait"
 
-    if goal_state != "waiting_for_ci":
-        return state, None
-
-    ci = goal.get("ci")
-    if not isinstance(ci, dict):
-        state["state"] = "blocked"
-        state["ci_error"] = "waiting_for_ci has no durable CI metadata"
-        return state, "stop"
-    if fence is None or not goal.get("accepted") or not goal.get("goal_id"):
-        state["state"] = "blocked"
-        state["ci_error"] = "CI goal needs a matching successful request, receipt and authority"
-        return state, "stop"
-
-    probe = _github_actions_run(ci)
-    state["ci"] = {
-        "repository": ci.get("repository"),
-        "run_id": ci.get("run_id"),
-        "run_attempt": ci.get("run_attempt", 1),
-        "head_sha": ci.get("head_sha"),
-        "probe_state": probe.get("state"),
-        "status": probe.get("status"),
-        "conclusion": probe.get("conclusion"),
-    }
-    state["ci_checked_at"] = time.time()
-
-    if probe["state"] == "waiting":
-        state["state"] = "waiting_for_ci"
-        return state, "wait"
-    if probe["state"] in {"unavailable", "mismatch", "invalid"}:
-        state["state"] = "blocked"
-        state["ci_error"] = probe.get("error") or probe["state"]
-        return state, "stop"
-
-    if (probe.get("state") != "terminal" or probe.get("status") != "completed"
-            or probe.get("head_sha") != ci["head_sha"].lower()
-            or probe.get("run_attempt", 1) != ci.get("run_attempt", 1)):
-        state.update(state="blocked", ci_error="Unmatched CI result")
-        return state, "stop"
-    delivery = _ci_delivery(fence, goal)
-    fingerprint = request_fingerprint(delivery.identity)
-    event = delivery.identity["event"]
-    legacy_key = request_fingerprint({k: event[k] for k in ("repo", "run", "head")})
-    legacy = delivery.path.parent / f"legacy-{legacy_key}.json"
-    if legacy.is_symlink() or legacy.exists():
-        state.update(state="stalled_ci_handoff", ci_error="Earlier CI delivery lacks a bound attempt")
-        return state, "stop"
-    now = time.time()
-    prior = delivery.read()
-    action = wakes.transition(prior, now, config["recovery_seconds"])
-    if prior is None and state.get("ci_delivery_identity") == fingerprint:
-        state.update(state="stalled_ci_handoff", ci_error="CI reservation history is missing")
-        return state, "stop"
-    state.update(ci_delivery_identity=fingerprint, ci_history_version=2,
-                 ci_terminal_fingerprint=f"{ci['repository']}:{ci['run_id']}:{ci['head_sha']}:{probe['conclusion']}")
-    state.pop("ci_error", None)
-    if prior is not None:
-        # A terminal CI result is NOT evidence that the wake-up message was
-        # accepted, acknowledged, or acted on. Never blindly replay it.
-        # Persisted unknown delivery survives daemon restarts.
-        state.update(ci_terminal_at=prior["reserved_at"], ci_delivery_phase=prior["phase"],
-                     ci_delivery_marker=prior["marker"], ci_conclusion=prior["conclusion"])
-        if (prior["conclusion"] != probe["conclusion"]
-                or any(prior["binding"][k] != fence.binding[k] for k in ("branch", "chat_url", "route"))):
-            state.update(state="stalled_ci_handoff", ci_error="CI conclusion or destination changed")
+    if goal_state == "waiting_for_ci" and not queue.pending:
+        if not goal.get("accepted") or not goal.get("goal_id"):
+            state.update(state="blocked", ci_error="CI needs a matching successful request and receipt")
             return state, "stop"
-        if action == "stall":
-            state["state"] = "stalled_ci_handoff"
-            state["ci_error"] = "CI is terminal, but no subsequent goal transition was verified"
-            state = _report_stall(repo, config, state, reason="ci")
-            return state, "stop"
-        phase = str(state.get("ci_delivery_phase") or "unknown")
-        state["state"] = ("ci_delivery_uncertain" if phase == "uncertain"
-                          else "ci_handoff_observed" if phase == "observed"
-                          else "recovering")
-        return state, "reconcile_ci"
-
-    # Persist before attempting any side-effect. A crash or uncertain send
-    # can never trigger a second submission of the same terminal CI event.
-    state["ci_terminal_at"] = now
-    state["ci_conclusion"] = probe.get("conclusion")
-    state["ci_delivery_phase"] = "uncertain"
-    for key in ("ci_delivery_error", "ci_probe_error", "ci_dispatch"):
-        state.pop(key, None)
-    state["ci_delivery_marker"] = "DO_AGAIN_CI_GATE_COMPLETE token=" + hashlib.sha256(
-        fingerprint.encode("utf-8")
-    ).hexdigest()[:20]
-    delivery.claim(fence, now, state["ci_delivery_marker"], conclusion=probe["conclusion"],
-                   request_fingerprint=goal["request_fingerprint"])
-    state["state"] = "ci_continuation_due"
-    atomic_json(state_dir / "liveness.json", state)
-    return state, "resume_ci"
+        return state, "ci"
+    return state, None
 
 
 def _pending_stale(control: Path, now: float, timeout: float = 7200.0) -> bool:
-    requests = control / "automation/do_again/requests"
-    receipts = control / "automation/do_again/receipts"
-    if not requests.is_dir():
-        return False
-    return any(
-        not (receipts / request.name).exists()
-        and now - _record_time(request, "issued_at_utc") > timeout
-        for request in requests.glob("*.json")
-    )
+    return queue_snapshot(control, now).stale(now, timeout)
 
 
 def _idle_history(fence: wakes.Fence, value: dict, goal: dict, now: float) -> tuple[wakes.Reservation, dict | None]:
     revision = fence.binding["goal_revision"]
     reviewed = reviewed_progress(fence.control, fence.state, goal, revision, now)
-    changed_goal = value.get("idle_goal_revision", revision) != revision
-    if changed_goal:
-        value.pop("progress_key", None)
-    new_progress = (reviewed is not None and reviewed[0] != value.get("progress_key")
-                    and (changed_goal or reviewed[1] > value.get("idle_resume_at", 0))
-                    and reviewed[1] > value.get("progress_checked_at", 0))
-    if changed_goal or new_progress:
-        for key in tuple(value):
-            if key.startswith("idle_") or key in ("attempts", "last_resume_at", "busy_since"):
-                value.pop(key)
-        value["progress_at"] = now
-        if new_progress:
-            value.update(progress_key=reviewed[0], progress_checked_at=reviewed[1])
-    value["idle_goal_revision"] = revision
-    reservation = fence.reservation("idle", {"progress": value.get("progress_key")})
+    changed = value.get("idle_goal_revision", revision) != revision
+    if changed:
+        for name in ("progress_key", "progress_checked_at", "idle_resume_at"):
+            value.pop(name, None)
+    key = value.get("progress_key")
+    reservation = fence.reservation("idle", {"progress": key})
     prior = reservation.read()
+    candidate = reviewed and reviewed.key != key
+    if candidate or changed or prior is None:
+        latest = max(fence.goal_history("idle"), key=lambda pair: pair[1]["reserved_at"], default=None)
+        if latest is not None:
+            reservation, prior = latest
+            key = reservation.identity["event"]["progress"]
+    threshold = max(value.get("idle_resume_at", 0), prior["reserved_at"] if prior else 0)
+    if (reviewed and reviewed.key != key and reviewed.finished_at > threshold
+            and reviewed.finished_at >= value.get("progress_checked_at", 0)):
+        proposed = fence.reservation("idle", {"progress": reviewed.key})
+        if proposed.read() is None:
+            changed = changed or reviewed.key != value.get("progress_key")
+            key, value["progress_checked_at"] = reviewed.key, reviewed.finished_at
+            reservation, prior = proposed, None
+    if changed:
+        for name in tuple(value):
+            if name.startswith("idle_") or name in ("attempts", "last_resume_at", "busy_since"):
+                value.pop(name)
+        value["progress_at"] = now
+    value.update(idle_goal_revision=revision, progress_key=key)
     if prior is not None:
         if any(prior["binding"][k] != fence.binding[k] for k in ("branch", "chat_url", "route")):
             raise browser.BrowserError("idle reservation belongs to a different destination")
-        value.update(idle_resume_marker=prior["marker"], idle_resume_phase=prior["phase"], attempts=1,
-                     idle_resume_at=min(value.get("idle_resume_at", now), prior["reserved_at"]))
+        deadline_base = prior["reserved_at"]
+        if value.get("idle_resume_marker") == prior["marker"]:
+            deadline_base = min(value.get("idle_resume_at", deadline_base), deadline_base)
+        value.update(idle_resume_marker=prior["marker"], idle_resume_phase=prior["phase"],
+                     attempts=1, idle_resume_at=deadline_base)
     return reservation, prior
+
+
+def _target(fence: wakes.Fence, *, create: bool):
+    port = int(browser.ensure_browser_running(verify_auth=True)["port"])
+    url = fence.binding["chat_url"]
+    target = browser._find_chatgpt_target(port, url)
+    if target is None and create:
+        target = cdp.create_target(port, url, background=True)
+        target, _ = browser.wait_for_authenticated(port, target=target, chat_url=url, timeout=30.0)
+    return target
+
+
+def _observe(fence: wakes.Fence, value: dict, delivery: wakes.Reservation, prior: dict) -> None:
+    kind = delivery.identity["kind"]
+    prefix = "idle_resume" if kind == "idle" else "ci"
+    phase = "idle_resume_phase" if kind == "idle" else "ci_delivery_phase"
+    value[phase] = prior["phase"]
+    if prior["phase"] != "observed":
+        try:
+            target = _target(fence, create=False)
+            if target is not None and browser._page_contains(target, prior["marker"]) is True:
+                delivery.update(prior, phase="observed")
+                value[phase] = "observed"
+            value.pop(prefix + "_probe_error", None)
+        except (browser.BrowserError, TimeoutError, OSError) as exc:
+            value[prefix + "_probe_error"] = type(exc).__name__
+    value["state"] = {"uncertain": kind + "_delivery_uncertain",
+                      "submitted_unverified": "recovering", "observed": kind + "_handoff_observed"}[value[phase]]
+
+
+def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
+    target = _target(fence, create=True)
+    snapshot = browser._assistant_snapshot(target)
+    if not isinstance(snapshot, dict) or type(snapshot.get("busy")) is not bool:
+        value.update(state="blocked", browser_probe_error="Missing conversation activity evidence")
+        return None
+    value.pop("browser_probe_error", None)
+    if snapshot["busy"]:
+        updated, action = _decision(value, receipt_id=value.get("receipt_id", ""), receipt_time=0,
+                                    pending=False, busy=True, now=now, idle_seconds=config["idle_seconds"],
+                                    recovery_seconds=config["recovery_seconds"])
+        value.update(updated)
+        if action == "report_busy":
+            _report_stall(fence.repo, config, value, reason="busy")
+        return None
+    value.pop("busy_since", None)
+    if browser._context_limit_warning(target):
+        raise browser.BrowserError("context limit requires rollover before continuation")
+    return target
+
+
+def _send(fence: wakes.Fence, value: dict, delivery: wakes.Reservation, target, text: str, **extra) -> None:
+    kind = delivery.identity["kind"]
+    marker = wakes.marker_for(delivery.identity)
+    prompt = marker + ": " + text
+    now = time.time()
+    row = delivery.claim(fence, now, marker, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(), **extra)
+    phase = "idle_resume_phase" if kind == "idle" else "ci_delivery_phase"
+    error = "idle_resume_probe_error" if kind == "idle" else "ci_delivery_error"
+    if kind == "idle":
+        value.update(attempts=1, idle_resume_at=now, idle_resume_marker=marker)
+    else:
+        value.update(ci_delivery_marker=marker, ci_terminal_at=now,
+                     ci_delivery_identity=request_fingerprint(delivery.identity), ci_history_version=2)
+    value.update(state=kind + "_delivery_uncertain", last_resume_at=now)
+    value[phase] = "uncertain"
+    value.pop(error, None)
+    proof = value[kind + "_dispatch"] = {}
+    path = fence.state / "liveness.json"
+    atomic_json(path, value)
+
+    def record_dispatch() -> None:
+        nonlocal row
+        if "dispatch" in row or not wakes.verified_dispatch(row, proof):
+            raise browser.BrowserError("unverified or repeated wake gesture")
+        row = delivery.update(row, dispatch=dict(proof))
+        atomic_json(path, value)
+
+    try:
+        browser.send_message(target, prompt, wait_for_response=False, expected_chat_url=fence.binding["chat_url"],
+                             required_route=fence.binding["route"], evidence=proof,
+                             before_dispatch=lambda: fence.guard(record_dispatch), verify_reservation=True)
+    except Exception as exc:
+        value[error] = type(exc).__name__
+        atomic_json(path, value)
+        raise
+    delivery.update(row, phase="submitted_unverified")
+    value[phase] = "submitted_unverified"
+    value["state"] = "recovering"
+
+
+def _ci_tick(fence: wakes.Fence, goal: dict, value: dict, config: dict) -> None:
+    try:
+        ci = checked_ci(goal.get("ci"))
+    except OperatorError:
+        value.update(state="blocked", ci_error="CI wait lacks valid durable metadata")
+        return
+    delivery, prior = _ci_delivery(fence, ci)
+    if _unbound_ci_attempt(delivery.path.parent, ci):
+        value.update(state="stalled_ci_handoff", ci_error="Earlier CI delivery lacks a bound attempt")
+        return
+    attempt = ci.get("run_attempt", 1)
+    if prior is not None:
+        event = prior["identity"]["event"]
+        value.update(ci_terminal_at=prior["reserved_at"], ci_delivery_phase=prior["phase"],
+                     ci_delivery_marker=prior["marker"], ci_conclusion=prior["conclusion"],
+                     ci_delivery_identity=request_fingerprint(delivery.identity), ci_history_version=2)
+        if (prior.get("head", event.get("head")) != ci["head_sha"]
+                or prior.get("goal_id", event.get("goal_id")) != goal["goal_id"]
+                or any(prior["binding"][k] != fence.binding[k] for k in ("branch", "chat_url", "route"))):
+            value.update(state="stalled_ci_handoff", ci_error="CI attempt already reserved with different evidence")
+            return
+        if wakes.transition(prior, time.time(), config["recovery_seconds"]) == "stall":
+            value.update(state="stalled_ci_handoff", ci_error="CI is terminal, but no subsequent goal transition was verified")
+            _report_stall(fence.repo, config, value, reason="ci")
+            return
+        if prior["phase"] == "observed":
+            _observe(fence, value, delivery, prior)
+            return
+    elif value.get("ci_delivery_identity") == request_fingerprint(delivery.identity):
+        value.update(state="stalled_ci_handoff", ci_error="CI reservation history is missing")
+        return
+
+    probe = _github_actions_run(ci)
+    now = time.time()
+    value["ci"] = dict(ci, run_attempt=attempt, probe_state=probe.get("state"),
+                       status=probe.get("status"), conclusion=probe.get("conclusion"))
+    value["ci_checked_at"] = now
+    value.pop("ci_error", None)
+    if prior is not None:
+        if (probe.get("state") != "terminal" or probe.get("conclusion") != prior["conclusion"]
+                or probe.get("head_sha") != ci["head_sha"] or probe.get("run_attempt", 1) != attempt):
+            value.update(state="stalled_ci_handoff", ci_error="CI result changed or unavailable after reservation")
+            return
+        _observe(fence, value, delivery, prior)
+        return
+    if probe.get("state") == "waiting":
+        value["state"] = "waiting_for_ci"
+        return
+    if (probe.get("state") != "terminal" or probe.get("status") != "completed"
+            or probe.get("head_sha") != ci["head_sha"] or probe.get("run_attempt", 1) != attempt):
+        value.update(state="blocked", ci_error=probe.get("error") or "Unmatched CI result")
+        return
+
+    target = _ready_target(fence, value, config, now)
+    if target is None:
+        return
+    conclusion = probe["conclusion"]
+    value.update(ci_conclusion=conclusion,
+                 ci_terminal_fingerprint=f"{ci['repository']}:{ci['run_id']}:{ci['head_sha']}:{conclusion}")
+    _send(fence, value, delivery, target, (
+        f"GitHub Actions {ci['repository']} run {ci['run_id']} attempt {attempt} on {ci['head_sha']} "
+        f"finished with conclusion {conclusion!r}. Re-read the waiting_for_ci request {goal['request_id']} "
+        "and verify the same revision and current gate before continuing exactly once. On success only, "
+        "take the next already-approved step. Otherwise diagnose before mutation. Report the evidence, "
+        "the decision it changes and any remaining blocker. Do not start a parallel goal."
+    ), conclusion=conclusion, head=ci["head_sha"], goal_id=goal["goal_id"],
+          request_fingerprint=goal["request_fingerprint"])
+
+
+def _idle_tick(fence: wakes.Fence, queue: QueueSnapshot, value: dict, config: dict) -> None:
+    now = time.time()
+    idle, prior = _idle_history(fence, value, queue.goal, now)
+    marker = value.get("idle_resume_marker")
+    if value.get("attempts") and not marker:
+        value.update(state="stalled_legacy_continuation_unverified",
+                     idle_resume_error="Old continuation lacks delivery marker; manual reconciliation required")
+        _report_stall(fence.repo, config, value, reason="idle")
+        return
+    at, rid = queue.latest
+    updated, action = _decision(value, receipt_id=rid, receipt_time=at, pending=False, busy=None,
+                                now=now, idle_seconds=config["idle_seconds"], recovery_seconds=config["recovery_seconds"])
+    value.update(updated)
+    if marker:
+        if action == "report" or prior is None:
+            value.update(state="stalled_idle_handoff",
+                         idle_resume_error="No verified decision or accepted goal revision before handoff deadline")
+            _report_stall(fence.repo, config, value, reason="idle")
+        else:
+            _observe(fence, value, idle, prior)
+        return
+    if action != "resume":
+        return
+    target = _ready_target(fence, value, config, now)
+    if target is None:
+        return
+    latest = queue.receipts.get(value.get("receipt_id"), {})
+    context = ""
+    if latest.get("binding") == "matched":
+        context = f"Latest bound receipt: {latest['request_id']} ({latest['state']}). "
+    if queue.latest_blocker and value.get("blocker_repeats", 0) > 1:
+        context += "The same inputs and failure recurred. Diagnose the blocker before changing anything. "
+    _send(fence, value, idle, target, (
+        "No verified decision has appeared within the continuous goal's idle window. " + context +
+        "Re-read the current goal and operator-control evidence. Choose one scoped next step with an "
+        "acceptance test. Explain the uncertainty it resolves or the correction it verifies. If blocked, "
+        "identify the blocker and do not repeat an unchanged action. Claim progress only with evidence. "
+        "If complete, show proof and tell the operator to disable continuous mode. Never submit real "
+        "applications without separate authorization."
+    ))
 
 
 def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
@@ -494,214 +583,26 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
     revision = wakes.queue_revision(control, state_dir)
     if revision is None:
         return "working"
-    receipt_id, receipt_time, pending = _activity(control)
-    goal = _latest_goal(control)
-    if receipt_id and value.get("last_checked_receipt") != receipt_id:
-        key = blocker(control, receipt_id)
-        if key:
-            count = value.get("blocker_repeats", 0) if key == value.get("last_blocker") else 0
-            value.update(last_blocker=key, blocker_repeats=count + 1)
-        value["last_checked_receipt"] = receipt_id
-
-    def unchanged() -> bool:
-        return (_settings(repo) == config and _latest_goal(control) == goal
-                and _activity(control) == (receipt_id, receipt_time, pending))
-
-    def dispatch_fence() -> wakes.Fence:
-        return wakes.Fence(repo, control, state_dir, revision, wakes.authority(repo), unchanged)
-    # In-flight local execution has priority over any external CI event.
-    # Never wake the agent to mutate the repo while a claimed request runs.
-    # A claimed execution must not be interrupted by a CI wake-up, but an
-    # explicit paused/completed/blocked goal still needs to be honored.
-    fence = None
-    if pending and goal.get("goal_state") == "waiting_for_ci":
-        lifecycle_action = None
-    else:
-        if goal.get("goal_state") == "waiting_for_ci":
-            fence = dispatch_fence()
-        value, lifecycle_action = _handle_goal_lifecycle(repo, control, state_dir, value, config,
-                                                         fence=fence, goal=goal)
-    if lifecycle_action in {"stop", "wait"}:
-        atomic_json(path, value)
-        return str(value["state"])
-    if lifecycle_action == "reconcile_ci":
-        # Read-only evidence check of the one registered project chat.
-        # A visible wake-up marker is not model acknowledgement; without a
-        # newer request or goal transition, bounded escalation still applies.
-        try:
-            session = browser.ensure_browser_running(verify_auth=True)
-            url = fence.binding["chat_url"]
-            if url:
-                target = browser._find_chatgpt_target(int(session["port"]), url)
-                if target and browser._page_contains(target, str(value["ci_delivery_marker"])):
-                    delivery = _ci_delivery(fence, goal)
-                    row = delivery.read()
-                    if row["phase"] != "observed":
-                        delivery.update(row, phase="observed")
-                    value["ci_delivery_phase"] = "observed"
-                    value["state"] = "ci_handoff_observed"
-                    value.pop("ci_probe_error", None)
-        except (browser.BrowserError, TimeoutError, OSError) as exc:
-            value["ci_probe_error"] = type(exc).__name__
-        atomic_json(path, value)
-        return str(value["state"])
-    if lifecycle_action == "resume_ci":
-        delivery = _ci_delivery(fence, goal)
-        row = delivery.read()
-        session = browser.ensure_browser_running(verify_auth=True)
-        url = fence.binding["chat_url"]
-        if not url:
-            raise browser.BrowserError("project has no bound automation chat")
-        target = browser._find_chatgpt_target(int(session["port"]), url)
-        if target is None:
-            target = cdp.create_target(int(session["port"]), url, background=True)
-            target, _ = browser.wait_for_authenticated(
-                int(session["port"]), target=target, chat_url=url, timeout=30.0
-            )
-        conclusion = str(value.get("ci_conclusion") or "unknown")
-        prompt = (
-            str(value["ci_delivery_marker"]) + ": The exact GitHub Actions run recorded in the durable "
-            f"waiting_for_ci goal reached terminal conclusion {conclusion!r}. Re-read the "
-            "existing goal and CI evidence, verify the expected head/PR state, and continue "
-            "exactly once. If CI failed, diagnose before mutation. If CI succeeded, perform "
-            "the already-approved next gated action. Do not create a parallel goal and do not "
-            "claim completion without receipts/live proof."
-        )
-        value["state"] = "ci_delivery_uncertain"
-        value["last_resume_at"] = time.time()
-        atomic_json(path, value)
-
-        def record_ci_dispatch() -> None:
-            nonlocal row
-            row = delivery.update(row, dispatch=dict(value["ci_dispatch"]))
-            atomic_json(path, value)
-
-        try:
-            # This only proves the browser submit step, never consumption.
-            value["ci_dispatch"] = {}
-            browser.send_message(target, prompt, wait_for_response=False, expected_chat_url=url,
-                                 required_route=fence.binding["route"], evidence=value["ci_dispatch"],
-                                 before_dispatch=lambda: fence.guard(record_ci_dispatch), verify_reservation=True)
-        except Exception as exc:
-            # The browser may have clicked before disconnecting. Reconcile
-            # the bound conversation; do NOT send again on restart.
-            value["ci_delivery_phase"] = "uncertain"
-            value["ci_delivery_error"] = type(exc).__name__
-            atomic_json(path, value)
-            raise
-        delivery.update(row, phase="submitted_unverified")
-        value["ci_delivery_phase"] = "submitted_unverified"
-        value["state"] = "recovering"
-        atomic_json(path, value)
-        return str(value["state"])
-    if pending:
-        new_state, _ = _decision(
-            value, receipt_id=receipt_id, receipt_time=receipt_time, pending=True,
-            busy=False, now=time.time(), idle_seconds=config["idle_seconds"],
-            recovery_seconds=config["recovery_seconds"],
-        )
-        if _pending_stale(control, time.time()):
-            new_state["state"] = "stalled_pending"
-            new_state = _report_stall(repo, config, new_state, reason="pending")
-        atomic_json(path, new_state)
-        return str(new_state["state"])
-    # Escalation must not depend on a healthy browser/CDP connection. An
-    # unknown send can remain invisible to all DOM probes indefinitely.
-    fence = dispatch_fence()
-    idle, prior = _idle_history(fence, value, goal, time.time())
-    if receipt_id != value.get("receipt_id"):
-        value.update(receipt_id=receipt_id, queue_moved_at=receipt_time or time.time())
-    marker = str(value.get("idle_resume_marker") or "")
-    action = wakes.transition(
-        {"reserved_at": value.get("idle_resume_at")} if marker else None,
-        time.time(), config["recovery_seconds"],
-    )
-    if action == "stall":
-        value["state"] = "stalled_idle_handoff"
-        value["idle_resume_error"] = "No verified decision or accepted goal revision before handoff deadline"
-        value = _report_stall(repo, config, value, reason="idle")
-        atomic_json(path, value)
-        return str(value["state"])
-    if int(value.get("attempts", 0)) and not marker:
-        value["state"] = "stalled_legacy_continuation_unverified"
-        value["idle_resume_error"] = "Old continuation lacks delivery marker; manual reconciliation required"
-        value = _report_stall(repo, config, value, reason="idle")
-        atomic_json(path, value)
-        return str(value["state"])
-    session = browser.ensure_browser_running(verify_auth=True)
-    url = fence.binding["chat_url"]
-    if not url:
-        raise browser.BrowserError("project has no bound automation chat")
-    target = browser._find_chatgpt_target(int(session["port"]), url)
-    if target is None:
-        target = cdp.create_target(int(session["port"]), url, background=True)
-        target, _ = browser.wait_for_authenticated(int(session["port"]), target=target, chat_url=url, timeout=30.0)
-    busy = bool(browser._assistant_snapshot(target).get("busy"))
-    # A prior intent can have been accepted despite an unknown CDP result.
-    # Read only the exact bound conversation, never submit again on restart.
-    if action == "observe":
-        try:
-            if browser._page_contains(target, marker):
-                if prior is not None and prior["phase"] != "observed":
-                    idle.update(prior, phase="observed")
-                value["idle_resume_phase"] = "observed"
-                value.pop("idle_resume_probe_error", None)
-        except (browser.BrowserError, TimeoutError, OSError) as exc:
-            value["idle_resume_probe_error"] = type(exc).__name__
-        value["state"] = ("idle_handoff_observed" if value.get("idle_resume_phase") == "observed"
-                          else "idle_delivery_uncertain" if value.get("idle_resume_phase") == "uncertain"
-                          else "recovering")
-        atomic_json(path, value)
-        return str(value["state"])
-    value, action = _decision(
-        value, receipt_id=receipt_id, receipt_time=receipt_time, pending=False,
-        busy=busy, now=time.time(), idle_seconds=config["idle_seconds"],
-        recovery_seconds=config["recovery_seconds"],
-    )
-    if action == "resume":
-        if browser._context_limit_warning(target):
-            raise browser.BrowserError("context limit requires rollover before continuation")
-        prompt = (
-            "DO_AGAIN_LIVENESS_CONTINUE: This project has an active continuous development "
-            "goal, but no verified decision has appeared within the configured "
-            "idle window. Re-read your current task, operator-control evidence, and goal; "
-            "choose exactly one scoped high-value next development step with an acceptance "
-            "test and issue a Do Again request. Do not claim progress without its receipt. "
-            "If truly complete, explicitly explain the proof and tell the operator to disable "
-            "continuous mode. If blocked, identify the precise blocker and do not repeat an "
-            "unchanged action. Never submit real applications without separate authorization."
-        )
-        # Persist a deterministic marker before any uncertain browser side
-        # effect, so a crash/restart cannot duplicate this continuation.
-        marker = "DO_AGAIN_LIVENESS_CONTINUE token=" + request_fingerprint(idle.identity)[:20]
-        value["attempts"] = 1
-        value["last_resume_at"] = time.time()
-        value["idle_resume_at"] = value["last_resume_at"]
-        value["idle_resume_marker"] = marker
-        value["idle_resume_phase"] = "uncertain"
-        value["state"] = "idle_delivery_uncertain"
-        row = idle.claim(fence, value["idle_resume_at"], marker)
-        atomic_json(path, value)
-
-        def record_idle_dispatch() -> None:
-            nonlocal row
-            row = idle.update(row, dispatch=dict(value["idle_dispatch"]))
-            atomic_json(path, value)
-
-        try:
-            value["idle_dispatch"] = {}
-            browser.send_message(target, marker + ": " + prompt, wait_for_response=False,
-                                 expected_chat_url=url, required_route=fence.binding["route"],
-                                 evidence=value["idle_dispatch"],
-                                 before_dispatch=lambda: fence.guard(record_idle_dispatch), verify_reservation=True)
-        except Exception as exc:
-            value["idle_resume_probe_error"] = type(exc).__name__
-            atomic_json(path, value)
-            raise
-        idle.update(row, phase="submitted_unverified")
-        value["idle_resume_phase"] = "submitted_unverified"
-        value["state"] = "recovering"
-    elif action in {"report", "report_busy"}:
-        value = _report_stall(repo, config, value, reason="busy" if action == "report_busy" else "idle")
+    now = time.time()
+    queue = queue_snapshot(control, now)
+    receipt_time, receipt_id = queue.latest
+    key = queue.latest_blocker
+    repeats = sum(row["blocker"] == key for row in queue.receipts.values()) if key else 0
+    value.update(last_checked_receipt=receipt_id, last_blocker=key, blocker_repeats=repeats)
+    value, action = _handle_goal_lifecycle(repo, control, state_dir, value, config, queue=queue)
+    if action not in ("stop", "wait"):
+        if queue.pending:
+            value, _ = _decision(value, receipt_id=receipt_id, receipt_time=receipt_time, pending=True, busy=None,
+                                 now=now, idle_seconds=config["idle_seconds"], recovery_seconds=config["recovery_seconds"])
+            if queue.stale(now):
+                value["state"] = "stalled_pending"
+                _report_stall(repo, config, value, reason="pending")
+        else:
+            fence = wakes.Fence(repo, control, state_dir, revision, wakes.authority(repo),
+                                lambda: _settings(repo) == config)
+            if action == "ci":
+                _ci_tick(fence, queue.goal, value, config)
+            else:
+                _idle_tick(fence, queue, value, config)
     atomic_json(path, value)
     return str(value["state"])

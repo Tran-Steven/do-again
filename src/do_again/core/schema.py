@@ -71,6 +71,38 @@ def ordinary_summary(value: Any) -> bool:
                               value, re.I))
 
 
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
+def checked_ci(ci: dict) -> dict:
+    if not isinstance(ci, dict):
+        raise OperatorError("continuation.ci must be an object")
+    repository = ci.get("repository")
+    run_id = ci.get("run_id")
+    head_sha = ci.get("head_sha")
+    if (not isinstance(repository, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", repository)
+            or any(part in {".", ".."} for part in repository.split("/"))):
+        raise OperatorError("continuation.ci.repository must identify an owner/repository")
+    if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
+        raise OperatorError("continuation.ci.run_id must be a positive integer")
+    if type(ci.get("run_attempt", 1)) is not int or ci.get("run_attempt", 1) <= 0:
+        raise OperatorError("continuation.ci.run_attempt must be a positive integer")
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
+        raise OperatorError("continuation.ci.head_sha must be a 40-character commit SHA")
+    result = {
+        "repository": repository,
+        "run_id": run_id,
+        "head_sha": head_sha.lower(),
+    }
+    if "run_attempt" in ci:
+        result["run_attempt"] = ci["run_attempt"]
+    return result
+
 def validate_request(
     request: Any,
     *,
@@ -159,28 +191,7 @@ def validate_request(
         if ci is not None:
             if goal_state != "waiting_for_ci":
                 raise OperatorError("continuation.ci is only valid for waiting_for_ci")
-            if not isinstance(ci, dict):
-                raise OperatorError("continuation.ci must be an object")
-            repository = ci.get("repository")
-            run_id = ci.get("run_id")
-            head_sha = ci.get("head_sha")
-            if not isinstance(repository, str) or not re.fullmatch(
-                r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", repository
-            ):
-                raise OperatorError("continuation.ci.repository must identify an owner/repository")
-            if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
-                raise OperatorError("continuation.ci.run_id must be a positive integer")
-            if type(ci.get("run_attempt", 1)) is not int or ci.get("run_attempt", 1) <= 0:
-                raise OperatorError("continuation.ci.run_attempt must be a positive integer")
-            if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
-                raise OperatorError("continuation.ci.head_sha must be a 40-character commit SHA")
-            normalized_continuation["ci"] = {
-                "repository": repository,
-                "run_id": run_id,
-                "head_sha": head_sha.lower(),
-            }
-            if "run_attempt" in ci:
-                normalized_continuation["ci"]["run_attempt"] = ci["run_attempt"]
+            normalized_continuation["ci"] = checked_ci(ci)
         elif goal_state == "waiting_for_ci":
             raise OperatorError("waiting_for_ci requires continuation.ci")
         if goal_id is not None:

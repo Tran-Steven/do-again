@@ -9,6 +9,7 @@ import re
 import time
 
 from ..browser import runtime
+from ..browser.dispatch import verified_chat_route
 from ..browser.errors import BrowserError, BrowserSubmissionUncertain
 from ..browser.notifications import challenge, marker_for
 from ..core.schema import request_fingerprint
@@ -39,7 +40,6 @@ def reservation(repo: Path, receipts: list[dict], token: str, mode: str, chat_ur
     prompt, _ = challenge(receipts, branch, token, mode)
     prior = proof.get("prior_user_turns")
     assistants = proof.get("prior_assistant_turns")
-    observed = proof.get("observed_route")
     if (type(first_seen) not in (int, float) or not math.isfinite(first_seen) or first_seen <= 0
             or type(prior) is not int or prior < 0 or type(assistants) is not int or assistants < 0
             or not _id(proof.get("target_id"))
@@ -48,11 +48,7 @@ def reservation(repo: Path, receipts: list[dict], token: str, mode: str, chat_ur
             or type(proof.get("prior_matches")) is not int or proof["prior_matches"] != 0
             or proof.get("prompt_sha256") != _digest(prompt)
             or proof.get("control_branch") != branch
-            or "required_route" not in proof or proof["required_route"] != required
-            or not isinstance(observed, dict) or observed.get("surface") != "Chat"
-            or not re.fullmatch(r"GPT-[0-9]+\.[0-9]+", str(observed.get("model")))
-            or observed.get("effort") not in ("Low", "Medium", "High", "Extra High")
-            or (required is not None and observed != required)):
+            or not verified_chat_route(proof, required)):
         raise BrowserSubmissionUncertain("unbound prompt, conversation turn, branch or Chat route")
     runtime.check_destination(chat_url, proof.get("chat_url", ""))
     ids = [receipt["request_id"] for receipt in receipts]

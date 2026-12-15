@@ -23,7 +23,7 @@ class DispatchEvidenceTests(unittest.TestCase):
         self.proof = {}
         mocks = ExitStack()
         self.addCleanup(mocks.close)
-        mocks.enter_context(patch.object(runtime, "_assistant_snapshot", return_value={"count": 3}))
+        mocks.enter_context(patch.object(runtime, "_assistant_snapshot", return_value={"count": 3, "busy": False}))
         mocks.enter_context(patch.object(runtime, "_context_limit_warning", return_value=""))
         mocks.enter_context(patch.object(runtime.time, "sleep"))
         self.evaluate = mocks.enter_context(patch.object(cdp, "evaluate"))
@@ -89,7 +89,7 @@ class DispatchEvidenceTests(unittest.TestCase):
         answer = dict(self.post, count=4, following=1, latest="bound reply", busy=False)
         self.evaluate.side_effect = [self.before, self.ready, self.post, answer, {**answer, **delta}]
         with patch.object(runtime, "_assistant_snapshot",
-                          side_effect=[{"count": 3}, answer, answer]):
+                          side_effect=[{"count": 3, "busy": False}, answer, answer]):
             return runtime.send_message(self.tab, "test", expected_chat_url=self.url,
                                         required_route=self.pin, evidence=self.proof)
 
@@ -125,6 +125,13 @@ class DispatchEvidenceTests(unittest.TestCase):
             path.write_text('{"surface":"Work","surface":"Chat","model":"GPT-6.2","effort":"High"}')
             with self.assertRaises(BrowserError):
                 project_route(repo)
+
+    def test_missing_busy_state_is_not_an_idle_tab(self):
+        for snapshot in ({}, {"busy": None}, {"busy": 0}):
+            with patch.object(runtime, "_assistant_snapshot", return_value=snapshot), self.assertRaises(BrowserError):
+                self.send(self.before, self.ready, self.post)
+        self.insert.assert_not_called()
+        self.enter.assert_not_called()
 
     def test_ambiguous_model_control_is_not_ignored_beside_a_valid_control(self):
         with self.assertRaises(BrowserError):

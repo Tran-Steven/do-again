@@ -83,6 +83,52 @@ class LocalSessionRecapTests(unittest.TestCase):
         self.assertEqual(report["totals"]["pending"], 1)
         self.assertEqual(report["recent_pending"][0]["request_id"], "old-pending-02")
 
+    def test_unrelated_and_undated_receipts_are_excluded_without_raw_details(self):
+        self.write_request("other-job", state="succeeded")
+        self.write_request("missing-time", state="succeeded")
+        self.write_request("unreadable", state="succeeded")
+        self.write_request("legacy-job", state="succeeded")
+        atomic_json(self.receipts / "other-job.json", {
+            "request_id": "other-job", "request_fingerprint": "unrelated",
+            "finished_at_utc": self.now.isoformat(), "state": "succeeded"})
+        atomic_json(self.receipts / "missing-time.json", {"request_id": "missing-time", "state": "succeeded"})
+        (self.receipts / "unreadable.json").write_text("{")
+        atomic_json(self.state / "browser_status.json", {"state": "SECRET_PAYLOAD", "pending_receipts": True})
+        atomic_json(self.state / "liveness.json", {"state": "SECRET_PAYLOAD", "issue_number": "SECRET_PAYLOAD"})
+        atomic_json(self.state / "incidents" / "SECRET_PAYLOAD.json", {})
+        report = build_summary(self.layout, since=self.since, now=self.now)
+        self.assertEqual(report["totals"], dict(succeeded=1, failed_or_blocked=0, pending=2))
+        self.assertEqual(report["receipt_evidence"], {
+            "matched": 0, "legacy": 1, "invalid": 2, "incomplete": 1, "repeated_blockers": 0,
+        })
+        self.assertNotIn("SECRET_PAYLOAD", json.dumps(report))
+        self.assertIn("legacy, fingerprint unverified", render_summary(report))
+
+    def test_durable_holds_and_uncertainty_remain_visible_even_with_empty_outbox(self):
+        for status, hold in (("submission_uncertain", None), ("ready", "browser_submission_uncertain.json"),
+                             ("ready", "browser_delivery_holds/hold.json")):
+            atomic_json(self.state / "browser_status.json", {"state": status, "pending_receipts": 0})
+            if hold:
+                atomic_json(self.state / hold, {"error": "PRIVATE_MARKER"})
+            report = build_summary(self.layout, since=self.since, now=self.now)
+            self.assertTrue(report["browser_delivery_held"])
+            self.assertIn("Browser delivery is unresolved", render_summary(report))
+            self.assertNotIn("PRIVATE_MARKER", json.dumps(report))
+            if hold:
+                (self.state / hold).unlink()
+
+    def test_matching_receipts_and_repeat_failures_do_not_imply_a_useful_decision(self):
+        from do_again.core.schema import request_fingerprint
+        for rid in ("failed-job-1", "failed-job-2"):
+            self.write_request(rid, state="failed")
+            request = json.loads((self.requests / f"{rid}.json").read_bytes())
+            path = self.receipts / f"{rid}.json"
+            atomic_json(path, json.loads(path.read_bytes()) | {"request_fingerprint": request_fingerprint(request)})
+        report = build_summary(self.layout, since=self.since, now=self.now)
+        self.assertEqual(report["receipt_evidence"]["matched"], 2)
+        self.assertEqual(report["receipt_evidence"]["repeated_blockers"], 1)
+        self.assertEqual(report["latest_review"], "none")
+
     def test_no_receipt_never_claims_feature_shipped(self):
         self.write_request("feature-in-progress-01")
         report = build_summary(self.layout, since=self.since, now=self.now)
@@ -107,8 +153,10 @@ class LocalSessionRecapTests(unittest.TestCase):
         rendered = render_summary(report)
         path = save_summary(self.layout, report, rendered)
         self.assertTrue(path.is_file())
+        second = save_summary(self.layout, report, "Another report")
+        self.assertNotEqual(path, second)
         self.assertEqual(path.read_text(encoding="utf-8"), rendered)
-        self.assertEqual((self.state/"session_reports/latest.md").read_text(encoding="utf-8"), rendered)
+        self.assertEqual((self.state/"session_reports/latest.md").read_text(encoding="utf-8"), "Another report")
         self.assertEqual(json.loads((self.state/"session_reports/latest.json").read_text())["totals"]["succeeded"], 1)
         self.assertFalse((self.repo/"session_reports").exists())
         self.assertFalse((self.control/"session_reports").exists())
