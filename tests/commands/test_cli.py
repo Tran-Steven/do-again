@@ -272,9 +272,11 @@ class CliOnboardingTests(unittest.TestCase):
         self.assertEqual(kwargs["expected_chat_url"], self.target.url)
         kwargs["evidence"].update(target_id=target.id, chat_url=target.url, required_route=kwargs["required_route"],
                                   observed_route=self.route, prior_matches=0, prior_user_turns=4,
+                                  prior_assistant_turns=4, prior_user_id="prior-user",
                                   prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
         kwargs["before_dispatch"]()
         self.assertTrue(self.pending.is_file())
+        self.assertIs(kwargs["before_press"](), True)
         self.requests.append(request)
         if self.uncertain:
             raise BrowserSubmissionUncertain("synthetic disconnect after Enter")
@@ -339,6 +341,16 @@ class CliOnboardingTests(unittest.TestCase):
         for secret in ("PRIVATE_DATA", "chatgpt.com", "setup verification", str(self.repo)):
             self.assertNotIn(secret, record)
         self.assertEqual(json.loads(record)["dispatch"]["observed_route"], self.route)
+
+    def test_verify_cannot_press_after_pause_resume_during_reservation(self):
+        self._verification()
+        status = self.admission.return_value
+        self.admission.side_effect = [status, status, status | {"epoch": status["epoch"] + 2}]
+        self.assertIn("changed before dispatch", self._verify(1))
+        self.assertTrue(self.pending.is_file())
+        self.assertEqual(self.requests, [])
+        self._verify(1, timeout=.1)
+        self.send.assert_called_once()
 
     def test_verification_refuses_a_split_read_write_destination_before_browser_access(self):
         self._verification()

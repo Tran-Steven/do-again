@@ -14,6 +14,7 @@ import time
 import uuid
 
 from ..browser import BrowserError, cdp, ensure_browser_running, project_record, runtime as browser_runtime
+from ..browser.dispatch import verified_chat_route
 from ..browser.errors import BrowserSubmissionUncertain
 from ..browser.runtime import _assistant_snapshot, _find_chatgpt_target, send_message
 from ..core import read_canary
@@ -105,6 +106,9 @@ def _verification_authority(layout) -> str:
         raise ServiceError("verification requires active project admission") from exc
 
 
+_SAVED_ROUTE_FIELDS = ("observed_route", "required_route", "prior_matches", "prompt_sha256")
+
+
 def _send_verification(layout, binding: dict, pending: Path, timeout: float) -> None:
     authority = _verification_authority(layout)
     target = _verification_target(binding["chat_url"], timeout)
@@ -114,21 +118,33 @@ def _send_verification(layout, binding: dict, pending: Path, timeout: float) -> 
                     prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
     evidence = {}
 
-    def reserve() -> None:
+    def guard() -> None:
         _control_guard(layout)
         if (runtime_layout(layout.repo) != layout or _verification_binding(layout) != binding
                 or _verification_authority(layout) != authority):
             raise ServiceError("verification destination or service changed before dispatch")
+
+    def reserve() -> None:
+        guard()
         if (not wakes.verified_dispatch(dict(identity, binding=binding), evidence)
                 or not evidence.get("target_id") or evidence["target_id"] != target.id):
             raise BrowserError("verification lacks exact Chat route, tab or prompt evidence")
-        proof = {key: evidence[key] for key in ("observed_route", "required_route", "prior_matches", "prompt_sha256")}
+        proof = {key: evidence[key] for key in _SAVED_ROUTE_FIELDS}
         row = dict(identity, dispatch=proof, dispatch_sha256=request_fingerprint(evidence))
         reserve_bytes(pending, canonical_json(dict(row, reservation_sha256=request_fingerprint(row))) + b"\n")
 
+    def before_press() -> bool:
+        saved = read_record(pending)
+        if (saved.get("dispatch_sha256") != request_fingerprint(evidence)
+                or saved.get("authority_sha256") != authority or _pending_request(saved, binding) != request):
+            return False
+        guard()
+        return True
+
     try:
         send_message(target, prompt, timeout=180.0, wait_for_response=False, expected_chat_url=binding["chat_url"],
-                     required_route=binding["route"], evidence=evidence, before_dispatch=reserve, verify_reservation=True)
+                     required_route=binding["route"], evidence=evidence, before_dispatch=reserve,
+                     before_press=before_press, verify_reservation=True)
         if not pending.exists():
             raise BrowserSubmissionUncertain("missing verification reservation")
     except (BrowserSubmissionUncertain, TimeoutError, OSError) as exc:
@@ -150,9 +166,12 @@ def _pending_request(row: dict, binding: dict) -> dict:
         raise ServiceError("unresolved or changed setup verification. Inspect the private verification journal.")
     expected = _verification_request(rid, parse_utc(request.get("issued_at_utc")))
     prompt = _verification_prompt(expected, binding["branch"])
+    proof = row["dispatch"]
     if (request_fingerprint(request) != request_fingerprint(expected)
             or hashlib.sha256(prompt.encode()).hexdigest() != row.get("prompt_sha256")
-            or not wakes.verified_dispatch(dict(row, binding=binding), dict(row["dispatch"], chat_url=binding["chat_url"]))):
+            or set(proof) != set(_SAVED_ROUTE_FIELDS) or not verified_chat_route(proof, binding["route"])
+            or type(proof["prior_matches"]) is not int or proof["prior_matches"] != 0
+            or proof["prompt_sha256"] != row["prompt_sha256"]):
         raise ServiceError("verification reservation does not match this request, prompt or Chat route")
     return expected
 
