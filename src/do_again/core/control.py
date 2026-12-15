@@ -95,6 +95,16 @@ def verify_control_checkout(repo: Path, control: Path, *, detached: bool = True)
         raise OperatorError("control checkout must be detached")
 
 
+def verified_control_address(repo: Path, control: Path, remote: str, *, detached: bool = False) -> str:
+    """Require the same linked project and effective read/write destination."""
+    verify_control_checkout(repo, control, detached=detached)
+    address = origin_address(repo, remote)
+    if (origin_address(control, remote) != address
+            or ":" not in address and (repo / address).resolve() != (control / address).resolve()):
+        raise OperatorError("control remote differs from project")
+    return address
+
+
 def _invalid_constant(_):
     raise OperatorError("non-finite control value")
 
@@ -279,7 +289,7 @@ def single_path_commit(control: Path, base: str, relative: Path, raw: bytes, mes
 
 
 def push_control(control: Path, remote: str, branch: str, base: str, commit: str, *,
-                 record: tuple[Path, bytes] | None, git, timeout: float) -> None:
+                 record: tuple[Path, bytes] | None, git, timeout: float, expected_address: str | None = None) -> None:
     """Compare and swap one exact tip. Only explicit sync may supply a full fast-forward."""
     def inspect(*args):
         result = control_git(control, *args)
@@ -308,7 +318,9 @@ def push_control(control: Path, remote: str, branch: str, base: str, commit: str
                 or inspect("cat-file", "blob", blob) != raw):
             raise OperatorError("control publication does not match its reservation")
     try:
-        origin_address(control, remote)
+        address = origin_address(control, remote)
+        if expected_address is not None and address != expected_address:
+            raise OperatorError("control destination changed before publication")
         git("push", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:{base}",
             "--", remote, f"{commit}^{{commit}}:{ref}", timeout=timeout)
     except subprocess.TimeoutExpired:

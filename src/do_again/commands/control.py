@@ -21,6 +21,7 @@ from ..core.persistence import reserve_bytes, sync_directory
 from ..core.control import (
     CANCELLATION_BYTES, CONTROL_RECORD_BYTES, CONTROL_STATUS, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head,
     control_git, control_records_at, control_stat, push_control, read_record, single_path_commit, valid_cancellation,
+    verified_control_address,
 )
 from ..core.progress import STOP_STATES, queue_snapshot, receipt_status
 from ..core.schema import OperatorError, REQUEST_ID_RE, canonical_json, parse_utc, request_fingerprint, validate_request
@@ -38,8 +39,8 @@ def _verification_binding(layout) -> dict:
     url = str(record.get("chat_url") or "")
     if not browser_runtime._chat_id(url):
         raise ServiceError("project has no bound automation chat; run do-again setup")
-    remote = _verification_git(layout, "remote", "get-url", layout.remote)
-    if (remote.returncode or not remote.stdout.strip() or record.get("remote_url") != remote.stdout.decode().strip()
+    address = verified_control_address(layout.repo, layout.control_worktree, layout.remote)
+    if (record.get("remote_url") != address
             or record.get("control_branch") != layout.branch or record.get("repo") != str(layout.repo)):
         raise ServiceError("verification project, remote or control branch differs from the bound chat")
     return dict(project=str(layout.repo), control=str(layout.control_worktree), branch=layout.branch,
@@ -114,6 +115,7 @@ def _send_verification(layout, binding: dict, pending: Path, timeout: float) -> 
     evidence = {}
 
     def reserve() -> None:
+        _control_guard(layout)
         if (runtime_layout(layout.repo) != layout or _verification_binding(layout) != binding
                 or _verification_authority(layout) != authority):
             raise ServiceError("verification destination or service changed before dispatch")
@@ -272,11 +274,19 @@ def _control_guard(layout, head: str | None = None) -> None:
         raise ServiceError(str(exc)) from exc
 
 
-def _operator_snapshot(layout, rid: str) -> tuple[str, dict]:
+def _operator_address(layout, expected: str | None = None) -> str:
+    address = verified_control_address(layout.repo, layout.control_worktree, layout.remote)
+    if expected is not None and (address != expected or runtime_layout(layout.repo) != layout):
+        raise ServiceError("operator control destination changed")
+    return address
+
+
+def _operator_snapshot(layout, rid: str, address: str) -> tuple[str, dict]:
     control = layout.control_worktree
     if control.is_symlink() or layout.state_dir.is_symlink():
         raise ServiceError("indirect control or local state")
     head, records = _verification_records(layout, rid, 30, kinds=("requests", "claims", "receipts", "cancellations"))
+    _operator_address(layout, address)
     request = records.get("requests")
     if not head or not isinstance(request, dict) or request.get("request_id") != rid:
         raise ServiceError("could not verify the exact remote request")
@@ -287,7 +297,7 @@ def _advance_control(layout, head: str, request: dict) -> None:
     control, rid = layout.control_worktree, request["request_id"]
     _control_guard(layout)
     if _verification_git(layout, "merge", "--ff-only", "--no-edit", "--no-autostash",
-                         "--no-overwrite-ignore", head).returncode:
+                         "--no-overwrite-ignore", f"{head}^{{commit}}").returncode:
         raise ServiceError("control checkout needs reconciliation")
     _control_guard(layout, head)
     path = control / "automation/do_again/requests" / f"{rid}.json"
@@ -295,15 +305,16 @@ def _advance_control(layout, head: str, request: dict) -> None:
         raise ServiceError("local request differs from remote control evidence")
 
 
-def _publish_operator_record(layout, head: str, relative: Path, value: dict, message: str, check) -> None:
+def _publish_operator_record(layout, head: str, relative: Path, value: dict, message: str, check, address: str) -> None:
     raw = canonical_json(value)
     if len(raw) > CONTROL_RECORD_BYTES:
         raise ServiceError("control record is too large to verify")
     commit = single_path_commit(layout.control_worktree, head, relative, raw, message, immutable=True)
     _control_guard(layout, head)
     check()
+    _operator_address(layout, address)
     push_control(layout.control_worktree, layout.remote, layout.branch, head, commit,
-                 record=(relative, raw), git=partial(_verification_git, layout), timeout=30)
+                 record=(relative, raw), git=partial(_verification_git, layout), timeout=30, expected_address=address)
 
 
 def _cancel_guard(layout, rid: str) -> None:
@@ -315,8 +326,8 @@ def _cancel_guard(layout, rid: str) -> None:
             raise ServiceError("request has a claim, receipt or local execution evidence")
 
 
-def _cancel_snapshot(layout, rid: str) -> tuple[str, dict, dict | None]:
-    head, records = _operator_snapshot(layout, rid)
+def _cancel_snapshot(layout, rid: str, address: str) -> tuple[str, dict, dict | None]:
+    head, records = _operator_snapshot(layout, rid, address)
     request = records["requests"]
     if "claims" in records or "receipts" in records:
         raise ServiceError("request is already claimed or terminal")
@@ -336,7 +347,8 @@ def cancel_request(request_id: str, path: str = ".", *, reason: str | None = Non
         if not REQUEST_ID_RE.fullmatch(request_id):
             raise ServiceError("invalid request id")
         layout = runtime_layout(find_repo(path))
-        head, request, existing = _cancel_snapshot(layout, request_id)
+        address = _operator_address(layout)
+        head, request, existing = _cancel_snapshot(layout, request_id, address)
         marker = existing
         if marker is None:
             marker = dict(schema_version=1, request_id=request_id, request_fingerprint=request_fingerprint(request),
@@ -346,8 +358,8 @@ def cancel_request(request_id: str, path: str = ".", *, reason: str | None = Non
                 raise ServiceError("invalid or oversized cancellation")
             relative = Path("automation/do_again/cancellations") / f"{request_id}.json"
             _publish_operator_record(layout, head, relative, marker, f"Do Again cancel {request_id}",
-                                     lambda: _cancel_guard(layout, request_id))
-            _, _, confirmed = _cancel_snapshot(layout, request_id)
+                                     lambda: _cancel_guard(layout, request_id), address)
+            _, _, confirmed = _cancel_snapshot(layout, request_id, address)
             if confirmed != marker:
                 raise ServiceError("cancellation publication could not be confirmed")
         public = {k: marker[k] for k in ("schema_version", "request_id", "request_fingerprint", "state")}
@@ -377,8 +389,8 @@ def _retry_guard(layout, request: dict, receipt: dict) -> None:
         raise ServiceError("local execution and terminal receipt do not match")
 
 
-def _retry_parent(layout, rid: str) -> tuple[str, dict, dict]:
-    head, records = _operator_snapshot(layout, rid)
+def _retry_parent(layout, rid: str, address: str) -> tuple[str, dict, dict]:
+    head, records = _operator_snapshot(layout, rid, address)
     request, receipt = records["requests"], records.get("receipts")
     if (not isinstance(receipt, dict) or receipt_status(rid, request, receipt) != "matched"
             or receipt.get("state") not in ("failed", "blocked")
@@ -471,7 +483,8 @@ def retry_request(request_id: str, path: str = ".") -> int:
         if not REQUEST_ID_RE.fullmatch(request_id):
             raise ServiceError("invalid request id")
         layout = runtime_layout(find_repo(path))
-        head, request, receipt = _retry_parent(layout, request_id)
+        address = _operator_address(layout)
+        head, request, receipt = _retry_parent(layout, request_id, address)
         new_id = "retry-" + request_fingerprint({"retry_parent": request_id})[:32]
         existing = _existing_retry(layout, head, request, receipt, new_id)
         if existing is None:
@@ -481,8 +494,8 @@ def retry_request(request_id: str, path: str = ".") -> int:
             validate_request(child, max_ttl_seconds=int(policy.get("max_request_ttl_seconds", 3600)))
             relative = Path("automation/do_again/requests") / f"{new_id}.json"
             _publish_operator_record(layout, head, relative, child, f"Do Again retry {request_id} as {new_id}",
-                                     lambda: _retry_guard(layout, request, receipt))
-            tip, original, terminal = _retry_parent(layout, request_id)
+                                     lambda: _retry_guard(layout, request, receipt), address)
+            tip, original, terminal = _retry_parent(layout, request_id, address)
             confirmed = _existing_retry(layout, tip, original, terminal, new_id)
             if not confirmed or request_fingerprint(confirmed) != request_fingerprint(child):
                 raise ServiceError("retry could not be confirmed. Reconcile the original ID before proceeding")

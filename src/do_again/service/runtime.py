@@ -26,7 +26,7 @@ from ..browser import (
     stop_if_unused,
 )
 from ..core.agent import Agent
-from ..core.control import CONTROL_STATUS, clean_control_head, origin_address, read_record_bytes, verify_control_checkout
+from ..core.control import CONTROL_STATUS, clean_control_head, origin_address, read_record_bytes, verified_control_address
 from ..core.schema import OperatorError
 from ..supervisor.admission import reject_legacy_runtime
 from ..platforms.detect import detect_platform
@@ -252,11 +252,9 @@ def _ensure_control_worktree(layout: RuntimeLayout, *, head: str | None = None) 
         head = head or _ensure_remote_control_branch(layout, create=False)
         _run(["git", "-C", str(layout.repo), "worktree", "add", "--detach", str(control), f"{head}^{{commit}}"])
     try:
-        verify_control_checkout(layout.repo, control, detached=created)
+        verified_control_address(layout.repo, control, layout.remote, detached=created)
         status = _run(["git", "-C", str(control), *CONTROL_STATUS]).stdout
         clean_control_head(status, layout.branch, head if created else None)
-        if origin_address(control, layout.remote) != _control_address(layout):
-            raise OperatorError("control remote differs from project")
     except OperatorError as exc:
         raise ServiceError(f"control worktree is dirty or unrelated: {exc}") from exc
 

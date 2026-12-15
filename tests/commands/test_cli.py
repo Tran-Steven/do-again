@@ -246,8 +246,8 @@ class CliOnboardingTests(unittest.TestCase):
         git(root, "clone", "-b", "operator-control", remote, str(self.publisher))
         git(self.publisher, "config", "user.name", "Test")
         git(self.publisher, "config", "user.email", "test@example.invalid")
-        git(root, "clone", "-b", "main", remote, str(self.layout.control_worktree))
-        git(self.layout.control_worktree, "remote", "set-url", "origin", remote)
+        self.layout.control_worktree.parent.mkdir(parents=True, exist_ok=True)
+        git(self.repo, "worktree", "add", "--detach", str(self.layout.control_worktree), "HEAD")
         self.binding = browser.register_project(self.repo, remote_url=remote, control_branch=self.layout.branch,
                                                 chat_url="https://chatgpt.com/c/project")
         self.target = SimpleNamespace(id="project", url=self.binding["chat_url"])
@@ -339,6 +339,14 @@ class CliOnboardingTests(unittest.TestCase):
         for secret in ("PRIVATE_DATA", "chatgpt.com", "setup verification", str(self.repo)):
             self.assertNotIn(secret, record)
         self.assertEqual(json.loads(record)["dispatch"]["observed_route"], self.route)
+
+    def test_verification_refuses_a_split_read_write_destination_before_browser_access(self):
+        self._verification()
+        git(self.repo, "remote", "set-url", "--push", "origin", str(self.repo.parent / "different.git"))
+        self._verify(1)
+        self.start.assert_not_called()
+        self.send.assert_not_called()
+        self.assertFalse(self.pending.exists())
 
     def test_verify_withholds_success_when_lock_release_fails_after_completion(self):
         self._verification()
@@ -673,6 +681,36 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertEqual(cancel_request(self.rid, str(self.repo), reason=reason), code)
         self.assertNotIn("synthetic-private", output.getvalue())
         return output.getvalue()
+
+    def test_clean_clone_with_matching_tip_is_not_the_linked_control_checkout(self):
+        self._cancel_fixture()
+        remote = self.repo.parent / "origin.git"
+        control = self.layout.control_worktree
+        git(self.repo, "worktree", "remove", str(control))
+        git(self.repo, "clone", "-b", "operator-control", str(remote), str(control))
+        with patch.object(commands, "_verification_records") as lookup:
+            self._cancel(1)
+            self._retry(1)
+            lookup.assert_not_called()
+
+    def test_control_address_change_after_planning_cannot_redirect_the_cancellation(self):
+        self._cancel_fixture()
+        root = self.repo.parent
+        remote, other = root / "origin.git", root / "different.git"
+        git(root, "clone", "--bare", str(remote), str(other))
+        base = git(remote, "rev-parse", "operator-control").stdout
+        commit = commands.single_path_commit
+
+        def redirect(*args, **kwargs):
+            result = commit(*args, **kwargs)
+            git(self.repo, "remote", "set-url", "origin", str(other))
+            return result
+
+        with patch.object(commands, "single_path_commit", side_effect=redirect) as planned:
+            self._cancel(1)
+            planned.assert_called_once()
+        for repo in (remote, other):
+            self.assertEqual(git(repo, "rev-parse", "operator-control").stdout, base)
 
     def test_cancel_refuses_claimed_request(self):
         self._cancel_fixture()
