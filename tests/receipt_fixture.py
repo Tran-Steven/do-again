@@ -158,6 +158,8 @@ def transition_sender(response, url="https://chatgpt.com/c/new", *, after_reserv
         options["before_dispatch"]()
         if after_reserve:
             after_reserve(proof)
+        if options["before_press"]() is not True:
+            raise AssertionError("lost transition authority")
         proof.update(accepted_chat_url=url, accepted_user_turns=1,
                      reply_sha256=hashlib.sha256(response.encode()).hexdigest())
         return {"dispatch": proof.copy(), "response": response, "chat_url": url}

@@ -1585,7 +1585,12 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
             persist("dispatching", dispatch_reserved=True, dispatch=json.loads(json.dumps(dispatch)))
             check_binding(verify_source=True)
 
-        result = send_message(target, prompt, timeout=180.0, before_dispatch=reserve,
+        def still_current():
+            check_binding(verify_source=True)
+            verify_storage()
+            return reserved and tx["state"] == "dispatching" and tx.get("dispatch") == dispatch
+
+        result = send_message(target, prompt, timeout=180.0, before_dispatch=reserve, before_press=still_current,
                               expected_chat_url=CHATGPT_URL, required_route=route,
                               evidence=dispatch, verify_reservation=True)
         if not reserved or tx["state"] != "dispatching":

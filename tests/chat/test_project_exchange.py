@@ -150,6 +150,54 @@ class ProjectExchangeTests(unittest.TestCase):
             self.step(review)
         self.assertEqual(self.ui.enter.call_count, 2)
 
+    def test_loss_of_acceptance_or_active_file_cannot_open_another_submission(self):
+        self.deliver()
+        next(self.root.glob("*.json")).unlink()
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver()
+        self.ui.enter.assert_called_once()
+
+    def test_lost_acceptance_polls_without_resend_and_times_out_across_restart(self):
+        review = self.review(response_seconds=45)
+        self.ui.lost = True
+        self.assertEqual(self.step(review)["state"], "waiting")
+        self.ui.answers.return_value = self.response | {"busy": True}
+        self.assertEqual(self.step(replace(review))["state"], "waiting")
+        for attempt in (lambda: self.step(replace(review, key="different")), self.deliver):
+            with self.assertRaises(BrowserSubmissionUncertain):
+                attempt()
+        with patch.object(exchange.time, "time", return_value=time.time()+46):
+            held = self.step(review)
+            self.assertEqual(held["state"], "hold")
+            self.assertTrue(held["unresolved"])
+        self.ui.answers.return_value = self.response
+        self.assertEqual(self.step(replace(review)), held)
+        self.assertTrue((self.root / "pending.json").exists())
+        self.ui.enter.assert_called_once()
+
+    def test_reply_proof_rejects_rewritten_decision_even_with_a_fresh_file_checksum(self):
+        review = self.review()
+        self.step(review)
+        self.assertEqual(self.step(review, "stop")["state"], "stop")
+        path = next(self.root.glob("*.decision"))
+        row = exchange._record(path)
+        row["decision"]["action"] = "propose"
+        path.unlink()
+        exchange._reserve(path, row)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.step(review)
+        self.ui.enter.assert_called_once()
+
+    def test_earlier_unrelated_delivery_survives_review_attempt(self):
+        self.ui.lost = True
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver()
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.step(self.review())
+        self.assertFalse((self.root / "review.owner").exists())
+        self.assertEqual(self.receive().assistant_id, "reply-5")
+        self.ui.enter.assert_called_once()
+
     def test_expiry_or_reduced_byte_budget_cannot_start_a_review_turn(self):
         with self.assertRaises(BrowserError):
             self.step(self.review(deadline=1))
