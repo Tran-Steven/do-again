@@ -31,7 +31,7 @@ durable receipt + local ledger
         +--> project ChatGPT conversation (optional)
 ~~~
 
-The Git control branch is the source of truth for requests and receipts. Local ledgers and Git-backed claims provide exact-once and replay protection. The browser layer is optional and does not replace Git transport.
+The Git control branch records requests and receipts. Local ledgers and Git-backed claims guard against replay. [Recovery and evidence](docs/delivery-qualification.md#recovery-evidence-on-december-14) explains what survives a restart and when the runner must stop.
 
 The [dedicated macOS execution-user preview](docs/macos-execution.md) provides a separately installed supervisor and synthetic enforcement probes. The Agent source routes admitted script/test execution through this authenticated broker. Legacy runtime preparation, install, restart and foreground run now fail closed; engineering automation remains held until immutable daemon deployment, scoped repository brokers and remaining production gates pass. These source changes do not retrofit confinement into older copied installations.
 
@@ -51,32 +51,13 @@ The npm launcher requires Node.js 18+ and Python 3.11+.
 
 ## Setup and verification
 
-From the target repository:
+This source tree keeps legacy runtime preparation, installation, start and restart closed. These checks happen before opening a browser. See the [native gates](docs/macos-execution.md) before changing an installation. A local package or a configured project alone does not grant execution authority.
 
-~~~bash
-do-again setup
-~~~
-
-Browser-enabled setup uses a dedicated Chrome or Chromium profile. On first use it may open visibly so you can sign into ChatGPT and complete human verification. Do Again does not request or store ChatGPT credentials.
-
-Setup configures the project, control branch, policy, project automation chat, and optionally the background service. Configuration is intentionally separate from end-to-end readiness.
-
-Run:
-
-~~~bash
-do-again verify
-~~~
-
-A successful verification prints SETUP_OK and verification=end_to_end only after a unique read-only request has traveled through the real ChatGPT -> Git -> local agent -> receipt loop.
+With a separately admitted project and a running service, an explicit `do-again verify` reserves one read-only request before the browser gesture. `SETUP_OK` and `verification=end_to_end` require the matching Git request, execution evidence and status receipt. If a timeout leaves a reservation, the same command checks that ID again without sending another prompt. Once proof is complete, a new explicit invocation begins a separate verification.
 
 ## Normal operation
 
-~~~bash
-do-again start
-do-again status
-do-again stop
-do-again list
-~~~
+Use `do-again status` or `do-again list` to inspect local state. Use `do-again stop` when you intend to stop a project.
 
 The stop command prints a short **work recap** and saves a local Markdown
 snapshot in the project's private Do Again state directory under
@@ -95,41 +76,9 @@ do-again summary --hours 8
 do-again summary --json
 ~~~
 
-To update a deliberately stopped project without starting it or replaying
-pending requests, use the guarded offline runtime stage:
+After a stop, `session_reports/latest.md` and `session_reports/latest.json` contain the recap. Closing a tab does not stop the service. The report separates verified terminal results, unbound records, unknown outcomes and repeated blockers. A wake count records activity. Only a separate verified decision can demonstrate progress.
 
-~~~bash
-do-again upgrade /path/to/stopped-project --apply --offline
-~~~
-
-This refuses running services, started requests, unsettled browser deliveries,
-and active executor children. Queued *unstarted* requests are preserved and
-only the backed-up copied runtime is replaced. The service remains stopped
-until explicitly started later.
-
-Upgrade preflight reads the same `state/ledger` records written by the agent,
-including orphaned started records and records whose receipts were published
-incompletely. Corrupt execution records and durable uncertain browser intents
-block upgrades even when the request queue or outbox appears empty. Legacy
-`state/requests` records remain conservative blockers until reconciled.
-
-The reports are also saved as `session_reports/latest.md` and
-`session_reports/latest.json` after a `do-again stop`. Stopping one
-project does not stop other projects; closing a ChatGPT tab does not stop
-the Do Again service or produce a report.
-
-Attended mode without a background service:
-
-~~~bash
-do-again setup --no-service
-do-again run
-~~~
-
-Git/local mode without ChatGPT browser delivery:
-
-~~~bash
-do-again setup --no-browser
-~~~
+An upgrade preflight inspects the execution ledger, pending deliveries, claims and executor state. An offline preflight still respects the installation gate. Keep incomplete records until their effects can be reconciled. Setup without a service can still configure the control branch and open a project conversation. Treat it as an explicit action, never as a health probe.
 
 ## Request and receipt safety
 
@@ -159,17 +108,17 @@ A project may restrict browser delivery with a tracked `do-again-chat-route.json
 {"surface":"Chat","model":"GPT-6.2","effort":"High"}
 ```
 
-The pin grants no permission to launch a browser or service. It checks the existing UI selection. It does not operate the picker. A pinned project requires positive evidence of the selected Chat control and the exact model and effort in visible controls outside message history. Unknown controls, automatic model labels, ambiguity and mismatches stop the send. The private project checkout must contain the pin. A project without this file has no exact model requirement. Browser setup's standalone self-test has no project binding. UI observations cannot attest provider model internals or billing.
+The pin grants no permission to launch a browser or service. It checks the existing UI selection. It does not operate the picker. A pinned project requires positive evidence of the selected Chat control and the exact model and effort in visible controls outside message history. Unknown controls, automatic model labels, ambiguity and mismatches stop the send. The private project checkout must contain the pin. If the current Git revision contains a pin, its file must be present and byte-identical. Without a pin, guarded sends still require an unambiguous ordinary Chat selection and a visible model and effort. The source does not choose a fallback. Browser setup's standalone self-test has no project binding. UI observations cannot attest provider model internals or billing.
 
 Project messages require the intended conversation, an empty focused editor and the exact inserted text before Enter. Acceptance requires a new matching user turn in the same destination. Only a new-chat bootstrap or rollover can acquire a new conversation ID. A changed destination, a missing turn or a timeout after Enter requires reconciliation. Never resend an uncertain turn. The private journal records the prompt digest, target and selection evidence for the isolated planner, its receipt, the successor handoff and receipt batches. The bounded rollover packet uses the same request order as the watchdog and retains the latest receipts by finish time. A readiness token alone cannot prove the agent retrieved additional context.
 
 ### Interrupted isolated work
 
-A single isolated plan runs only its fingerprinted request. If the controller lost the local journal update after publication, it can recover from a request with the same canonical JSON fingerprint under the original ID on the designated remote branch. A dirty or divergent checkout or an absent or changed request prevents recovery. Confirmation reads the remote before any sync that could push local commits. Older records without the new binding evidence require reconciliation. Do not delete a planning journal to force a retry.
+A single isolated plan runs only its fingerprinted request. If the controller lost the local journal update after publication, it can recover from a request with the same canonical JSON fingerprint under the original ID on the designated remote branch. A dirty or divergent checkout or an absent or changed request prevents recovery. Isolated synchronization only fast-forwards. An isolated publication checks a private index against the remote parent and pushes the specific single-file commit. Local-only changes stay local. Older records without the new binding evidence require reconciliation. Do not delete a planning journal to force a retry.
 
 A published plan with a pending receipt acknowledgment blocks a different plan. If the browser explicitly refused a receipt before its dispatch hook, a later invocation may try again with the identical request, execution context, receipt, prompt, conversation and route. The private journal allows three attempts total. It never retries on a timer. A crash with a reservation, a missing hook, any ambiguous send or an error after dispatch still requires reconciliation.
 
-Receipt reuse checks the planned conversation and exact receipt digest. Sandbox advancement journals the proposed Git object before updating the private ref. A restart can adopt that exact clean commit after verifying the parent, tree, patch and receipt. A dirty working tree, changed ref or ambiguous earlier interruption remains blocked. Completion of a test cycle, delivery of a message and a model declaration of completion remain separate from product acceptance.
+Receipt reuse checks the planned conversation, exact receipt digest, manifest, pinned image, test counts and local patch. Only a single unambiguous reply can confirm receipt. A count of zero executed tests cannot establish success. Sandbox advancement journals the proposed Git object before updating the private ref. A restart can adopt that exact clean commit after verifying the parent, tree, patch and receipt. A dirty working tree, changed ref or ambiguous earlier interruption remains blocked. Completion of a test cycle, delivery of a message and a model declaration of completion remain separate from product acceptance.
 
 ## Diagnostics
 
@@ -247,20 +196,9 @@ Browser receipt delivery uses a durable outbox. Failed sends remain queued inste
 
 ## Transactional conversation rollover
 
-Do Again can proactively move a project to a fresh ChatGPT conversation before excessive conversation length, while retaining ChatGPT's explicit context-limit warning as a hard fallback.
+The configured conversation-length threshold or an explicit context warning can trigger a handoff. Do Again keeps the full private checkpoint and sends a [bounded successor prompt](docs/delivery-qualification.md#what-the-next-conversation-receives). It checks the current goal, cancellation state, Git heads and recent receipts.
 
-Rollover sequence:
-
-1. build a durable checkpoint grounded in Git branch and HEAD, request IDs, receipt states, and receipt hashes;
-2. create a unique handoff token;
-3. create a background successor chat;
-4. send a bounded checkpoint transfer view that includes the durable checkpoint path;
-5. require the exact response DO_AGAIN_HANDOFF_READY <token>;
-6. record the successor as owned;
-7. update the active project binding only after acknowledgement;
-8. queue the predecessor for archival only after the new binding is durable.
-
-If successor creation or acknowledgement fails, the predecessor remains active. Archive failure does not undo a successful handoff; it becomes retryable cleanup state.
+Before Enter, the journal binds one target and prompt to the project. The original conversation remains active until the successor proves a matching exchange and its binding is durable. An interrupted send stays on hold. A failure archiving the predecessor can be reconciled later without sending the handoff again.
 
 ## Safe chat cleanup
 
@@ -286,19 +224,11 @@ do-again chats run
 
 ## Service lifecycle
 
-Do Again uses launchd on macOS, a systemd user service on Linux, and Task Scheduler on Windows.
-
-~~~bash
-do-again start
-do-again restart
-do-again stop
-~~~
-
-Each project gets an isolated runtime, control worktree, state directory, policy copy, and service label under ~/.do_again. The background service runs from a copied runtime so it remains stable after the invoking shell exits.
+Each project has a private runtime, control worktree, state directory, policy and service label. Keep these files intact during recovery. The [read-only storage inventory](docs/storage-cleanup.md) can inspect an explicit local project directory. Its results never authorize deletion.
 
 ## Continuous development and stall reporting
 
-A healthy daemon is not proof that the agent is progressing. Continuous development is opt-in per project. For an ongoing goal, add these values under [do_again] in do-again.toml:
+The following settings describe a separately admitted project. Continuous development is opt-in. Configuration alone cannot open a closed runtime.
 
 ~~~toml
 continuous = true

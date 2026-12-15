@@ -2,6 +2,31 @@
 
 This record covers source based on [#123](https://github.com/Tran-Steven/do-again/pull/123) at `c209d143`. The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
+## Recovery evidence on December 14
+
+The current source combines the [receipt work](https://github.com/Tran-Steven/do-again/pull/123), [wake history](https://github.com/Tran-Steven/do-again/pull/124) and [isolated fixture](https://github.com/Tran-Steven/do-again/pull/125). The installed supervisor and the earlier sealed fixture retain their original identities. The examples below use synthetic data, temporary Git repositories and disconnected browser calls.
+
+| Event | Required observation | Safe result when evidence is missing |
+| --- | --- | --- |
+| Setup or rollover | The saved project, predecessor, route and prompt still match. The intended new tab shows one new user turn and the exact stable reply. The owned successor and its binding both persist. | Preserve the pending token and journal. Never create another successor for an uncertain send. Archive cleanup can wait. |
+| Receipt delivery | A durably reserved turn has a matching request, receipt, destination and visible route. Confirmation follows the same user turn. | Keep the outbox or hold. A text search alone cannot clear the receipt. |
+| Explicit `verify` | Active admission before sending. Check the exact Git request and status result, execution times, destination and local ledger. | An existing reservation resumes read-only reconciliation under its original ID, including after a stop. Preserve `state/verification/pending.json`. A later explicit verification after a confirmed completion is a new request. |
+| CI wake | The project, accepted goal revision, repository, run and attempt have a single reservation. The requesting head and label remain evidence. | Reject drift. A label change, a repeated observation or an unknown busy state cannot renew the send budget. |
+| Interrupted patch | Confirm the original request and the exact edit manifest, local test record, patch, execution context, acknowledgment and proposed Git parent and tree. | Preserve divergent state. A prepared private commit can finish a compare-and-swap only when its index and working files still match. |
+| Session recap | Count matching terminal receipts, unresolved or legacy records, blocked deliveries, repeated blockers, observed wakes and the latest independently checked decision separately. | Treat unverified progress as unknown. A successful command or a new commit does not establish a product gain. |
+
+### What the next conversation receives
+
+The private checkpoint retains the full ordered history. The successor prompt fits in 32,768 UTF-8 bytes including its instructions. It carries counts, a shrinking window of recent records, the current goal and matching receipt, and a next action restricted to that goal. A cancelled goal stays stopped. The current goal can include up to two validated, unresolved diagnostic references. They never supply the objective. A rejected or cancelled revision cannot restore an older notice for the same case.
+
+The planner reads up to five approved files from a single committed source snapshot. It checks sizes before reading the blobs and rechecks the source before dispatch and publication. For the same task and conversation, a prior verified advancement to this exact sandbox head contributes its receipt and patch digests, tested source and structured counts. Receipt messages omit raw process errors. They require the reply to echo the request ID and receipt digest. The local journal stores observed UI evidence, prompt length and hashes. Keep it private.
+
+### What the checks establish
+
+At the earlier source checkpoint, three retries after a lost bootstrap or interrupted handoff could create three targets. The disconnected sequence now creates one. Changing a CI goal label produced three simulated submissions for one attempt and now produces one. Two uncertain verification attempts now retain one request ID. A separate bare Git exercise introduced a competing local commit during publication. Only the intended single-file child reached the test remote.
+
+A zero exit alone cannot produce a verified isolated result. The admitted runner must report a positive count after exclusions. Empty, all-skipped, contradictory and oversized reports leave the patch unverified. The evidence includes the pinned image and manifest digests, runner, counts, elapsed milliseconds, byte count and report hash. These are observations of the test runner. They cannot establish independent coverage, user benefit or a model comparison. No live conversation, signed-in browser, service restart or native sleep and wake was exercised here.
+
 ## Wake decisions
 
 At the baseline, `check_liveness` selected a simulated CI send twice. Terminal CI, the same result again, an unrelated pending request and its failed receipt gave counts **1, 1, 1, 2**. The pending transition replaced the only fingerprint. No physical execution was measured.
