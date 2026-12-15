@@ -71,13 +71,35 @@ def control_records_at(git, head: str, rid: str, kinds=("requests", "receipts"))
     return records
 
 
-def read_record(path: Path) -> dict:
-    if path.parent.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+def read_record_bytes(path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> bytes:
+    before = path.lstat()
+    if path.parent.is_symlink() or not stat.S_ISREG(before.st_mode):
         raise OperatorError("indirect progress evidence")
-    value = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+    if type(limit) is not int or not 0 <= before.st_size <= limit:
+        raise OperatorError("oversized control record")
+    with path.open("rb") as stream:
+        if not os.path.samestat(before, os.fstat(stream.fileno())):
+            raise OperatorError("replaced control record")
+        raw = stream.read(before.st_size + 1)
+    after = path.lstat()
+    if (len(raw) != before.st_size or not os.path.samestat(before, after)
+            or before.st_mtime_ns != after.st_mtime_ns):
+        raise OperatorError("changed control record")
+    return raw
+
+
+def read_record(path: Path) -> dict:
+    value = json.loads(read_record_bytes(path), object_pairs_hook=unique_object, parse_constant=_invalid_constant)
     if not isinstance(value, dict):
         raise OperatorError("invalid progress evidence")
     return value
+
+
+def read_journal(path: Path, label: str) -> dict:
+    try:
+        return read_record(path)
+    except (OSError, ValueError, RecursionError, OperatorError) as exc:
+        raise OperatorError(f"unreadable {label}") from exc
 
 
 def control_stat(control: Path, path: Path) -> os.stat_result | None:

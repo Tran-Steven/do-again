@@ -11,7 +11,8 @@ from .isolated_sandbox import (
     _private_state, _sandbox_record, _verified_advance_inputs, _verify_advance_commit, advance_isolated_sandbox,
     create_isolated_sandbox,
 )
-from .isolated_worker import _journal, _load_verified_receipt, create_isolated_worker
+from ..core.control import read_journal
+from .isolated_worker import _load_verified_receipt, create_isolated_worker
 
 
 def run_isolated_auto(*, source_repo: Path, control_worktree: Path,
@@ -59,7 +60,7 @@ def _ledger_state(path, identity):
         }
         atomic_json(path, ledger)
         return ledger
-    ledger = _journal(path, "isolated auto ledger")
+    ledger = read_journal(path, "isolated auto ledger")
     count = ledger.get("completed_cycles")
     active, state = ledger.get("active_request_id"), ledger.get("state")
     if (type(ledger.get("schema_version")) is not int or ledger["schema_version"] != 2
@@ -89,7 +90,7 @@ def _verify_history(agent, marker, ledger):
     for rid, commit in zip(ledger["requests"], ledger["commits"], strict=True):
         _request_path(agent.state_dir, rid)
         patch, digest, intent = _verified_advance_inputs(agent, marker, rid, refresh=False)
-        record = _journal(agent.state_dir / "isolated-advances" / (rid + ".json"), "completed advance")
+        record = read_journal(agent.state_dir / "isolated-advances" / (rid + ".json"), "completed advance")
         actual = _verify_advance_commit(agent.repo, record, patch, digest, rid)
         if (record["state"] != "completed" or actual != commit or patch["source_head"] != parent
                 or not _bound_intent(intent, identity, rid, parent)):
@@ -97,7 +98,7 @@ def _verify_history(agent, marker, ledger):
         parent = actual
     active = ledger["active_request_id"]
     if active:
-        intent = _journal(_request_path(agent.state_dir, active), "active isolated intent")
+        intent = read_journal(_request_path(agent.state_dir, active), "active isolated intent")
         if (active in ledger["requests"] or intent.get("state") != "published"
                 or not _bound_intent(intent, identity, active, parent)):
             raise OperatorError("active isolated plan differs from durable progress")
@@ -105,7 +106,7 @@ def _verify_history(agent, marker, ledger):
         raise OperatorError("private source moved after durable auto progress")
     if ledger["state"] in ("model_declared_complete", "failed", "awaiting_receipt"):
         rid = ledger.get("last_request_id")
-        intent = _journal(_request_path(agent.state_dir, rid), "last isolated intent")
+        intent = read_journal(_request_path(agent.state_dir, rid), "last isolated intent")
         expected = "goal_complete" if ledger["state"] == "model_declared_complete" else "published"
         if intent.get("state") != expected or not _bound_intent(intent, identity, rid, parent):
             raise OperatorError("terminal isolated plan is unverified")

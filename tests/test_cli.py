@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from do_again import cli
+from do_again.commands import control as commands
 from do_again.browser import runtime as browser
 from do_again.browser.errors import BrowserError, BrowserSubmissionUncertain
 from do_again.cli import (
@@ -234,15 +235,15 @@ class CliOnboardingTests(unittest.TestCase):
         self.binding = browser.register_project(self.repo, remote_url=remote, control_branch=self.layout.branch,
                                                 chat_url="https://chatgpt.com/c/project")
         self.target = SimpleNamespace(id="project", url=self.binding["chat_url"])
-        self.service = self.enterContext(patch.object(cli, "service_status", return_value={"running": True}))
-        self.admission = self.enterContext(patch.object(cli.admission, "require_active",
+        self.service = self.enterContext(patch.object(commands, "service_status", return_value={"running": True}))
+        self.admission = self.enterContext(patch.object(commands.admission, "require_active",
                                                         return_value={"epoch": 1, "goal_revision": "first"}))
-        self.start = self.enterContext(patch.object(cli, "ensure_browser_running", return_value={"port": 9223}))
-        self.existing = self.enterContext(patch.object(cli, "_find_chatgpt_target", return_value=self.target))
-        self.create_target = self.enterContext(patch.object(cli.cdp, "create_target"))
-        self.ready = self.enterContext(patch.object(cli.cdp, "evaluate", return_value="complete"))
-        self.busy = self.enterContext(patch.object(cli, "_assistant_snapshot", return_value={"busy": False}))
-        self.send = self.enterContext(patch.object(cli, "send_message", side_effect=self._gesture))
+        self.start = self.enterContext(patch.object(commands, "ensure_browser_running", return_value={"port": 9223}))
+        self.existing = self.enterContext(patch.object(commands, "_find_chatgpt_target", return_value=self.target))
+        self.create_target = self.enterContext(patch.object(commands.cdp, "create_target"))
+        self.ready = self.enterContext(patch.object(commands.cdp, "evaluate", return_value="complete"))
+        self.busy = self.enterContext(patch.object(commands, "_assistant_snapshot", return_value={"busy": False}))
+        self.send = self.enterContext(patch.object(commands, "send_message", side_effect=self._gesture))
         self.requests = []
         self.pending = self.layout.state_dir / "verification/pending.json"
         self.route = dict(surface="Chat", model="GPT-6.2", effort="High")
@@ -304,7 +305,7 @@ class CliOnboardingTests(unittest.TestCase):
         self.ready.side_effect = [BrowserError("Cannot find default execution context"), "complete"]
         self.busy.side_effect = [{"busy": True}, {"busy": False}]
         safe_sleep = Mock()
-        with patch.object(cli, "time", SimpleNamespace(monotonic=cli.time.monotonic, sleep=safe_sleep)):
+        with patch.object(commands, "time", SimpleNamespace(monotonic=commands.time.monotonic, sleep=safe_sleep)):
             output = self._verify(0)
         self.assertEqual(git(control, "rev-parse", "HEAD").stdout, head)
         self.assertEqual(git(control, "status", "--porcelain").stdout, "")
@@ -445,7 +446,7 @@ class CliOnboardingTests(unittest.TestCase):
                 state_dir = Path(tmp) / "state"
 
             error = io.StringIO()
-            with patch("do_again.cli.runtime_layout", return_value=Layout()), redirect_stderr(error):
+            with patch("do_again.commands.control.runtime_layout", return_value=Layout()), redirect_stderr(error):
                 rc = verify_project(str(repo), timeout_seconds=0.01)
             self.assertEqual(rc, 1)
             self.assertIn("requires browser automation", error.getvalue())
@@ -635,7 +636,7 @@ class CliOnboardingTests(unittest.TestCase):
         self.repo = self.make_repo(root)
         self.layout = runtime_layout(self.repo)
         self.rid = "req-cancel-1234"
-        self.request = cli._verification_request(self.rid, cli.datetime.now(cli.timezone.utc))
+        self.request = commands._verification_request(self.rid, commands.datetime.now(commands.timezone.utc))
         if args is not None:
             self.request["args"] = args
         self.marker_path = Path(f"automation/do_again/cancellations/{self.rid}.json")
@@ -677,7 +678,7 @@ class CliOnboardingTests(unittest.TestCase):
 
     def test_cancel_confirms_a_lost_push_reply_without_replacing_the_reason(self):
         self._cancel_fixture()
-        run = cli._verification_git
+        run = commands._verification_git
         pushes = []
 
         def lose_reply(layout, *args, **kwargs):
@@ -687,8 +688,8 @@ class CliOnboardingTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired("git push", timeout=30)
             return result
 
-        with patch.object(cli, "_verification_git", side_effect=lose_reply):
-            self.assertIn("oversized", self._cancel(1, "x" * cli.CANCELLATION_BYTES))
+        with patch.object(commands, "_verification_git", side_effect=lose_reply):
+            self.assertIn("oversized", self._cancel(1, "x" * commands.CANCELLATION_BYTES))
             self.assertFalse(json.loads(self._cancel(0))["already_requested"])
             self.assertTrue(json.loads(self._cancel(0, "synthetic-private-replacement"))["already_requested"])
         self.assertEqual(len(pushes), 1)
@@ -699,7 +700,7 @@ class CliOnboardingTests(unittest.TestCase):
 
     def test_claim_arriving_during_cancel_leaves_no_local_or_remote_cancellation(self):
         self._cancel_fixture()
-        run = cli._verification_git
+        run = commands._verification_git
 
         def race(layout, *args, **kwargs):
             if args[0] == "push":
@@ -708,7 +709,7 @@ class CliOnboardingTests(unittest.TestCase):
 
         control = self.layout.control_worktree
         original = git(control, "rev-parse", "HEAD").stdout
-        with patch.object(cli, "_verification_git", side_effect=race):
+        with patch.object(commands, "_verification_git", side_effect=race):
             self.assertIn("claimed", self._cancel(1))
         self.assertEqual(git(control, "rev-parse", "HEAD").stdout, original)
         self.assertFalse(git(control, "status", "--porcelain").stdout)
@@ -729,7 +730,7 @@ class CliOnboardingTests(unittest.TestCase):
     def _retry_receipt(self, state="failed"):
         return dict(schema_version=1, request_id=self.rid, operation=self.request["operation"],
                     request_fingerprint=request_fingerprint(self.request), state=state,
-                    started_at_utc=self.request["issued_at_utc"], finished_at_utc=cli.datetime.now(cli.timezone.utc).isoformat(),
+                    started_at_utc=self.request["issued_at_utc"], finished_at_utc=commands.datetime.now(commands.timezone.utc).isoformat(),
                     error="synthetic-private-failure")
 
     def _retry(self, code):
@@ -752,7 +753,7 @@ class CliOnboardingTests(unittest.TestCase):
         self._cancel_fixture(args={"note": "synthetic-private-argument", "options": [1, False]})
         self._control_record("receipts", self._retry_receipt())
         original = self._published_request(self.rid)
-        run = cli._verification_git
+        run = commands._verification_git
         pushes = []
 
         def lose_reply(layout, *args, **kwargs):
@@ -762,7 +763,7 @@ class CliOnboardingTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired("git push", timeout=30)
             return result
 
-        with patch.object(cli, "_verification_git", side_effect=lose_reply):
+        with patch.object(commands, "_verification_git", side_effect=lose_reply):
             first = self._retry(0)
             child = first["new_request_id"]
             self.assertNotEqual(child, self.rid)
@@ -779,9 +780,9 @@ class CliOnboardingTests(unittest.TestCase):
         self.assertEqual(clone["request_id"], child)
         for key in ("operation", "args", "limits", "expected"):
             self.assertEqual(clone[key], self.request[key])
-        issued = cli.parse_utc(clone["issued_at_utc"])
-        self.assertGreater(issued, cli.parse_utc(self.request["issued_at_utc"]))
-        self.assertEqual(cli.parse_utc(clone["expires_at_utc"]) - issued, cli.timedelta(minutes=5))
+        issued = commands.parse_utc(clone["issued_at_utc"])
+        self.assertGreater(issued, commands.parse_utc(self.request["issued_at_utc"]))
+        self.assertEqual(commands.parse_utc(clone["expires_at_utc"]) - issued, commands.timedelta(minutes=5))
         self.assertEqual(clone["continuation"]["acknowledged_receipts"], [self.rid])
         self.assertEqual(clone["continuation"]["goal_state"], "in_progress")
 
@@ -805,13 +806,13 @@ class CliOnboardingTests(unittest.TestCase):
         self._cancel_fixture()
         receipt = self._retry_receipt()
         legacy = {k: v for k, v in receipt.items() if k != "request_fingerprint"}
-        before = cli.parse_utc(receipt["started_at_utc"]) - cli.timedelta(seconds=1)
+        before = commands.parse_utc(receipt["started_at_utc"]) - commands.timedelta(seconds=1)
         for invalid in (dict(receipt, state="blocked_ambiguous_replay"), dict(receipt, state="cancelled"),
                         dict(receipt, state="succeeded"), dict(receipt, request_id="unrelated-1234"),
                         dict(receipt, request_fingerprint="a" * 64), legacy,
                         dict(receipt, started_at_utc=before.isoformat()),
                         dict(receipt, finished_at_utc=before.isoformat()),
-                        dict(receipt, finished_at_utc=cli.parse_utc(receipt["finished_at_utc"]).replace(tzinfo=None).isoformat())):
+                        dict(receipt, finished_at_utc=commands.parse_utc(receipt["finished_at_utc"]).replace(tzinfo=None).isoformat())):
             with self.subTest(state=invalid["state"]):
                 self._control_record("receipts", invalid)
                 self._retry(1)
@@ -832,7 +833,7 @@ class CliOnboardingTests(unittest.TestCase):
 
     def test_retry_cannot_clone_a_one_request_read_fixture(self):
         self._cancel_fixture()
-        self.request = cli.read_canary.request(self.rid, self.request["issued_at_utc"])
+        self.request = commands.read_canary.request(self.rid, self.request["issued_at_utc"])
         self._control_record("requests", self.request)
         self._control_record("receipts", self._retry_receipt())
         self._retry(1)
@@ -864,7 +865,7 @@ class CliOnboardingTests(unittest.TestCase):
         self.assertEqual(child["retry_of"]["receipt_sha256"], request_fingerprint(terminal))
         self.assertEqual(child["continuation"]["summary"], "Check the result")
         self.assertNotIn("ci", child["continuation"])
-        self.assertEqual(cli.validate_request(child, max_ttl_seconds=3600)["request_id"], child["request_id"])
+        self.assertEqual(commands.validate_request(child, max_ttl_seconds=3600)["request_id"], child["request_id"])
 
     def test_retry_cannot_revive_a_paused_goal_hidden_by_an_unrelated_request(self):
         self._cancel_fixture()
@@ -875,7 +876,7 @@ class CliOnboardingTests(unittest.TestCase):
         for rid, goal, state in (("pause-old-goal", "goal-original", "paused"),
                                  ("other-request", "goal-other", "in_progress")):
             self.rid = rid
-            row = cli._verification_request(rid, cli.datetime.now(cli.timezone.utc))
+            row = commands._verification_request(rid, commands.datetime.now(commands.timezone.utc))
             row["continuation"] = dict(goal_id=goal, goal_state=state)
             self._control_record("requests", row)
         self.rid = original
@@ -892,7 +893,7 @@ class CliOnboardingTests(unittest.TestCase):
         git(self.repo, "fetch", "origin", "refs/heads/operator-control")
         git(self.repo, "merge", "--ff-only", "FETCH_HEAD")
         original, self.rid = self.rid, "new-stop-marker"
-        stop = cli._verification_request(self.rid, cli.datetime.now(cli.timezone.utc))
+        stop = commands._verification_request(self.rid, commands.datetime.now(commands.timezone.utc))
         stop["continuation"] = dict(goal_id="goal-original", goal_state="paused")
         self._control_record("requests", stop)
         self.rid = original
@@ -901,6 +902,22 @@ class CliOnboardingTests(unittest.TestCase):
         self.assertEqual(result["new_request_id"], child)
         self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
                          git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_isolated_cycle_rejects_ambiguous_or_oversized_file_before_worker(self):
+        from do_again.core.control import CONTROL_RECORD_BYTES
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "plan.json"
+            argv = ["do-again", "isolated-cycle", str(manifest), "--image", "test@sha256:" + "0" * 64,
+                    "--output", tmp]
+            for raw in (b'{"operation":"private-value","operation":"patch"}', b'{"metric":NaN}',
+                        b"{}" + b" " * CONTROL_RECORD_BYTES):
+                manifest.write_bytes(raw)
+                error = io.StringIO()
+                with (self.subTest(size=len(raw)), patch("sys.argv", argv), redirect_stderr(error),
+                      patch("do_again.service.isolated_cycle.run_isolated_cycle") as worker):
+                    self.assertEqual(main(), 1)
+                    worker.assert_not_called()
+                    self.assertNotIn("private-value", error.getvalue())
 
     def test_chats_cleanup_is_dry_run_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

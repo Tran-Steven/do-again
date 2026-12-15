@@ -8,8 +8,8 @@ import re
 import time
 from typing import Callable
 
-from ..core.control import CONTROL_RECORD_BYTES
-from ..core.schema import unique_object
+from ..core.control import read_record_bytes
+from ..core.schema import OperatorError, unique_object
 from . import cdp
 from .dispatch import chat_id
 from .errors import BrowserError, BrowserSubmissionUncertain
@@ -48,16 +48,13 @@ def receipt_index(directory: Path, ids: set[str]) -> dict[str, list[dict]]:
         if path.is_symlink() or not path.is_file():
             continue
         try:
-            with path.open("rb") as stream:
-                raw = stream.read(CONTROL_RECORD_BYTES + 1)
-            if len(raw) > CONTROL_RECORD_BYTES:
-                continue
+            raw = read_record_bytes(path)
             text = raw.decode("utf-8")
             hits = ids.intersection(match[0] for match in re.finditer(r"[A-Za-z0-9_-]+", text))
             if not hits:
                 continue
             payload = json.loads(text, object_pairs_hook=unique_object)
-        except (OSError, ValueError, RecursionError):
+        except (OSError, ValueError, RecursionError, OperatorError):
             continue
         if not isinstance(payload, dict):
             continue

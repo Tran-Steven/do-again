@@ -1096,7 +1096,8 @@ class BrowserHardeningTests(unittest.TestCase):
         scan.assert_not_called()
         directory = browser._control_worktree_for_repo(self.repo) / "automation/do_again/receipts"
         directory.mkdir(parents=True)
-        (directory / "oversize.json").write_bytes(b'{"previous":"missing"}' + b' ' * browser.archive.CONTROL_RECORD_BYTES)
+        from do_again.core.control import CONTROL_RECORD_BYTES
+        (directory / "oversize.json").write_bytes(b'{"previous":"missing"}' + b' ' * CONTROL_RECORD_BYTES)
         self.assertEqual(browser._candidate_receipt_evidence(self.repo, "missing"), [])
 
     def test_archive_failure_is_retryable_and_duplicate_archived_is_idempotent(self):

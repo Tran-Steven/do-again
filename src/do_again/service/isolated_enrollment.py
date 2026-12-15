@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 
 from ..browser import runtime
+from ..core.control import read_journal
 from ..core.schema import OperatorError, atomic_json, utc_now
 from .isolated_auto import run_isolated_auto
 from .isolated_cycle import FIXED_TEST_SUITES, IMAGE_RE, _git
@@ -99,15 +100,7 @@ def _require_private_root(root: Path) -> None:
 
 
 def _read_object(path: Path) -> dict:
-    if path.is_symlink() or not path.is_file():
-        raise OperatorError("isolated metadata is missing or aliased")
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise OperatorError("isolated metadata cannot be read") from exc
-    if not isinstance(value, dict):
-        raise OperatorError("isolated metadata must be a JSON object")
-    return value
+    return read_journal(path, "isolated metadata")
 
 
 def _remote_git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -140,7 +133,7 @@ def _check_image(image: str) -> None:
 def enrolled_config(source_repo: Path) -> tuple[dict, dict]:
     layout = _private_layout(source_repo)
     config = _read_object(layout["config_path"])
-    if (config.get("schema_version") != 1
+    if (type(config.get("schema_version")) is not int or config["schema_version"] != 1
             or config.get("source_repo") != str(layout["source_repo"])
             or config.get("state_dir") != str(layout["state_dir"])
             or config.get("control_worktree") != str(layout["control_worktree"])
@@ -149,10 +142,12 @@ def enrolled_config(source_repo: Path) -> tuple[dict, dict]:
         raise OperatorError("isolated enrollment belongs to a different checkout or control path")
     if (not isinstance(config.get("files"), list)
             or not 1 <= len(config["files"]) <= 5
-            or not isinstance(config.get("goal"), str)
-            or not isinstance(config.get("cycles"), int)
+            or not all(isinstance(name, str) and name for name in config["files"])
+            or len(set(config["files"])) != len(config["files"])
+            or not isinstance(config.get("goal"), str) or not 1 <= len(config["goal"].strip()) <= 2000
+            or type(config.get("cycles")) is not int
             or not 1 <= config["cycles"] <= 10
-            or config.get("test_suite") not in set(FIXED_TEST_SUITES)):
+            or not isinstance(config.get("test_suite"), str) or config["test_suite"] not in FIXED_TEST_SUITES):
         raise OperatorError("isolated enrollment has invalid bounded policy")
     journal = _read_object(layout["journal_path"])
     digest = hashlib.sha256(

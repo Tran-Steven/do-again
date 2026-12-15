@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from do_again import cli
+from do_again.browser import cdp
 
 
 class ProjectListBrowserReadinessTests(unittest.TestCase):
@@ -56,7 +57,7 @@ class ProjectListBrowserReadinessTests(unittest.TestCase):
     def test_no_mutating_browser_operations_in_readonly_list(self):
         with patch.object(cli,"_find_chatgpt_target",return_value=None), \
              patch.object(cli,"ensure_browser_running") as launch, \
-             patch.object(cli.cdp,"create_target") as create, \
+             patch.object(cdp,"create_target") as create, \
              patch.dict(os.environ,{"DO_AGAIN_HOME":str(self.home/".do_again")}), \
              patch.object(cli,"service_status",return_value={"running":False}), \
              patch.object(cli,"project_record",return_value={"chat_url":"https://chatgpt.com/c/existing"}), \

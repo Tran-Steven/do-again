@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import plistlib
@@ -10,6 +9,7 @@ import subprocess
 import sys
 import time
 
+from ..core.control import read_journal
 from ..core.schema import OperatorError, atomic_json, utc_now
 from .isolated_enrollment import _private_layout, enrolled_config, run_enrolled_isolated
 
@@ -52,17 +52,9 @@ def _runtime_dir(layout: dict) -> Path:
 
 def _runtime_status(layout: dict) -> dict:
     path = layout["root"] / "run-status.json"
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return {"state": "not_started"}
-    if path.is_symlink():
-        raise OperatorError("isolated runtime status is aliased")
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise OperatorError("isolated runtime status is unreadable") from exc
-    if not isinstance(value, dict):
-        raise OperatorError("isolated runtime status must be an object")
-    return value
+    return read_journal(path, "isolated runtime status")
 
 
 def _verified_plist(path: Path, label: str) -> dict | None:

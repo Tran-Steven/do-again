@@ -15,24 +15,9 @@ import re
 import stat
 
 from ..core.agent import Agent
-from ..core.schema import OperatorError, atomic_json, request_fingerprint, unique_object
+from ..core.control import read_journal
+from ..core.schema import OperatorError, atomic_json, request_fingerprint
 from .isolated_cycle import FIXED_TEST_SUITES, IMAGE_RE, TEST_COMMANDS, run_isolated_cycle
-
-
-def _journal(path: Path, label: str) -> dict:
-    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
-        raise OperatorError(f"unsafe {label}")
-    try:
-        with path.open("rb") as stream:
-            raw = stream.read(1_048_577)
-        if len(raw) > 1_048_576:
-            raise OperatorError(f"oversized {label}")
-        value = json.loads(raw, object_pairs_hook=unique_object)
-    except (OSError, ValueError, RecursionError) as exc:
-        raise OperatorError(f"unreadable {label}") from exc
-    if not isinstance(value, dict):
-        raise OperatorError(f"invalid {label}")
-    return value
 
 
 def _valid_report(report, command) -> bool:
@@ -83,7 +68,7 @@ def _verified_patch(agent, receipt, manifest):
     if (not 0 < len(data) <= 800000 or hashlib.sha256(data).hexdigest() != digest
             or name != digest[:24] + ".patch"):
         raise OperatorError("tested isolated patch digest mismatch")
-    local = _journal(path.with_suffix(".receipt.json"), "local isolated patch receipt")
+    local = read_journal(path.with_suffix(".receipt.json"), "local isolated patch receipt")
     if request_fingerprint(local) != request_fingerprint(patch):
         raise OperatorError("isolated Git receipt differs from the local offline test result")
 
@@ -192,7 +177,7 @@ def create_isolated_worker(*, repo: Path, control_worktree: Path, state_dir: Pat
         "remote_claims": True,
     }
     if policy_file.exists() or policy_file.is_symlink():
-        if policy_file.is_symlink() or json.loads(policy_file.read_text()) != policy:
+        if read_journal(policy_file, "isolated policy") != policy:
             raise OperatorError("existing isolated-worker policy differs; no overwrite")
     else:
         atomic_json(policy_file, policy)

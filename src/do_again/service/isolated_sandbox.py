@@ -6,7 +6,8 @@ from pathlib import Path
 from ..core.schema import OperatorError, atomic_json, utc_now
 from .isolated_cycle import HEAD_RE, _export, _git
 from .isolated_planner import _ack_matches_plan, _execution_context, _receipt_digest
-from .isolated_worker import _journal, _load_verified_receipt
+from ..core.control import read_journal
+from .isolated_worker import _load_verified_receipt
 
 
 def _private_state(state_dir: Path) -> None:
@@ -29,7 +30,7 @@ def _sandbox_record(state_dir: Path) -> tuple[Path, dict]:
     record_file = state_dir / "isolated-sandbox.json"
     if record_file.is_symlink() or not record_file.is_file():
         raise OperatorError("isolated source marker is missing or aliased")
-    marker = _journal(record_file, "isolated source marker")
+    marker = read_journal(record_file, "isolated source marker")
     workspace = _sandbox_path(state_dir)
     if (not isinstance(marker, dict)
             or type(marker.get("schema_version")) is not int or marker["schema_version"] != 1
@@ -106,12 +107,12 @@ def _verified_advance_inputs(agent, marker: dict, request_id: str, *, refresh: b
     report = state_dir / "receipt-reports" / (request_id + ".json")
     if report.is_symlink() or not report.is_file():
         raise OperatorError("ChatGPT has not acknowledged the verified receipt")
-    acknowledged = _journal(report, "receipt acknowledgment")
+    acknowledged = read_journal(report, "receipt acknowledgment")
     receipt_digest = _receipt_digest(receipt)
     if acknowledged.get("receipt_sha256") != receipt_digest:
         raise OperatorError("acknowledgment does not attest this exact receipt")
     patch = receipt["result"]["result"]["isolated_patch"]
-    intent = _journal(state_dir / "planning-intents" / (request_id + ".json"), "published planning intent")
+    intent = read_journal(state_dir / "planning-intents" / (request_id + ".json"), "published planning intent")
     context = _execution_context(agent.control_worktree, agent.branch, agent.executor.image,
                                  Path(marker["original_repo"]))
     if (intent.get("source_head") != patch["source_head"] or intent.get("execution_context_sha256") != context
@@ -170,7 +171,7 @@ def advance_isolated_sandbox(agent, *, request_id: str) -> dict:
     journal = output / (request_id + ".json")
     head = _git(workspace, "rev-parse", "HEAD").stdout.decode().strip()
     if journal.exists() or journal.is_symlink():
-        previous = _journal(journal, "isolated advancement")
+        previous = read_journal(journal, "isolated advancement")
         return _recover_advance(workspace, journal, previous, patch, receipt_digest, request_id, head)
     if head != patch["source_head"]:
         raise OperatorError("isolated source HEAD differs from tested patch base")

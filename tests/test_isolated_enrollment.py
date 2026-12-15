@@ -153,6 +153,19 @@ class IsolatedEnrollmentTests(unittest.TestCase):
             self.enroll(goal="Different source-wide goal")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
 
+    def test_ambiguous_enrollment_metadata_cannot_reuse_a_valid_digest(self):
+        self.enroll()
+        layout, config = enrolled_config(self.repo)
+        for key in ("config_path", "journal_path"):
+            path = layout[key]
+            original = path.read_bytes()
+            with self.subTest(key=key):
+                path.write_bytes(original.replace(b"{", b'{"branch":"different",', 1))
+                with self.assertRaises(OperatorError):
+                    enrolled_config(self.repo)
+                path.write_bytes(original)
+        self.assertEqual(enrolled_config(self.repo)[1], config)
+
     def test_modified_enrollment_configuration_cannot_expand_scope(self):
         self.enroll()
         layout, config = enrolled_config(self.repo)

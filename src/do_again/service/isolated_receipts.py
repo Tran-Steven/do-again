@@ -10,7 +10,8 @@ from ..core.schema import OperatorError, atomic_json, unique_object, utc_now
 from .isolated_planner import (
     _dispatch_matches, _dispatch_once, _execution_context, _pre_dispatch_retry_attempts, _receipt_digest,
 )
-from .isolated_worker import _journal, _load_verified_receipt, create_isolated_worker
+from ..core.control import read_journal
+from .isolated_worker import _load_verified_receipt, create_isolated_worker
 
 
 _REQUEST_RE = re.compile(r"isolated-[a-f0-9]{24}")
@@ -47,7 +48,7 @@ def _report_with_agent(agent, *, chat_repo: Path, request_id: str, context: str)
     intent = agent.state_dir / "planning-intents" / (request_id + ".json")
     if intent.parent.is_symlink() or not intent.is_file() or intent.is_symlink():
         raise OperatorError("receipt has no durable ChatGPT planning identity")
-    planned = _journal(intent, "planning intent")
+    planned = read_journal(intent, "planning intent")
     if (not isinstance(planned, dict) or planned.get("state") != "published"
             or planned.get("request_id") != request_id):
         raise OperatorError("planning request has not been safely published")
@@ -64,7 +65,7 @@ def _report_with_agent(agent, *, chat_repo: Path, request_id: str, context: str)
         for prior in report_dir.glob("isolated-*.json"):
             if prior.is_symlink():
                 raise OperatorError("receipt-report journal is not an ordinary file")
-            entry = _journal(prior, "receipt-report journal")
+            entry = read_journal(prior, "receipt-report journal")
             attempts = _pre_dispatch_retry_attempts(entry)
             if prior == report_path and attempts is not None and not entry.get("dispatch"):
                 if attempts >= 3:
