@@ -178,6 +178,17 @@ class ProjectExchangeTests(unittest.TestCase):
             self.deliver()
         self.ui.enter.assert_not_called()
 
+    def test_revocation_after_durable_reservation_cannot_press_or_resend(self):
+        self.guard.side_effect = [True, True, False]
+        with self.assertRaises(BrowserError):
+            self.deliver()
+        self.assertTrue((self.root / "pending.json").is_file())
+        self.guard.side_effect = None
+        self.ui.answers.return_value = self.response | dict(accepted=False)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver()
+        self.ui.enter.assert_not_called()
+
     def test_no_unreserved_dispatch_after_a_pending_owner_loses_power(self):
         with patch.object(runtime.cdp, "press_enter", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):

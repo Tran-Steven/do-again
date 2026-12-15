@@ -171,9 +171,16 @@ def _deliver(root, target, prompt, request, guard, observe_only):
             _check_proof(request, proof)
             _reserve(active, dict(request=request, dispatch=proof, reserved_at=utc_now()))
 
+        def authorized():
+            _admit(guard)
+            saved = _record(active)
+            return bool(saved and saved.get("request") == request and saved.get("dispatch") == proof
+                        and _record(receipt) is None)
+
         result = runtime.send_message(target, prompt, expected_chat_url=request["destination"],
                                       required_route=request["route"], wait_for_response=False,
-                                      verify_reservation=True, before_dispatch=reserve, evidence=proof)
+                                      verify_reservation=True, before_dispatch=reserve, before_press=authorized,
+                                      evidence=proof)
         user_id, url = result.get("user_id"), result.get("chat_url")
     current = _record(active)
     if not current or current.get("request") != request or current.get("dispatch") != proof:

@@ -707,8 +707,8 @@ def _guarded_composer(state: dict, route: dict, required: dict | None) -> None:
 
 
 def _ready_to_dispatch(target, text: str, expected: str, route: dict,
-                       required_route: dict | None, before: dict, *, guarded: bool = False) -> dict:
-    for attempt in range(9):
+                       required_route: dict | None, before: dict, *, guarded: bool = False, attempts: int = 9) -> dict:
+    for attempt in range(attempts):
         if attempt:
             time.sleep(0.25)
         ready = _composer_state(target, text)
@@ -732,6 +732,7 @@ def send_message(
     timeout: float = 180.0,
     wait_for_response: bool = True,
     before_dispatch: Callable[[], None] | None = None,
+    before_press: Callable[[], bool] | None = None,
     expected_chat_url: str | None = None,
     required_route: dict | None = None,
     evidence: dict | None = None,
@@ -778,6 +779,11 @@ def send_message(
             before_dispatch()
         if verify_reservation:
             _ready_to_dispatch(target, text, expected, route, required_route, ready, guarded=True)
+        if before_press is not None:
+            if before_press() is not True:
+                raise BrowserError("project authorization changed at submission")
+            _ready_to_dispatch(target, text, expected, route, required_route, ready,
+                               guarded=verify_reservation, attempts=1)
         # Exactly one gesture. Only a new matching user turn confirms acceptance.
         dispatch_started = True
         cdp.press_enter(target)
