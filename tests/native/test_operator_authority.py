@@ -209,6 +209,19 @@ class EmbeddedUpgradeComparisonTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(OperatorError):
                 admission.compare_embedded_upgrade(**records)
 
+    def test_an_orphaned_planning_grant_cannot_be_inherited_by_a_delivery_assignment(self):
+        for field in ("controller_goal", "controller_profile", "reviewed_task_scope",
+                      "hosted_planning_scope", "browser_planning_scope"):
+            records = self.records()
+            previous = json.loads(records["config_bytes"])
+            previous[field] = records["proposed"][field] = {}
+            manifest = json.loads(records["manifest_bytes"])
+            manifest["files"]["config.json"] = request_fingerprint(previous)
+            records.update(config_bytes=canonical_json(previous), manifest_bytes=canonical_json(manifest),
+                           manifest_sha256=request_fingerprint(manifest))
+            with self.subTest(field=field), self.assertRaisesRegex(OperatorError, "conflicting permissions"):
+                admission.compare_embedded_upgrade(**records)
+
     def test_external_obligations_or_missing_proof_hold_the_comparison(self):
         for name, fields in (("statuses", {"inflight_request_ids": ["old"], "unresolved_executions": [{}],
                                            "quarantined_publications": [{}], "effect_journal": {},

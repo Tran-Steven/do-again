@@ -44,6 +44,15 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())['pending_account']['uid'],400)
         self.assertEqual(json.loads(path.read_text())['accounts'],{})
 
+    def test_missing_prior_account_cannot_be_silently_created_again(self):
+        project=dict(account='_doagain_da',uid=400,gid=400)
+        journal={'accounts':{'_doagain_da':dict(uid=400,gid=400,created=True)}}
+        with patch.object(self.module.pwd,'getpwnam',side_effect=KeyError),patch.object(self.module,'run') as run:
+            with self.assertRaisesRegex(RuntimeError,'missing'):
+                self.module.create_account(project,self.root/'journal',journal)
+            run.assert_not_called()
+        self.assertFalse((self.root/'journal').exists())
+
     def test_root_stage_rejects_alias_before_installer_execution(self):
         stage=self.root/'stage';stage.mkdir();outside=self.root/'outside';outside.write_text('fixture')
         (stage/'alias').symlink_to(outside)
@@ -112,26 +121,109 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual((target/'tracked.txt').read_text(),'approved snapshot')
         self.assertEqual(command('-C',str(target),'rev-parse','HEAD'),sha)
 
-    def test_preview_cutover_rejects_ambiguous_execution_before_service_effect(self):
-        import sqlite3
-        from do_again.supervisor.macos_execution import ExecutionLedger
-        config={'production_ready':False,'projects':[{'repo':'/synthetic','key':'test','uid':401,'gid':401,'account':'_doagain_da','worktree':'/synthetic/work','source_sha':'approved'}]}
-        (self.root/'current').mkdir();(self.root/'current/config.json').write_text(json.dumps(config))
-        (self.root/'state/test').mkdir(parents=True)
-        path=self.root/'authority.sqlite';ExecutionLedger(path).reserve('test','request-ambiguous','fingerprint')
-        registry=Mock(path=path);registry.status.return_value={'intent':'maintenance'}
-        with patch.object(self.module,'ROOT',self.root),patch.object(self.module,'verify_stage'),patch.object(self.module,'run') as run:
-            with self.assertRaisesRegex(RuntimeError,'ambiguous'):
-                with self.module.preview_cutover(config,registry,True):self.fail('unsafe cutover admitted')
-            run.assert_not_called()
+    def _installed(self):
+        from do_again.supervisor import authority, macos_execution
+        self.root=self.root.resolve()
+        self.module.ROOT=self.root
+        self.module.PLIST=self.root/'helper.plist'
+        state=self.root/'state'
+        self.current=self.root/'current'
+        self.current.mkdir()
+        self.registry=authority.AuthorityRegistry(state/'supervisor.sqlite')
+        self.registry.initialize()
+        self.ledger=macos_execution.ExecutionLedger(self.registry.path)
+        config=dict(source_sha='a'*40,operator_uid=os.getuid(),production_ready=False,
+                    authority_path=str(self.registry.path),legacy_authority_path=str(self.registry.path),
+                    python=str(self.current/'runtimes/python/bin/python3'),git=str(self.current/'runtimes/git/bin/git'),
+                    dependency_artifacts={},projects=[])
+        journal=dict(status='installed_maintenance',schema_version=1,source_sha=config['source_sha'],accounts={})
+        self.enterContext(patch.object(macos_execution,'EXECUTION_ROOT',self.root/'execution'))
+        for uid,name in enumerate(('_doagain_da','_doagain_jp'),401):
+            repo=self.root/name
+            key=authority.project_identity(repo)
+            self.registry.set_intent(repo,'maintenance',goal_revision='approved')
+            (state/key).mkdir()
+            journal['accounts'][name]=dict(uid=uid,gid=uid,created=True)
+            config['projects'].append(dict(repo=str(repo),key=key,uid=uid,gid=uid,account=name,
+                worktree=str(macos_execution.EXECUTION_ROOT/key/'worktree'),source_sha='b'*40,
+                executables=[config['python']],goal_revision='approved'))
+        self.journal=state/'installation.json'
+        self.journal.write_text(json.dumps(journal))
+        self.module.PLIST.write_bytes(self.module.launch_definition(config))
+        (self.current/'config.json').write_text(json.dumps(config))
+        self.enterContext(patch.object(macos_execution,'private_root_file'))
+        self.inventory=self.enterContext(patch.object(macos_execution,'MacOSProcesses')).return_value
+        self.inventory.owned.return_value={}
+        self.module.verify_stage=Mock(side_effect=lambda path:json.loads((path/'config.json').read_text()))
+        self.module.run=Mock()
+        self.module.create_account=Mock()
+        self.module.subprocess=Mock()
+        self.module.subprocess.run.return_value.returncode=113
+        return dict(config,source_sha='c'*40)
 
-    def test_preview_cutover_preserves_production_helper(self):
-        config={'production_ready':True,'projects':[]}
-        (self.root/'current').mkdir();(self.root/'current/config.json').write_text(json.dumps(config))
-        with patch.object(self.module,'ROOT',self.root),patch.object(self.module,'verify_stage'),patch.object(self.module,'run') as run:
-            with self.assertRaisesRegex(RuntimeError,'production'):
-                with self.module.preview_cutover(config,Mock(),True):self.fail('production helper admitted')
-            run.assert_not_called()
+    def _blocked(self,config,reason):
+        for live in (True,False):
+            with self.subTest(live=live), self.assertRaisesRegex(RuntimeError,reason):
+                with self.module.preview_cutover(config,self.registry,live):
+                    self.fail('unsafe cutover admitted')
+        self.module.run.assert_not_called()
+        self.module.create_account.assert_not_called()
+
+    def test_preview_cutover_rejects_ambiguous_execution_before_service_effect(self):
+        config=self._installed()
+        self.ledger.reserve(config['projects'][0]['key'],'request-ambiguous','fingerprint')
+        self._blocked(config,'ambiguous')
+
+    def test_preview_cutover_preserves_production_and_additional_project(self):
+        config=self._installed()
+        self._blocked(dict(config,production_ready=True),'production')
+        path=self.current/'config.json'
+        old=json.loads(path.read_text())
+        old['projects'].append(dict(old['projects'][0],key='third',account='_doagain_third'))
+        path.write_text(json.dumps(old))
+        self._blocked(config,'changed-scope')
+
+    def test_partial_or_aliased_registration_cannot_be_treated_as_a_fresh_install(self):
+        config=self._installed()
+        saved=self.journal.rename(self.root/'saved')
+        self._blocked(config,'incomplete')
+        self.journal.symlink_to(saved)
+        self._blocked(config,'aliased')
+        self.journal.unlink()
+        saved.rename(self.journal)
+        self.module.PLIST.write_bytes(b'drift')
+        self._blocked(config,'journal differs')
+
+    def test_cutover_preserves_inactive_intents_busy_processes_and_unlisted_registrations(self):
+        config=self._installed()
+        repo=Path(config['projects'][0]['repo'])
+        for intent in ('active','paused','stopped'):
+            self.registry.set_intent(repo,intent,goal_revision='approved')
+            self._blocked(config,'maintenance')
+        self.registry.set_intent(repo,'maintenance',goal_revision='approved')
+        self.inventory.owned.return_value={321:()}
+        self._blocked(config,'dedicated execution')
+        self.registry.set_intent(self.root/'third','maintenance',goal_revision='approved')
+        self._blocked(config,'registered project')
+
+    def test_replacing_an_unloaded_maintenance_preview_never_restarts_it(self):
+        from do_again.supervisor import authority
+        config=self._installed()
+        stage=self.root/'stage'
+        stage.mkdir()
+        (stage/'config.json').write_text(json.dumps(config))
+        definition=self.module.PLIST.stat()
+        self.module.sys=Mock(platform='darwin',path=[])
+        self.module.provision_worktree=Mock()
+        self.module.runtime_executables=Mock(return_value=())
+        self.module.secure_directory=Mock()
+        with (patch.object(self.module.os,'geteuid',return_value=0),patch.object(self.module.os,'umask'),
+              patch.object(authority,'AuthorityRegistry',return_value=self.registry)):
+            self.module.install(stage)
+        self.module.run.assert_not_called()
+        self.assertTrue(os.path.samestat(definition,self.module.PLIST.stat()))
+        self.assertEqual(json.loads(self.journal.read_text())['source_sha'],config['source_sha'])
+        self.assertEqual(len(list(self.root.glob('previous-*'))),1)
 
     @unittest.skipUnless(sys.platform=='darwin','native relocation requires macOS tools')
     def test_sealed_runtime_does_not_import_host_packages_or_framework(self):

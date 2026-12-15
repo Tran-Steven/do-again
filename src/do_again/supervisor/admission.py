@@ -69,6 +69,12 @@ def _check_role(grant, project):
         raise OperatorError("invalid delivery role")
 
 
+_OTHER_CAPABILITIES = (
+    "controller_scope", "controller_goal", "controller_profile", "reviewed_task_scope",
+    "hosted_planning_scope", "browser_planning_scope", "development_scope", "live_canary", "codex_canary",
+)
+
+
 def _registered_assignment(config, role):
     grant = role["chat_assignment"]
     _check_role(grant, role.get("key"))
@@ -79,7 +85,8 @@ def _registered_assignment(config, role):
             or role["uid"] != grant["uid"] or role["source_sha"] != grant["authority"]["repo_head"]
             or role["goal_revision"] != grant["goal_revision"] or config.get("source_sha") != grant["source_sha"]
             or not isinstance(config.get("python"), str) or role["executables"] != [config["python"]]
-            or "fixture" in config or not isinstance(approvals, dict) or role["key"] in approvals
+            or "fixture" in config or any(config.get(key) is not None for key in _OTHER_CAPABILITIES)
+            or not isinstance(approvals, dict) or role["key"] in approvals
             or not isinstance(rows, list) or not all(isinstance(p, dict) for p in rows)
             or canonical_json([p for p in rows if p.get("key") == role["key"]]) != canonical_json([role])):
         raise ExecutionBlocked("conflicting permissions for embedded delivery")
@@ -204,7 +211,6 @@ def compare_embedded_upgrade(*, config_bytes: bytes, manifest_bytes: bytes, mani
                 or manifest["source_sha"] != prior["source_sha"] or not re.fullmatch("[a-f0-9]{40}", prior["source_sha"])
                 or any(type(d["schema_version"]) is not int or d["schema_version"] != 1 for d in (manifest, prior))
                 or prior["production_ready"] is not False or "fixture" in prior
-                or any(prior.get(k) is not None for k in ("controller_scope", "development_scope", "live_canary", "codex_canary"))
                 or prior["authority_path"] != (INSTALL_ROOT / "state/supervisor.sqlite").as_posix()
                 or type(parents) is not list or len(parents) != 3 or len(keys) != len(parents)
                 or type(rows) is not list or len(rows) != len(parents) + 1
