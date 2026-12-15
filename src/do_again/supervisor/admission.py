@@ -243,6 +243,10 @@ def require_embedded(repo: Path, grant: dict, *, through=None, current=None) -> 
     return grant["route"], grant["goal_revision"], grant["epoch"], proposal["proposal_sha256"]
 
 
+class DeliveryLimitReached(OperatorError):
+    """The currently authorized assignment has no unspent deliveries."""
+
+
 @dataclass(frozen=True)
 class DeliveryFence:
     repo: Path
@@ -258,8 +262,10 @@ class DeliveryFence:
         status = broker_request(self.repo, {"operation": "status"}, timeout=3)
         check_active_status(status, embedded=True)
         if (status["chat_assignment"] != self.assignment or type(status.get("chat_remaining")) is not int
-                or not 0 < status["chat_remaining"] <= 64):
+                or not 0 <= status["chat_remaining"] <= 64):
             raise OperatorError("delivery allowance is unavailable")
+        if status["chat_remaining"] == 0:
+            raise DeliveryLimitReached("delivery allowance is exhausted")
 
     def __call__(self, request, proof):
         return reserve_embedded(self.repo, self.assignment, request, proof, until=self.deadline)

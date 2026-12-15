@@ -42,6 +42,16 @@ embedded_chat = true
 
 One review permits 1–12 turns, at most 32,768 UTF-8 bytes per prompt and 262,144 in total. The default response wait is 900 seconds. A project can lower the allowance or choose a response wait from 30 to 3,600 seconds inside its deadline. A new review cannot renew the native allowance.
 
+A fresh prompt is checked against the visible conversation and its configured character limit. A warning before the first turn can request a new thread. A warning between turns ends the review in place. The caller must retain the same thread while a reply is outstanding. The earlier pairs are rechecked before Enter and when a delayed follow-up reply arrives. An edited answer under the original message ID can invalidate the proposal.
+
+A byte, context, delivery or time limit between turns records a verifiable stop only when the journal excludes a pending or later gesture. The stop contains no proposed work. An invalid grant, an expired observation right or an ambiguous claim stays on hold. Consuming the final delivery allowance still permits observation of its reply under an active assignment.
+
+### Browser ownership and setup
+
+Use [`dedicated_browser`](../src/do_again/browser/runtime.py) for a controller with its own profile, state directory, binary and port. It can inspect an existing instance without opening a page. Only explicit setup can launch one. Process name or PID alone cannot prove ownership. A missing, interrupted or replaced owner blocks automatic takeover. Browser status reports this separately from a clean shutdown.
+
+Authentication requires a currently listed tab and socket, an observed composer on the same Chat origin and the intended conversation where specified. A lost tab-opening reply cannot grant a fresh setup attempt. Inspect the original tab and binding. Reconciliation of an uncertain receipt uses the existing browser without launching a replacement, changing browser mode or opening another tab. Confirmed login problems can change mode during setup only with no active browser lease. A project setup error leaves the browser alone.
+
 **Recovery after Enter.** [Hosted qualification at `bca8987`](https://github.com/Tran-Steven/do-again/actions/runs/49502778557) used a loopback Chromium page on Linux, Windows and macOS. The child process exited after submitting the first prompt and before saving confirmation. A separate process recovered the visible reply and sent one different follow-up. The page counted two Enter gestures in total. This exercised the browser and local journal, with synthetic replies, a local test destination and simulated project authority. It did not open an account, exercise sleep or change any installation.
 
 **Qualification boundary.** [Transport fault tests](../tests/chat/test_project_exchange.py) use a simulated composer. [Browser smoke](../tools/browser_smoke.py) drives Chromium on loopback and checks altered earlier messages. [Native tests](../tests/native/test_operator_authority.py) exercise locking, ledger charges, and a disconnected broker. The [one-read fixture](isolated-read-fixture.md) is pinned to its own source. Account identity, installed approval, actual Chat delivery, stop, sleep and recovery on the operator machine remain separate observations.

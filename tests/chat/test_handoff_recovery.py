@@ -62,7 +62,6 @@ class RolloverControlTests(unittest.TestCase):
         agent.synced_control_head.return_value = None
         with (
             patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}), patch.object(daemon, "activate_project"),
-            patch.object(daemon, "ensure_browser_running"),
             patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
@@ -135,7 +134,7 @@ class HandoffRecoveryTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(daemon, "activate_project"))
-        stack.enter_context(patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}))
+        stack.enter_context(patch.object(browser, "running_port", return_value=9224))
         stack.enter_context(patch.object(browser, "ensure_browser_running", return_value={"port": 9224}))
         stack.enter_context(patch.object(
             browser, "_find_chatgpt_target",
@@ -544,7 +543,6 @@ class HandoffRecoveryTests(unittest.TestCase):
 
         with (
             patch.object(daemon, "activate_project"),
-            patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
@@ -601,7 +599,6 @@ class HandoffRecoveryTests(unittest.TestCase):
 
         with (
             patch.object(daemon, "activate_project"),
-            patch.object(daemon, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
             patch.object(browser, "_find_chatgpt_target", return_value=self.old),
             patch.object(browser, "_rollover_needed", return_value=True),
@@ -898,7 +895,7 @@ class DeliveryFinalizationTests(unittest.TestCase):
         self.assertTrue(self.paths[1].exists())
         self.surface.notify.assert_called_once()
         with (
-            patch.object(daemon, "ensure_browser_running") as ensure,
+            patch.object(browser, "running_port") as ensure,
             patch.object(daemon, "notify_receipts") as resend,
         ):
             self.assertEqual(daemon._drain_browser_outbox_locked(self.repo, self.state), 2)

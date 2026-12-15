@@ -48,7 +48,7 @@ class BrowserOutboxTests(unittest.TestCase):
                 terminal("req-retry", state),
             )
             with (
-                patch("do_again.service.daemon.ensure_browser_running"),
+                patch("do_again.browser.runtime.ensure_browser_running", side_effect=AssertionError),
                 patch("do_again.service.daemon.activate_project"),
                 patch(
                     "do_again.service.daemon.notify_receipts",
@@ -69,7 +69,7 @@ class BrowserOutboxTests(unittest.TestCase):
 
             with (
                 patch("do_again.service.daemon.activate_project"),
-                patch("do_again.service.daemon.ensure_browser_running"),
+                patch("do_again.browser.runtime.ensure_browser_running", side_effect=AssertionError),
                 patch(
                     "do_again.service.daemon.notify_receipts",
                     side_effect=BrowserError("ChatGPT is still generating; retry delivery later"),
@@ -117,7 +117,7 @@ class BrowserOutboxTests(unittest.TestCase):
 
             with (
                 patch("do_again.service.daemon.activate_project"),
-                patch("do_again.service.daemon.ensure_browser_running"),
+                patch("do_again.browser.runtime.ensure_browser_running", side_effect=AssertionError),
                 patch(
                     "do_again.service.daemon.notify_receipts",
                     side_effect=BrowserError("project has no bound automation chat; run do-again setup"),

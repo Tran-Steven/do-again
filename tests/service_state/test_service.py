@@ -216,7 +216,7 @@ class ServiceRuntimeTests(unittest.TestCase):
               patch.object(daemon.signal, "signal") as handlers, patch.object(daemon, "activate_project") as activate,
               patch.object(runtime, "pid_alive", return_value=True),
               patch.object(daemon, "deactivate_project") as release, patch.object(daemon, "stop_if_unused") as stop,
-              patch.object(daemon, "ensure_browser_running") as start, patch.object(daemon, "check_liveness") as wake):
+              patch.object(daemon.browser_runtime, "ensure_browser_running") as start, patch.object(daemon, "check_liveness") as wake):
             with daemon.exclusive_guard(layout.state_dir / "browser_monitor.lock", 0) as held:
                 self.assertTrue(held)
                 with self.assertRaisesRegex(OperatorError, "already owns"):

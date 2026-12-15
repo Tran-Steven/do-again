@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from do_again.browser import exchange, runtime
+from do_again.browser import exchange, observations, runtime
 from do_again.core.schema import OperatorError
 from do_again.browser.errors import BrowserError, BrowserSubmissionUncertain
 from receipt_fixture import PIN, ReceiptSurface
@@ -20,6 +20,7 @@ class ProjectExchangeTests(unittest.TestCase):
     def setUp(self):
         parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = parent / "turns"
+        self.pressure = runtime._rollover_needed
         self.ui = ReceiptSurface(self, parent)
         self.prompt = "Inspect the two observations.\nIdentifier #8"
         self.guard = Mock(return_value=True)
@@ -30,13 +31,16 @@ class ProjectExchangeTests(unittest.TestCase):
                              busy=False, surfaces=["Chat"], controls=["GPT-6.2 High"], latest="check case B")
         self.ui.answers.side_effect = None
         self.ui.answers.return_value = self.response
+        self.visible = {}
         self.observed = self.enterContext(patch.object(exchange, "review_tail", side_effect=self.matches))
 
     def matches(self, target, turns):
         live = self.ui.answers.return_value
         def sha(text):
             return hashlib.sha256(text.encode()).hexdigest()
-        return turns == [(live["user_id"], live["assistant_id"], sha(self.ui.messages[0]), sha(live["latest"]))]
+        index = live["users"] - self.response["users"]
+        self.visible[index] = (live["user_id"], live["assistant_id"], sha(self.ui.messages[index]), sha(live["latest"]))
+        return turns == list(self.visible.values())
 
     def deliver(self, **changes):
         return exchange.deliver(self.root, self.ui.target, self.prompt, **(self.options | changes))
@@ -194,11 +198,11 @@ class ProjectExchangeTests(unittest.TestCase):
     def render(self, prior):
         return self.prompt + " " + str(len(prior))
 
-    def step(self, review, action="continue"):
+    def step(self, review, action="continue", **options):
         return review.advance(
             self.root, self.ui.target, guard=self.guard,
             render=self.render,
-            interpret=lambda answer, prior: dict(action=action, seen=len(prior)+1))
+            interpret=lambda answer, prior: dict(action=action, seen=len(prior)+1), **options)
 
     def test_turn_budget_and_full_reply_proof_survive_restart(self):
         review = self.review()
@@ -263,12 +267,41 @@ class ProjectExchangeTests(unittest.TestCase):
         self.ui.answers.return_value = self.response | dict(users=6, count=6, user_id="question-6",
                                                            previous_user_id="question-5", assistant_id="reply-6")
         self.assertEqual(self.step(review)["state"], "ready")
+        del self.visible[0]
         with self.assertRaisesRegex(BrowserSubmissionUncertain, "no longer current"):
             self.step(review)
         turns = self.observed.call_args.args[-1]
         self.assertEqual([row[:2] for row in turns], [("question-5", "reply-5"), ("question-6", "reply-6")])
         self.assertEqual(self.ui.enter.call_count, 2)
         self.assertEqual(self.ui.draft, "")
+
+    def test_same_id_edit_after_reservation_blocks_the_followup_gesture(self):
+        review = self.review()
+        self.step(review)
+        self.step(review)
+        self.observed.side_effect = [True, False]
+        with self.assertRaisesRegex(BrowserError, "authorization changed"):
+            self.step(review)
+        self.ui.enter.assert_called_once()
+        self.assertTrue((self.root / "pending.json").is_file())
+
+    def test_resume_after_lost_second_acceptance_rechecks_the_first_answer_before_interpreting(self):
+        review = self.review()
+        self.step(review)
+        self.step(review)
+        self.ui.lost = True
+        self.assertEqual(self.step(review)["state"], "waiting")
+        self.visible[0] = (*self.visible[0][:3], "a" * 64)
+        self.ui.answers.return_value = self.response | dict(users=6, count=6, user_id="question-6",
+                                                           previous_user_id="question-5", assistant_id="reply-6")
+        self.assertEqual(self.step(replace(review))["state"], "submitted")
+        interpret = Mock()
+        with self.assertRaisesRegex(BrowserSubmissionUncertain, "no longer current"):
+            review.advance(self.root, self.ui.target, guard=self.guard, render=self.render, interpret=interpret)
+        interpret.assert_not_called()
+        self.assertEqual(len(list(self.root.glob("*.decision"))), 1)
+        self.assertTrue((self.root / "review.owner").exists())
+        self.assertEqual(self.ui.enter.call_count, 2)
 
     def test_loss_of_acceptance_or_active_file_cannot_open_another_submission(self):
         self.deliver()
@@ -292,6 +325,59 @@ class ProjectExchangeTests(unittest.TestCase):
         self.ui.rollover.return_value = True
         with self.assertRaises(BrowserSubmissionUncertain):
             exchange.check_predecessor(self.root, self.ui.target, self.ui.url)
+        self.assertEqual(self.step(review, "stop")["state"], "stop")
+        self.ui.enter.assert_called_once()
+
+    def test_fresh_followups_use_actual_prompt_and_current_threshold_once(self):
+        review = self.review(total_bytes=262144)
+        config = {"rollover_char_threshold": 180000}
+        self.ui.rollover.side_effect = self.pressure
+        with (patch.object(runtime, "load_config", return_value=config),
+              patch.object(runtime.cdp, "evaluate", return_value=100000) as measure):
+            self.assertEqual(self.step(review)["state"], "submitted")
+            config["rollover_char_threshold"] = 50000
+            self.assertEqual(self.step(review)["state"], "ready")
+            measure.assert_called_once()
+            stopped = self.step(replace(review))
+            self.assertEqual((stopped["state"], stopped["turns"]), ("context_limit", 1))
+            self.assertEqual(self.step(review), stopped)
+            self.assertEqual(review.verify_completed(self.root, render=self.render), stopped)
+            self.assertEqual(measure.call_count, 2)
+        self.ui.enter.assert_called_once()
+
+    def test_oversized_first_prompt_cannot_trigger_repeated_rollover(self):
+        review = self.review(total_bytes=32768)
+        self.prompt = "x" * 20000
+        self.ui.rollover.side_effect = self.pressure
+        with (patch.object(runtime, "load_config", return_value={"rollover_char_threshold": 20000}),
+              patch.object(runtime.cdp, "evaluate", return_value=0)):
+            self.assertEqual(self.step(review)["state"], "context_limit")
+            self.assertEqual(self.step(review)["state"], "context_limit")
+        self.ui.rollover.assert_called_once()
+        self.ui.enter.assert_not_called()
+
+    def test_bad_pressure_probe_holds_until_a_verified_warning_between_turns(self):
+        review = self.review()
+        self.step(review)
+        self.step(review)
+        self.ui.rollover.side_effect = self.pressure
+        with patch.object(runtime, "_context_limit_warning", observations._context_limit_warning):
+            for responses in ([None], ["", False], ["", TimeoutError()]):
+                with (patch.object(runtime.cdp, "evaluate", side_effect=responses),
+                      self.assertRaises(BrowserError)):
+                    self.step(review)
+                self.assertTrue((self.root / "review.owner").exists())
+                self.assertFalse(list(self.root.glob("*.limit")))
+            with patch.object(runtime.cdp, "evaluate", return_value="conversation is too long"):
+                self.assertEqual(self.step(review)["state"], "context_limit")
+        self.ui.enter.assert_called_once()
+
+    def test_pressure_cannot_skip_pending_reconciliation_or_final_observation(self):
+        review = self.review()
+        self.ui.lost = True
+        self.assertEqual(self.step(review)["state"], "waiting")
+        self.ui.rollover.side_effect = AssertionError("pressure probe while reconciling")
+        self.assertEqual(self.step(replace(review))["state"], "submitted")
         self.assertEqual(self.step(review, "stop")["state"], "stop")
         self.ui.enter.assert_called_once()
 
@@ -354,6 +440,60 @@ class ProjectExchangeTests(unittest.TestCase):
         self.assertEqual(last["state"], "stop")
         self.assertEqual(self.step(review), last)
         self.assertEqual(review.verify_completed(self.root, render=self.render), last)
+        self.ui.enter.assert_called_once()
+
+    def test_clean_partial_byte_limit_is_a_verifiable_stop_without_a_new_decision(self):
+        review = self.review(total_bytes=len(self.render(()).encode()))
+        self.step(review)
+        self.step(review)
+        result = self.step(review)
+        self.assertEqual((result["state"], result["turns"]), ("byte_limit", 1))
+        self.assertNotIn("decision", result)
+        self.assertEqual(self.step(replace(review)), result)
+        self.assertEqual(review.verify_completed(self.root, render=self.render), result)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=self.render, validate=lambda row, prior: False)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=lambda prior: "changed" if prior else self.render(prior))
+        self.ui.enter.assert_called_once()
+
+    def test_expiry_closes_only_a_clean_boundary_between_turns(self):
+        review = self.review()
+        self.step(review)
+        with patch.object(exchange.time, "time", return_value=review.deadline):
+            with self.assertRaises(BrowserSubmissionUncertain):
+                self.step(review)
+        self.assertTrue((self.root / "review.owner").exists())
+        self.assertEqual(self.step(review)["state"], "ready")
+        with patch.object(exchange.time, "time", return_value=review.deadline):
+            result = self.step(review)
+        self.assertEqual((result["state"], result["turns"]), ("deadline", 1))
+        self.assertEqual(review.verify_completed(self.root, render=self.render), result)
+        self.ui.enter.assert_called_once()
+
+    def test_exhaustion_before_or_between_turns_releases_only_an_uncharged_slot(self):
+        from do_again.supervisor import admission
+        fence = admission.DeliveryFence(self.root.parent, "7"*64)
+        status = dict(operator_intent="active", enforcement_verified=True, production_ready=True,
+                      chat_assignment=fence.assignment, chat_remaining=0)
+        self.enterContext(patch.object(admission, "broker_request", return_value=status))
+        empty = self.review()
+        first = self.step(empty, fence=fence)
+        self.assertEqual((first["state"], first["turns"]), ("delivery_limit", 0))
+        self.assertEqual(empty.verify_completed(self.root, render=self.render), first)
+        self.ui.enter.assert_not_called()
+        review = self.review(key="another")
+        self.step(review)
+        self.step(review)
+        status["chat_remaining"] = False
+        with self.assertRaises(OperatorError):
+            self.step(review, fence=fence)
+        self.assertTrue((self.root / "review.owner").exists())
+        status["chat_remaining"] = 0
+        result = self.step(review, fence=fence)
+        self.assertEqual((result["state"], result["turns"]), ("delivery_limit", 1))
+        self.assertEqual(self.step(replace(review)), result)
+        self.assertEqual(review.verify_completed(self.root, render=self.render), result)
         self.ui.enter.assert_called_once()
 
     def test_revocation_at_reservation_and_budget_rejection_never_send(self):

@@ -31,10 +31,9 @@ from .browser import (
     stop_browser,
     stop_if_unused,
 )
-from .browser.errors import BrowserSubmissionUncertain
 from .browser.handoff import repository_marker
 from .platforms import detect_platform
-from .browser.runtime import use_background_fallback, _find_chatgpt_target
+from .browser.runtime import _find_chatgpt_target
 from .commands.control import cancel_request, retry_request, verify_project
 from .commands.isolated import add_isolated_commands, run_isolated
 from .core.control import CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, control_stat, read_journal
@@ -333,15 +332,7 @@ def setup_project(
                 mode=browser_mode,
                 run_iteration_test=False,
             )
-            try:
-                chat_info = ensure_project_chat(repo, remote_url=remote_url, control_branch=layout.branch)
-            except BrowserSubmissionUncertain:
-                raise
-            except BrowserError:
-                if browser_mode != "auto" or browser_info.get("mode") != "headless":
-                    raise
-                browser_info = use_background_fallback()
-                chat_info = ensure_project_chat(repo, remote_url=remote_url, control_branch=layout.branch)
+            chat_info = ensure_project_chat(repo, remote_url=remote_url, control_branch=layout.branch)
 
         value = service_status(repo)
     except (
@@ -666,13 +657,14 @@ def _browser_action(action: str, *, mode: str = "auto") -> int:
         if action == "status":
             value = browser_status(verify_session=True)
             for key in (
-                "configured", "running", "pid", "port", "mode",
+                "configured", "running", "ownership_hold", "pid", "port", "mode",
                 "profile_dir", "browser_binary", "authenticated",
                 "session_ready", "auth_required", "chat_url", "error",
             ):
                 if key in value:
                     print(f"{key}={value.get(key)}")
-            return 2 if value.get("auth_required") or value.get("running") and value.get("session_ready") is not True else 0
+            blocked = value.get("auth_required") or value.get("ownership_hold")
+            return 2 if blocked or value.get("running") and value.get("session_ready") is not True else 0
         if action == "login":
             value = setup_browser(mode=mode, run_iteration_test=False)
             print(f"browser_mode={value.get('mode') or value.get('resolved_mode')}")

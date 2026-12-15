@@ -231,7 +231,7 @@ return !!token && reply === 'DO_AGAIN_HANDOFF_READY ' + token[1] && prompt.endsW
     return cdp.evaluate(target, expression, timeout=10.0) is True
 
 
-def _context_limit_warning(target: cdp.Target) -> str:
+def _context_limit_warning(target: cdp.Target, *, strict: bool = False) -> str:
     expression = r"""(() => {""" + _MESSAGE_NODES_JS + r"""
 const phrases = [
   "you've reached the maximum length for this conversation",
@@ -274,20 +274,26 @@ for (let el = walker.nextNode(); el; el = walker.nextNode()) {
 return '';
 })()"""
     value = cdp.evaluate(target, expression, timeout=10.0)
+    if strict and not isinstance(value, str):
+        raise BrowserError("conversation warning status is unavailable")
     return str(value or "").strip()
 
 
-def _conversation_pressure_chars(target: cdp.Target) -> int:
+def _conversation_pressure_chars(target: cdp.Target, *, strict: bool = False) -> int:
     expression = "(() => {" + _MESSAGE_NODES_JS + r"""
 const nodes = messageNodes();
 return nodes.reduce((sum, el) => sum + String(el.innerText || el.textContent || '').length, 0);
 })()"""
     try:
         value = cdp.evaluate(target, expression, timeout=10.0)
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise BrowserError("conversation size is unavailable") from exc
         # Proactive rollover is best-effort. A transient metrics read must not
         # block receipt delivery; the context-limit warning remains the hard fallback.
         return 0
+    if strict and (type(value) is not int or value < 0):
+        raise BrowserError("conversation size is unavailable")
     try:
         return max(0, int(value or 0))
     except (TypeError, ValueError):

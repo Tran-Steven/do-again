@@ -17,7 +17,6 @@ from ..browser import (
     BrowserError,
     activate_project,
     deactivate_project,
-    ensure_browser_running,
     notify_receipts,
     stop_if_unused,
 )
@@ -482,7 +481,7 @@ def _start_probe(repo: Path, state_dir: Path, state: dict, paths: list[Path],
 
 
 def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, Any], *,
-                                   agent: Agent | None = None, reuse_only: bool = False) -> int:
+                                   agent: Agent | None = None) -> int:
     """A possibly-sent message must never be automatically submitted twice."""
     ids = state["request_ids"]
     if (not 1 <= len(ids) <= 20
@@ -511,7 +510,7 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
     target = None
     if source is not None:
         generation = _delivery_generation(repo, agent)
-        port = browser_runtime.running_port() if reuse_only else int(ensure_browser_running(verify_auth=True)["port"])
+        port = browser_runtime.running_port()
         if port is not None:
             target = browser_runtime._find_chatgpt_target(port, state["chat_url"])
     if target is not None:
@@ -521,7 +520,7 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
             return len(paths)
     age = time.time() - state["first_seen_epoch"]
     if age >= 300:
-        if (not probe_started and target is not None
+        if (not probe_started and target is not None and target.id == state["dispatch"]["target_id"]
                 and state["dispatch"].get("authority_sha256") == request_fingerprint(generation)):
             snapshot = browser_runtime._assistant_snapshot(target)
             if snapshot.get("busy") is False and snapshot.get("url") == state["chat_url"]:
@@ -542,7 +541,7 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path, *, agent: Agent | 
                                   reuse_only: bool = False) -> int:
     uncertain = _read_uncertain_delivery(state_dir)
     if uncertain:
-        return _reconcile_uncertain_delivery(repo, state_dir, uncertain, agent=agent, reuse_only=reuse_only)
+        return _reconcile_uncertain_delivery(repo, state_dir, uncertain, agent=agent)
     paths = _check_unreserved_outbox(state_dir)
     if not paths:
         _record_browser_state(state_dir, "ready")

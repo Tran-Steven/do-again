@@ -89,6 +89,34 @@ class DurableBrowserUncertaintyTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.surface.enter.assert_not_called()
 
+    def test_first_uncertain_retry_observes_only_and_replaced_tab_cannot_send_probe(self):
+        path = self.enqueue("lost-result")
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.scheduled()
+        pending = self.pending()
+        self.surface.find.reset_mock()
+        self.surface.status.return_value = {"running": False}
+        with patch.object(daemon.cdp, "create_target", side_effect=AssertionError):
+            self.clock.return_value = 1015
+            with self.assertRaises(BrowserSubmissionUncertain):
+                self.scheduled()
+            self.surface.find.assert_not_called()
+            self.assertEqual(self.pending(), pending)
+            self.surface.status.return_value = {"running": True, "auth_required": False, "port": 9224}
+            self.surface.find.return_value = daemon.cdp.Target("replacement", self.surface.url, "", "offline")
+            self.surface.reply = False
+            self.clock.return_value = 1400
+            with self.assertRaises(BrowserSubmissionUncertain):
+                self.scheduled()
+            self.assertEqual(self.pending(), pending)
+            self.surface.find.return_value = self.surface.target
+            self.surface.reply = None
+            self.clock.return_value = 1700
+            self.assertEqual(self.scheduled(), 1)
+        self.surface.start.assert_called_once()
+        self.surface.enter.assert_called_once()
+        self.assertFalse(path.exists())
+
     def test_failed_tab_open_is_shared_with_wakes_and_never_repeated(self):
         self.enqueue("missing-0001")
         self.surface.find.return_value = None

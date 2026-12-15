@@ -54,7 +54,7 @@ class BrowserHardeningTests(unittest.TestCase):
     def test_new_target_auth_is_verified_by_id_even_with_same_root_url(self):
         first = cdp.Target("first", browser.CHATGPT_URL, "", "ws://127.0.0.1/first")
         second = cdp.Target("second", browser.CHATGPT_URL, "", "ws://127.0.0.1/second")
-        with patch.object(cdp, "targets", return_value=[first, second]), patch.object(browser, "_prompt_probe", return_value={"prompt": True}) as probe:
+        with patch.object(cdp, "targets", return_value=[first, second]), patch.object(browser, "_prompt_probe", return_value={"prompt": True, "login": False, "challenge": False, "url": second.url}) as probe:
             target, _ = browser.wait_for_authenticated(9223, target=second)
         self.assertEqual(target.id, "second")
         probe.assert_called_once_with(second)
@@ -238,6 +238,59 @@ class BrowserHardeningTests(unittest.TestCase):
                 browser.send_message(self.target, "message")
         insert.assert_not_called()
 
+    def test_lost_open_preserves_one_attempt_across_setup_and_process_exit(self):
+        for bound in (False, True):
+            for error in (SystemExit, cdp.CdpError):
+                repo = self.repo / f"{bound}-{error.__name__}"
+                repo.mkdir()
+                args = dict(remote_url="example", control_branch="control")
+                if bound:
+                    browser.register_project(repo, chat_url=self.target.url, **args)
+                with (
+                    self.subTest(bound=bound, error=error),
+                    patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+                    patch.object(browser, "_find_chatgpt_target", return_value=None) as find,
+                    patch.object(cdp, "create_target", side_effect=error("lost")) as create,
+                    patch.object(browser, "wait_for_authenticated", return_value=(self.target, {})),
+                    patch.object(browser, "send_message") as send,
+                ):
+                    with self.assertRaises(SystemExit if error is SystemExit else browser.BrowserSubmissionUncertain):
+                        browser.ensure_project_chat(repo, **args)
+                    for _ in range(2):
+                        with self.assertRaises(browser.BrowserSubmissionUncertain):
+                            browser.ensure_project_chat(repo, **args)
+                    if bound:
+                        find.return_value = self.target
+                        self.assertEqual(browser.ensure_project_chat(repo, **args)["chat_url"], self.target.url)
+                    create.assert_called_once()
+                    send.assert_not_called()
+
+    def test_verified_bound_open_can_be_repeated_after_a_later_browser_shutdown(self):
+        record = self.bind()
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+            patch.object(browser, "_find_chatgpt_target", return_value=None),
+            patch.object(cdp, "create_target", return_value=self.target) as create,
+            patch.object(browser, "wait_for_authenticated", return_value=(self.target, {})),
+            patch.object(browser, "send_message") as send,
+        ):
+            for _ in range(2):
+                browser.ensure_project_chat(self.repo, remote_url=record["remote_url"], control_branch=record["control_branch"])
+            self.assertEqual(create.call_count, 2)
+            send.assert_not_called()
+
+    def test_unconfirmed_close_after_failed_probe_blocks_another_open(self):
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+            patch.object(cdp, "create_target", return_value=self.target) as create,
+            patch.object(browser, "wait_for_authenticated", side_effect=browser.BrowserError("probe")),
+            patch.object(cdp, "close_target", return_value=False),
+        ):
+            for _ in range(2):
+                with self.assertRaises(browser.BrowserSubmissionUncertain):
+                    browser.ensure_project_chat(self.repo, remote_url="example", control_branch="control")
+            create.assert_called_once()
+
     def test_ambiguous_or_rejected_bootstrap_never_creates_another_chat(self):
         new = cdp.Target("fresh", browser.CHATGPT_URL, "", "offline")
         for index, reply in enumerate((None, "quoted DO_AGAIN_PROJECT_READY")):
@@ -418,7 +471,7 @@ class BrowserHardeningTests(unittest.TestCase):
             patch.object(browser, "wait_for_authenticated", return_value=(home, {})),
             patch.object(browser, "queue_verified_archives"),
             patch.object(browser, "process_archive_queue", return_value={"items": []}),
-            patch.object(cdp, "close_target"),
+            patch.object(cdp, "close_target", return_value=True),
             patch.object(browser, "send_message", side_effect=transition_sender("DO_AGAIN_PROJECT_READY")) as send,
         ):
             record = browser.ensure_project_chat(self.repo, remote_url="example", control_branch="control")
@@ -509,7 +562,7 @@ class BrowserHardeningTests(unittest.TestCase):
     def test_missing_chat_does_not_drop_durable_receipt(self):
         state = self.root / "state"
         path = daemon._queue_receipt(state, terminal("req-missing", state))
-        with patch.object(daemon, "ensure_browser_running"), patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}):
+        with patch.object(browser, "ensure_browser_running", side_effect=AssertionError), patch.object(daemon.admission, "require_active", return_value={"goal_revision": "test", "epoch": 1}):
             with self.assertRaises(browser.BrowserError):
                 daemon._drain_browser_outbox(self.repo, state)
         self.assertTrue(path.exists())

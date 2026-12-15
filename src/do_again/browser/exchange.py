@@ -10,9 +10,10 @@ import stat
 import time
 from typing import Callable
 
-from ..core.control import read_journal
+from ..core.control import control_stat, read_journal
 from ..core.persistence import exclusive_guard, reserve_bytes, sync_directory
 from ..core.schema import OperatorError, canonical_json, parse_utc, request_fingerprint
+from ..supervisor.admission import DeliveryLimitReached
 from . import runtime
 from .dispatch import chat_id, check_destination, reply_turn, valid_turn_id, verified_chat_route, verified_dispatch
 from .errors import BrowserError, BrowserSubmissionUncertain
@@ -104,7 +105,7 @@ def _receipt(root: Path, key: str) -> Path:
 
 
 def deliver(root: Path, target, prompt: str, *, key: str, destination: str, route: dict,
-            guard: Callable[[], bool], observe_only: bool = False, fence=None, predecessor=None) -> dict:
+            guard: Callable[[], bool], observe_only: bool = False, fence=None, predecessor=None, prior_turns=()) -> dict:
     """Use one private root per project and one stable key per authorized operation."""
     if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,180}", key)
             or not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > PROMPT_LIMIT
@@ -117,7 +118,7 @@ def deliver(root: Path, target, prompt: str, *, key: str, destination: str, rout
     with exclusive_guard(root / "writer.lock", time.monotonic() + 2) as acquired:
         if not acquired:
             raise BrowserError("project delivery already in progress")
-        return _deliver(root, target, prompt, request, guard, observe_only, fence, predecessor)
+        return _deliver(root, target, prompt, request, guard, observe_only, fence, predecessor, prior_turns)
 
 
 def _private_root(root, observe_only=False):
@@ -136,12 +137,24 @@ def target_path(state: Path, project: str, revision: str, url: str) -> Path:
     return state / "target-open" / (request_fingerprint([project, revision, url]) + ".json")
 
 
-def reserve_target(state: Path, project: str, revision: str, url: str) -> None:
+def reserve_target(state: Path, project: str, revision: str, url: str) -> tuple[Path, dict]:
     path = target_path(state, project, revision, url)
+    if control_stat(state, path) is not None:
+        raise BrowserError("reconcile the previous target opening")
+    reservation = {"opened_for": path.stem, "reserved_at": time.time()}
     try:
-        reserve_bytes(path, canonical_json({"opened_for": path.stem, "reserved_at": time.time()}))
+        reserve_bytes(path, canonical_json(reservation))
     except FileExistsError:
         raise BrowserError("reconcile the previous target opening") from None
+    return path, reservation
+
+
+def finish_target(path: Path, reservation: dict) -> None:
+    if (control_stat(path.parent.parent, path) is None
+            or read_journal(path, "tab reservation", limit=1024) != reservation):
+        raise BrowserSubmissionUncertain("changed tab reservation during setup")
+    path.unlink()
+    sync_directory(path.parent)
 
 
 def reopen(root, port, destination, *, project, revision, guard, failed_target_id=None):
@@ -190,7 +203,7 @@ def _accepted_receipt(path):
     return saved
 
 
-def _deliver(root, target, prompt, request, guard, observe_only, fence, predecessor):
+def _deliver(root, target, prompt, request, guard, observe_only, fence, predecessor, prior_turns):
     owner = _record(root / "review.owner")
     if owner is not None and not request["key"].startswith(f"review:{owner.get('run')}:"):
         raise BrowserSubmissionUncertain("another review still owns this conversation")
@@ -245,7 +258,8 @@ def _deliver(root, target, prompt, request, guard, observe_only, fence, predeces
             _admit(guard)
             saved = _record(active)
             return bool(saved and saved.get("request") == request and saved.get("dispatch") == proof
-                        and _record(receipt) is None and _record(claim) == _claim(saved))
+                        and _record(receipt) is None and _record(claim) == _claim(saved)
+                        and (not prior_turns or review_tail(target, prior_turns)))
 
         if fence is not None and hasattr(fence, "check_capacity"):
             fence.check_capacity()
@@ -295,7 +309,7 @@ def recover_reply(root: Path, target, prompt: str, *, key: str, route: dict, gua
 
 
 def receive(root: Path, target, prompt: str, *, key: str, destination: str, route: dict,
-            guard: Callable[[], bool], bind: Callable[[str], dict] | None = None) -> Reply | None:
+            guard: Callable[[], bool], bind: Callable[[str], dict] | None = None, prior_turns=()) -> Reply | None:
     """Never dispatch when looking for a delayed response, including after a restart."""
     record = deliver(root, target, prompt, key=key, destination=destination, route=route,
                      guard=guard, observe_only=True)
@@ -307,6 +321,9 @@ def receive(root: Path, target, prompt: str, *, key: str, destination: str, rout
             raise BrowserSubmissionUncertain("response follows a different user turn")
         identity = dict(receipt_sha256=request_fingerprint(record), assistant_id=reply.assistant_id,
                         reply_sha256=hashlib.sha256(reply.text.encode()).hexdigest())
+        turn = (reply.user_id, reply.assistant_id, record["request"]["prompt_sha256"], identity["reply_sha256"])
+        if prior_turns and not review_tail(target, [*prior_turns, turn]):
+            raise BrowserSubmissionUncertain("the reviewed Chat history is no longer current")
         if bind is not None:
             identity["decision_sha256"] = request_fingerprint(bind(reply.text))
         path = _receipt(root, key).with_suffix(".reply")
@@ -319,6 +336,25 @@ def receive(root: Path, target, prompt: str, *, key: str, destination: str, rout
             raise BrowserSubmissionUncertain("observed reply changed after acceptance")
     _admit(guard)
     return reply
+
+
+_CLEAN_LIMITS = ("byte_limit", "delivery_limit", "deadline", "context_limit")
+
+
+def _limit_result(state, parent, turns, spent, prompt=None):
+    prompt_digest = hashlib.sha256(prompt.encode()).hexdigest() if prompt is not None else None
+    return dict(state=state, turns=turns, prompt_bytes=spent,
+                checkpoint_sha256=request_fingerprint([parent, state, turns, spent, prompt_digest]))
+
+
+def _review_pressure(target, prompt):
+    threshold = runtime.load_config().get("rollover_char_threshold")
+    if type(threshold) is not int or threshold < 20000:
+        raise BrowserError("invalid review context threshold")
+    planned = len(prompt.encode("utf-16-le")) // 2
+    if runtime._rollover_needed(target, planned_chars=planned, strict=True, threshold=threshold):
+        return "context_limit" if planned >= threshold else "rollover"
+    return None
 
 
 @dataclass(frozen=True)
@@ -377,10 +413,32 @@ class Review:
             result = self._advance(root, target, guard, render, interpret, identity, fence)
             if result.get("unresolved"):
                 _reserve(hold, dict(review=identity, result=result))
+            elif result["state"] in _CLEAN_LIMITS:
+                with exclusive_guard(root / "writer.lock", time.monotonic() + 2) as locked:
+                    if not locked or _record(owner) not in (None, identity) or _record(hold) is not None:
+                        raise BrowserSubmissionUncertain("review ownership changed at the limit")
+                    self._check_unsent(root, run, result["turns"] + 1)
+                    terminal = root / (run + ".limit")
+                    if _record(terminal) is None:
+                        _reserve(terminal, result)
+                    if _record(terminal) != result:
+                        raise BrowserSubmissionUncertain("review limit changed")
+                    if _record(owner) == identity:
+                        owner.unlink()
+                        sync_directory(root)
             elif result["state"] not in ("ready", "submitted", "waiting") and _record(owner) == identity:
                 owner.unlink()
                 sync_directory(root)
             return result
+
+    def _check_unsent(self, root, run, index):
+        if _record(root / "pending.json") is not None:
+            raise BrowserSubmissionUncertain("preserve the pending turn at the review limit")
+        for step in range(index, self.turns + 1):
+            path = _receipt(root, f"review:{run}:{step}")
+            if any(_record(record) is not None for record in (
+                    path, path.with_suffix(".claim"), path.with_suffix(".reply"), root / f"{run}.{step}.decision")):
+                raise BrowserSubmissionUncertain("reconcile the remaining turn before closing this review")
 
     def _waiting(self, source, index, spent):
         elapsed = time.time() - parse_utc(source["reserved_at"]).timestamp()
@@ -398,15 +456,20 @@ class Review:
             return (time.time() < self.deadline and guard() is True
                     and request_fingerprint(vars(self)) == contract and time.time() < self.deadline)
 
+        initial = pressure = None
         if _record(header) is None:
-            first = _receipt(root, f"review:{run}:1")
-            if (_record(first) is not None or _record(first.with_suffix(".claim")) is not None
-                    or _record(root / f"{run}.1.decision") is not None):
+            self._check_unsent(root, run, 1)
+            if _record(owner) is not None or _record(root / (run + ".limit")) is not None:
                 raise BrowserSubmissionUncertain("missing original review contract")
             _admit(current)
-            if runtime._rollover_needed(target, planned_chars=self.total_bytes):
-                check_predecessor(root, target, self.destination)
-                return dict(state="rollover", turns=0, prompt_bytes=0)
+            initial = render(())
+            if 0 < len(initial.encode()) <= min(self.total_bytes, PROMPT_LIMIT):
+                check_destination(self.destination, target.url)
+                pressure = _review_pressure(target, initial)
+                if pressure:
+                    check_predecessor(root, target, self.destination, required_route=self.route)
+                    if pressure == "rollover":
+                        return dict(state="rollover", turns=0, prompt_bytes=0)
             _reserve(header, {"contract": contract, "started": utc_now()})
         registered = _record(header)
         if registered.get("contract") != contract:
@@ -418,16 +481,28 @@ class Review:
         index = len(history) + 1
         key = f"review:{run}:{index}"
         path = root / f"{run}.{index}.decision"
+
+        def limit(reason, prompt=None):
+            _admit(guard)
+            if (request_fingerprint(vars(self)) != contract or _record(header) != registered
+                    or history and _record(owner) != identity):
+                raise BrowserSubmissionUncertain("review contract changed at the limit")
+            return _limit_result(reason, parent, len(history), spent, prompt)
+
+        if time.time() >= self.deadline:
+            return limit("deadline")
         _admit(current)
-        prompt = render(tuple(history))
+        prompt = initial if initial is not None else render(tuple(history))
         size = len(prompt.encode())
         if not size or size > PROMPT_LIMIT or spent + size > self.total_bytes:
-            return dict(state="byte_limit", turns=len(history), prompt_bytes=spent)
+            return limit("byte_limit", prompt)
+        if pressure:
+            return limit("context_limit", prompt)
 
         def owner_current():
             return current() and _record(header) == registered and _record(owner) == identity
 
-        options = dict(key=key, destination=self.destination, route=self.route, guard=owner_current)
+        options = dict(key=key, destination=self.destination, route=self.route, guard=owner_current, prior_turns=tail)
         if _record(owner) is None:
             with exclusive_guard(root / "writer.lock", time.monotonic() + 2) as acquired:
                 if not acquired:
@@ -443,11 +518,18 @@ class Review:
         if receipt is None:
             try:
                 check_destination(self.destination, target.url)
-                if tail and _record(root / "pending.json") is None and not review_tail(target, tail):
-                    raise BrowserSubmissionUncertain("the reviewed Chat history is no longer current")
+                if initial is None and _record(root / "pending.json") is None:
+                    if tail and not review_tail(target, tail):
+                        raise BrowserSubmissionUncertain("the reviewed Chat history is no longer current")
+                    if _review_pressure(target, prompt):
+                        state = runtime._check_predecessor(target, self.destination)
+                        runtime.observe_route(state, self.route)
+                        return limit("context_limit", prompt)
                 if fence is not None and hasattr(fence, "bounded"):
                     fence = fence.bounded(self.deadline)
                 deliver(root, target, prompt, predecessor=previous, fence=fence, **options)
+            except DeliveryLimitReached:
+                return limit("delivery_limit")
             except BrowserSubmissionUncertain:
                 pending = _record(root / "pending.json")
                 if (not pending or pending.get("request", {}).get("key") != key
@@ -482,11 +564,20 @@ class Review:
 
     def _history(self, root, identity, render, *, completed=False, validate=None):
         run = identity["run"]
+        limit = _record(root / (run + ".limit"))
         history, spent, parent = [], 0, identity["contract"]
         tail, previous = [], None
         for index in range(1, self.turns + 1):
             event = _record(root / f"{run}.{index}.decision")
             if event is None:
+                if limit is not None:
+                    state = limit.get("state")
+                    prompt = render(tuple(history)) if state in ("byte_limit", "context_limit") else None
+                    if (state not in _CLEAN_LIMITS
+                            or limit != _limit_result(state, parent, len(history), spent, prompt)):
+                        raise BrowserSubmissionUncertain("review limit does not match the earlier turns")
+                    self._check_unsent(root, run, index)
+                    return limit
                 if completed:
                     raise BrowserSubmissionUncertain("review has no terminal decision")
                 return history, spent, parent, tail, previous
@@ -500,6 +591,8 @@ class Review:
             tail.append(turn)
             spent += event["prompt_bytes"]
             if event["decision"]["action"] != "continue" or index == self.turns:
+                if limit is not None:
+                    raise BrowserSubmissionUncertain("review has conflicting endings")
                 return self._result(event, spent)
             history.append(event["decision"])
             parent = request_fingerprint(event)

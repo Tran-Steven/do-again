@@ -101,9 +101,9 @@ class ReceiptSurface:
         self.admission = mock(daemon.admission, "require_active", return_value={
             "goal_revision": "test", "epoch": 1, "unresolved_executions": [],
         })
-        self.start = mock(daemon, "ensure_browser_running", return_value={"port": 9224})
+        self.start = mock(browser, "ensure_browser_running", return_value={"port": 9224})
         mock(daemon, "activate_project")
-        mock(browser, "ensure_browser_running", return_value={"port": 9224})
+        self.status = mock(browser, "browser_status", return_value={"running": True, "auth_required": False, "port": 9224})
         mock(browser, "project_record", return_value=self.record)
         self.find = mock(browser, "_find_chatgpt_target", return_value=self.target)
         mock(browser, "wait_for_authenticated", return_value=(self.target, {}))

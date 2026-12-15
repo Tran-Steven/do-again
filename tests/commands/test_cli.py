@@ -215,27 +215,19 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertIn("liveness_recovery_attempts=0", output.getvalue())
             self.assertFalse(browser.browser_paths().projects.exists())
 
-    def test_setup_falls_back_when_headless_auth_works_but_messages_fail(self) -> None:
-        from do_again.browser import BrowserError
-
+    def test_setup_never_retries_project_binding_in_a_second_browser_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self.make_repo(Path(tmp))
-            with patch("do_again.cli.setup_browser", return_value={"running": True, "mode": "headless"}), patch("do_again.cli.ensure_project_chat", side_effect=[BrowserError("headless send failed"), {"chat_url": "https://chatgpt.com/c/project"}]), patch("do_again.cli.use_background_fallback", return_value={"running": True, "mode": "background"}) as fallback, patch("do_again.cli.service_status", return_value={"installed": False}), redirect_stdout(io.StringIO()):
-                self.assertEqual(setup_project(str(repo), browser=True, install_background=False), 0)
-            fallback.assert_called_once()
-
-    def test_setup_never_retries_uncertain_bootstrap_in_a_second_browser_mode(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            with (
-                patch.object(cli, "setup_browser", return_value={"mode": "headless"}),
-                patch.object(cli, "ensure_project_chat", side_effect=BrowserSubmissionUncertain("uncertain")) as chat,
-                patch.object(cli, "use_background_fallback") as fallback,
-                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()),
-            ):
-                self.assertEqual(setup_project(str(repo), browser=True, install_background=False), 1)
-            chat.assert_called_once()
-            fallback.assert_not_called()
+            for failure in (BrowserError("wrong project"), BrowserSubmissionUncertain("uncertain")):
+                with (
+                    self.subTest(error=type(failure)),
+                    patch.object(cli, "setup_browser", return_value={"mode": "headless"}) as setup,
+                    patch.object(cli, "ensure_project_chat", side_effect=failure) as chat,
+                    redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(setup_project(str(repo), browser=True, install_background=False), 1)
+                    setup.assert_called_once()
+                    chat.assert_called_once()
 
     def test_closed_start_commands_do_not_launch_browser_or_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:

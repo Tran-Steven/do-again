@@ -64,7 +64,7 @@ class ReadCanaryTests(unittest.TestCase):
                              (daemon, "check_liveness"), (daemon, "_drain_browser_outbox"),
                              (browser, "_rollover_project_chat"), (browser, "_bootstrap_new_chat"),
                              (browser.cdp, "create_target"), (daemon, "activate_project"),
-                             (daemon, "_start_probe"), (daemon, "ensure_browser_running")):
+                             (daemon, "_start_probe"), (browser, "ensure_browser_running")):
             self.enterContext(patch.object(module, name, side_effect=AssertionError(name)))
         self.args = ["--repo", str(self.repo), "--control-worktree", str(self.control), "--branch", self.layout.branch,
                      "--state-dir", str(self.state), "--policy", str(self.layout.policy_path)]
