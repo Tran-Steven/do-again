@@ -177,6 +177,8 @@ class Agent:
         return self._sync_control(fast_forward_only=self._isolated())
 
     def _require_clean_head(self, expected: str) -> None:
+        if self.require_git("branch", "--show-current").strip() not in {"", self.branch}:
+            raise OperatorError("control checkout switched to another branch")
         if (self.require_git("rev-parse", "HEAD").strip() != expected
                 or self.require_git("status", "--porcelain").strip()):
             raise OperatorError("control worktree changed during publication")
@@ -436,7 +438,7 @@ class Agent:
                                  error="cancelled before execution")
 
     def _can_confirm_cancellation(self, request_id: str, fingerprint: str) -> bool:
-        self.sync()
+        self._pinned_head()
         current = self._current_request(request_id, fingerprint)
         if not self._cancellation_requested(current):
             raise OperatorError("cancellation changed before confirmation")

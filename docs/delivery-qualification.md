@@ -29,7 +29,7 @@ The worker checks for cancellation before the claim, again after synchronization
 
 In recaps, reported terminal cancellations have a separate total. Pending includes requests awaiting a cancellation receipt. In successor prompts, pending lists exclude stopped work. Counts distinguish requested cancellations, matching terminal receipts and unverified markers. Older marker-only checkpoints remain unverified. An outbox, uncertainty journal or hold takes precedence over a stale ready status.
 
-A retry binds the exact parent ID, request fingerprint and receipt digest. The first child preserves the objective and starts a new execution. Its predecessor's CI wait cannot authorize another wake. Repeated commands for that parent reuse the child ID. A failed child needs its own explicit retry decision. A prior legacy retry or ambiguous result needs inspection.
+A retry binds the exact parent ID, request fingerprint and receipt digest. A later stop for the same goal prevents creating a child even after unrelated goals arrive. The first child preserves the objective and requests a new execution. Its predecessor's CI wait cannot authorize another wake. Repeated commands for that parent find the child ID without publishing another request. A failed child needs its own explicit retry decision. A prior legacy retry or ambiguous result needs inspection.
 
 ### What the next conversation receives
 

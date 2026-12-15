@@ -148,7 +148,7 @@ class QueueSnapshot:
         return bool(self.pending) and now - min(self.pending.values()) > timeout
 
 
-def queue_snapshot(control: Path, now: float) -> QueueSnapshot:
+def queue_snapshot(control: Path, now: float, *, goal_id: str | None = None) -> QueueSnapshot:
     """Read the queue once. Retain identifiers and dispositions, never command output."""
     invalid = []
     issued, requests, finished, receipts = {}, {}, {}, {}
@@ -176,7 +176,11 @@ def queue_snapshot(control: Path, now: float) -> QueueSnapshot:
     invalid.extend(rid for rid, status in cancellations.items() if status == "invalid")
     for rid in cancellations.keys() & receipts.keys():
         receipts[rid]["blocker"] = None
-    return QueueSnapshot(latest_goal(requests, receipts, cancellations), pending, finished, receipts,
+    relevant = requests if goal_id is None else {
+        rid: row for rid, row in requests.items() if isinstance(row.get("continuation"), dict)
+        and row["continuation"].get("goal_id") == goal_id
+    }
+    return QueueSnapshot(latest_goal(relevant, receipts, cancellations), pending, finished, receipts,
                          len(invalid), latest, cancellations)
 
 

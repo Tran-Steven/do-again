@@ -42,7 +42,7 @@ from .core.persistence import reserve_bytes, sync_directory
 from .core.control import (
     CANCELLATION_BYTES, cancellation_status, control_stat, read_record, single_path_commit, valid_cancellation,
 )
-from .core.progress import receipt_status
+from .core.progress import STOP_STATES, queue_snapshot, receipt_status
 from .core.schema import OperatorError, REQUEST_ID_RE, canonical_json, parse_utc, request_fingerprint, unique_object, validate_request
 from .service import wakes
 from .supervisor import admission
@@ -838,11 +838,17 @@ def show_logs(
         return 1
 
 
-def _control_guard(layout, head: str) -> None:
-    check = _verification_git(layout, "rev-parse", "--verify", "HEAD")
+def _control_guard(layout, head: str | None = None) -> None:
+    branch = _verification_git(layout, "branch", "--show-current")
+    if branch.returncode or branch.stdout.strip().decode() not in {"", layout.branch}:
+        raise ServiceError("control checkout switched to another branch")
     status = _verification_git(layout, "status", "--porcelain")
-    if check.returncode or check.stdout.strip().decode() != head or status.returncode or status.stdout:
+    if status.returncode or status.stdout:
         raise ServiceError("control checkout changed or contains local work")
+    if head is not None:
+        check = _verification_git(layout, "rev-parse", "--verify", "HEAD")
+        if check.returncode or check.stdout.strip().decode() != head:
+            raise ServiceError("control checkout changed during publication")
 
 
 def _operator_snapshot(layout, rid: str) -> tuple[str, dict]:
@@ -858,9 +864,9 @@ def _operator_snapshot(layout, rid: str) -> tuple[str, dict]:
 
 def _advance_control(layout, head: str, request: dict) -> None:
     control, rid = layout.control_worktree, request["request_id"]
-    status = _verification_git(layout, "status", "--porcelain")
-    if (status.returncode or status.stdout or _verification_git(
-            layout, "merge", "--ff-only", "--no-edit", "--no-autostash", "--no-overwrite-ignore", head).returncode):
+    _control_guard(layout)
+    if _verification_git(layout, "merge", "--ff-only", "--no-edit", "--no-autostash",
+                         "--no-overwrite-ignore", head).returncode:
         raise ServiceError("control checkout needs reconciliation")
     _control_guard(layout, head)
     path = control / "automation/do_again/requests" / f"{rid}.json"
@@ -1020,8 +1026,14 @@ def _existing_retry(layout, head: str, request: dict, receipt: dict, new_id: str
     return child
 
 
-def _check_legacy_retries(layout, request: dict) -> None:
+def _check_retry_history(layout, request: dict) -> None:
     control = layout.control_worktree
+    goal_id = (request.get("continuation") or {}).get("goal_id")
+    queue = queue_snapshot(control, time.time(), goal_id=goal_id)
+    if request["request_id"] not in queue.receipts:
+        raise ServiceError("cannot verify the parent in local history")
+    if queue.goal.get("request_id") != request["request_id"] and queue.goal.get("goal_state") in STOP_STATES:
+        raise ServiceError("a later stop supersedes this attempt. Inspect the latest goal before issuing work")
     directory = control / "automation/do_again/requests"
     for path in directory.glob("retry-????????????????.json"):
         if not re.fullmatch("retry-[0-9a-f]{16}", path.stem):
@@ -1045,7 +1057,7 @@ def retry_request(request_id: str, path: str = ".") -> int:
         new_id = "retry-" + request_fingerprint({"retry_parent": request_id})[:32]
         existing = _existing_retry(layout, head, request, receipt, new_id)
         if existing is None:
-            _check_legacy_retries(layout, request)
+            _check_retry_history(layout, request)
             child = _retry_body(request, receipt, new_id, datetime.now(timezone.utc))
             policy = read_record(layout.policy_path) if layout.policy_path.exists() else _default_policy()
             validate_request(child, max_ttl_seconds=int(policy.get("max_request_ttl_seconds", 3600)))

@@ -866,6 +866,42 @@ class CliOnboardingTests(unittest.TestCase):
         self.assertNotIn("ci", child["continuation"])
         self.assertEqual(cli.validate_request(child, max_ttl_seconds=3600)["request_id"], child["request_id"])
 
+    def test_retry_cannot_revive_a_paused_goal_hidden_by_an_unrelated_request(self):
+        self._cancel_fixture()
+        self.request["continuation"] = dict(goal_id="goal-original", goal_state="in_progress")
+        self._control_record("requests", self.request)
+        self._control_record("receipts", self._retry_receipt())
+        original = self.rid
+        for rid, goal, state in (("pause-old-goal", "goal-original", "paused"),
+                                 ("other-request", "goal-other", "in_progress")):
+            self.rid = rid
+            row = cli._verification_request(rid, cli.datetime.now(cli.timezone.utc))
+            row["continuation"] = dict(goal_id=goal, goal_state=state)
+            self._control_record("requests", row)
+        self.rid = original
+        self._retry(1)
+        self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                         git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_status_lookup_of_an_existing_retry_survives_a_later_stop_without_publication(self):
+        self._cancel_fixture()
+        self.request["continuation"] = dict(goal_id="goal-original", goal_state="in_progress")
+        self._control_record("requests", self.request)
+        self._control_record("receipts", self._retry_receipt())
+        child = self._retry(0)["new_request_id"]
+        git(self.repo, "fetch", "origin", "refs/heads/operator-control")
+        git(self.repo, "merge", "--ff-only", "FETCH_HEAD")
+        original, self.rid = self.rid, "new-stop-marker"
+        stop = cli._verification_request(self.rid, cli.datetime.now(cli.timezone.utc))
+        stop["continuation"] = dict(goal_id="goal-original", goal_state="paused")
+        self._control_record("requests", stop)
+        self.rid = original
+        result = self._retry(0)
+        self.assertTrue(result["already_requested"])
+        self.assertEqual(result["new_request_id"], child)
+        self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                         git(self.repo, "rev-parse", "HEAD").stdout)
+
     def test_chats_cleanup_is_dry_run_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self.make_repo(Path(tmp))

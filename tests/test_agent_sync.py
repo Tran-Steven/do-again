@@ -108,6 +108,25 @@ class AgentSyncTests(unittest.TestCase):
         self.assertNotIn("reset", self.commands(spy))
         self.assertNotIn("rebase", self.commands(spy))
 
+    def test_branch_switch_during_claim_does_not_advance_the_other_branch(self):
+        request, base = self.queued_status()
+        run = self.agent.git
+
+        def switch(*args, **kwargs):
+            result = run(*args, **kwargs)
+            if args[0] == "push":
+                self.assertEqual(result.returncode, 0)
+                git(self.control, "switch", "-c", "different-local-branch")
+            return result
+
+        with patch.object(self.agent, "git", side_effect=switch) as spy:
+            with self.assertRaisesRegex(OperatorError, "branch"):
+                self.agent.acquire_remote_claim(request)
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), base)
+        self.assertEqual(git(self.control, "branch", "--show-current"), "different-local-branch")
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control^"), base)
+        self.assertEqual(self.commands(spy).count("push"), 1)
+
     def test_ordinary_claim_confirms_a_lost_push_response_without_resending(self):
         request, base = self.queued_status()
         run = self.agent.git
@@ -140,6 +159,8 @@ class AgentSyncTests(unittest.TestCase):
         with patch.object(self.agent, "git", wraps=self.agent.git) as spy:
             with self.assertRaisesRegex(OperatorError, "local-only"):
                 self.agent.acquire_remote_claim(request)
+            with self.assertRaisesRegex(OperatorError, "local-only"):
+                self.agent._can_confirm_cancellation(request["request_id"], request_fingerprint(request))
         self.assertTrue({"push", "reset", "rebase"}.isdisjoint(self.commands(spy)))
         self.assertEqual(git(self.control, "rev-parse", "HEAD"), local)
         self.assertEqual(git(self.bare, "rev-parse", "operator-control"), base)

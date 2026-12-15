@@ -106,6 +106,11 @@ class CanaryAgent(Agent):
             raise OperatorError("canary evidence differs from the committed branch")
         return saved
 
+    def _check_control_branch(self) -> None:
+        if ("fixture" in self.executor.status
+                and self.require_git("branch", "--show-current").strip() != self.branch):
+            raise OperatorError("fixture control branch differs")
+
     def _require_remote_tip(self, head: str) -> None:
         ref = "refs/heads/" + self.branch
         if self.require_git("ls-remote", "--heads", self.remote, ref, timeout=10).strip() != head + "\t" + ref:
@@ -123,8 +128,7 @@ class CanaryAgent(Agent):
         rid, fingerprint = self.scope
         if "fixture" in self.executor.status:
             approved = self.executor.status["fixture"]["control_tip"]
-            if self.require_git("branch", "--show-current").strip() != self.branch:
-                raise OperatorError("fixture control branch differs")
+            self._check_control_branch()
             if self.require_git("ls-remote", "--heads", self.remote, "refs/heads/main", timeout=10).strip() != (
                     read_canary.HEAD + "\trefs/heads/main"):
                 raise OperatorError("fixture main changed")
@@ -164,6 +168,7 @@ class CanaryAgent(Agent):
                 or self.require_git("diff", "--no-renames", "--name-status", base, commit).splitlines()
                 != ["A\t" + claim]):
             raise OperatorError("canary claim history diverged")
+        self._check_control_branch()
         self._fast_forward(base, commit)
         if self._pinned_head() != commit:
             raise OperatorError("canary claim tip changed")
