@@ -4,10 +4,11 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from .persistence import replace_bytes
 
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,160}$")
 OPERATION_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
@@ -44,25 +45,68 @@ def request_fingerprint(request: dict[str, Any]) -> str:
 
 def read_json(path: Path) -> Any:
     with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+        return json.load(handle, object_pairs_hook=unique_object)
 
 
 def atomic_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2, sort_keys=True, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+    text = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    replace_bytes(path, text.replace("\n", os.linesep).encode("utf-8"))
 
+
+def checked_review_notice(item: Any) -> dict[str, str]:
+    expected = dict(protocol="optional-review-notice-1", origin="human_diagnostic",
+                    scope="development_only", certainty="unverified", status="unresolved")
+    if (not isinstance(item, dict) or set(item) != expected.keys() | {"case_sha256", "revision_sha256", "basis"}
+            or any(item[k] != value for k, value in expected.items())
+            or any(not isinstance(item[k], str) or not re.fullmatch("[0-9a-f]{64}", item[k])
+                   for k in ("case_sha256", "revision_sha256"))
+            or item["basis"] not in ("context", "plausibility", "recollection", "preference", "uncertain", "mixed")):
+        raise OperatorError("review notice must be a provisional development reference")
+    return dict(item)
+
+
+_REVIEW_MARKERS = re.compile(
+    r"""human_diagnostic|optional-review-(?:[a-z]+-)?[0-9]+\b|"""
+    r"""['"](?:diagnostic_only|review_notice|review_references)\\*['"]\s*:""",
+    re.I,
+)
+
+
+def ordinary_summary(value: Any) -> bool:
+    return isinstance(value, str) and len(value.strip()) <= 2000 and not _REVIEW_MARKERS.search(value)
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
+def checked_ci(ci: dict) -> dict:
+    if not isinstance(ci, dict):
+        raise OperatorError("continuation.ci must be an object")
+    repository = ci.get("repository")
+    run_id = ci.get("run_id")
+    head_sha = ci.get("head_sha")
+    if (not isinstance(repository, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", repository)
+            or any(part in {".", ".."} for part in repository.split("/"))):
+        raise OperatorError("continuation.ci.repository must identify an owner/repository")
+    if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
+        raise OperatorError("continuation.ci.run_id must be a positive integer")
+    if type(ci.get("run_attempt", 1)) is not int or ci.get("run_attempt", 1) <= 0:
+        raise OperatorError("continuation.ci.run_attempt must be a positive integer")
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
+        raise OperatorError("continuation.ci.head_sha must be a 40-character commit SHA")
+    result = {
+        "repository": repository,
+        "run_id": run_id,
+        "head_sha": head_sha.lower(),
+    }
+    if "run_attempt" in ci:
+        result["run_attempt"] = ci["run_attempt"]
+    return result
 
 def validate_request(
     request: Any,
@@ -137,36 +181,22 @@ def validate_request(
         ):
             raise OperatorError("continuation.goal_id must be a valid identifier")
         summary = continuation.get("summary")
-        if summary is not None and (
-            not isinstance(summary, str) or len(summary.strip()) > 2000
-        ):
-            raise OperatorError("continuation.summary must be a string up to 2000 characters")
+        if summary is not None and not ordinary_summary(summary):
+            raise OperatorError("continuation.summary must be a short work summary without diagnostic feedback")
         normalized_continuation = {
             "acknowledged_receipts": acknowledged,
             "goal_state": goal_state,
         }
+        if "review_notice" in continuation:
+            if (summary is not None or not goal_id or goal_state != "in_progress"
+                    or set(continuation) - {"goal_id", "goal_state", "acknowledged_receipts", "review_notice"}):
+                raise OperatorError("a notice cannot set an objective or change the work state")
+            normalized_continuation["review_notice"] = checked_review_notice(continuation["review_notice"])
         ci = continuation.get("ci")
         if ci is not None:
             if goal_state != "waiting_for_ci":
                 raise OperatorError("continuation.ci is only valid for waiting_for_ci")
-            if not isinstance(ci, dict):
-                raise OperatorError("continuation.ci must be an object")
-            repository = ci.get("repository")
-            run_id = ci.get("run_id")
-            head_sha = ci.get("head_sha")
-            if not isinstance(repository, str) or not re.fullmatch(
-                r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", repository
-            ):
-                raise OperatorError("continuation.ci.repository must identify an owner/repository")
-            if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
-                raise OperatorError("continuation.ci.run_id must be a positive integer")
-            if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
-                raise OperatorError("continuation.ci.head_sha must be a 40-character commit SHA")
-            normalized_continuation["ci"] = {
-                "repository": repository,
-                "run_id": run_id,
-                "head_sha": head_sha.lower(),
-            }
+            normalized_continuation["ci"] = checked_ci(ci)
         elif goal_state == "waiting_for_ci":
             raise OperatorError("waiting_for_ci requires continuation.ci")
         if goal_id is not None:

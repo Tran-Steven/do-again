@@ -14,6 +14,10 @@ class BrokerExecutor:
         self.repo = repo.resolve()
         self.policy = read_json(policy_path)
 
+    def check_authority(self) -> None:
+        from ..supervisor.admission import require_active
+        require_active(self.repo)
+
     def execute(self, request: dict[str, Any]) -> dict[str, Any]:
         if sys.platform != 'darwin':
             raise OperatorError('native execution boundary unavailable on this platform; no local fallback')

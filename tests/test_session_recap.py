@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from do_again.core.schema import atomic_json
+from do_again.core.schema import atomic_json, request_fingerprint
 from do_again.service.session_summary import (
     build_summary, render_summary, save_summary, session_start,
 )
@@ -37,19 +37,31 @@ class LocalSessionRecapTests(unittest.TestCase):
         self.requests.mkdir(parents=True)
         self.receipts.mkdir(parents=True)
 
-    def write_request(self, rid, *, state=None, at=None, raw_output=None):
+    def write_request(self, rid, *, state=None, at=None, raw_output=None, matched=False):
         timestamp = at or self.now - timedelta(minutes=20)
-        atomic_json(self.requests / f"{rid}.json", {
+        request = {
             "request_id": rid, "issued_at_utc": timestamp.isoformat(),
             "operation": "status",
             "args": {"contains_private_data": "DO_NOT_PRINT_THIS_SECRET"},
-        })
+        }
+        atomic_json(self.requests / f"{rid}.json", request)
         if state:
-            atomic_json(self.receipts / f"{rid}.json", {
+            receipt = {
                 "request_id": rid, "state": state,
                 "finished_at_utc": timestamp.isoformat(),
                 "result": {"stdout": raw_output or "SHOULD_NOT_EXPOSE_PRIVATE_STDOUT"},
-            })
+            }
+            if matched:
+                receipt["request_fingerprint"] = request_fingerprint(request)
+            atomic_json(self.receipts / f"{rid}.json", receipt)
+
+    def write_cancellation(self, rid, *, valid=True):
+        request = json.loads((self.requests / f"{rid}.json").read_bytes())
+        atomic_json(self.requests.parent / "cancellations" / f"{rid}.json", {
+            "schema_version": 1, "state": "cancelled_before_execution", "request_id": rid,
+            "request_fingerprint": request_fingerprint(request) if valid else "f" * 64,
+            "cancelled_at_utc": request["issued_at_utc"], "reason": "PRIVATE_MARKER",
+        })
 
     def test_digest_is_grounded_and_does_not_leak_request_output(self):
         self.write_request("jobpipe-p1-answer-fanout-test-01", state="succeeded")
@@ -63,7 +75,7 @@ class LocalSessionRecapTests(unittest.TestCase):
         })
         report = build_summary(self.layout, since=self.since, now=self.now)
         self.assertEqual(report["totals"], {
-            "succeeded": 1, "failed_or_blocked": 1, "pending": 1,
+            "succeeded": 1, "failed_or_blocked": 1, "cancelled": 0, "pending": 1,
         })
         body = render_summary(report)
         self.assertIn("Work recap", body)
@@ -82,6 +94,104 @@ class LocalSessionRecapTests(unittest.TestCase):
         self.assertEqual(report["totals"]["succeeded"], 0)
         self.assertEqual(report["totals"]["pending"], 1)
         self.assertEqual(report["recent_pending"][0]["request_id"], "old-pending-02")
+
+    def test_unrelated_and_undated_receipts_are_excluded_without_raw_details(self):
+        self.write_request("other-job", state="succeeded")
+        self.write_request("missing-time", state="succeeded")
+        self.write_request("unreadable", state="succeeded")
+        self.write_request("legacy-job", state="succeeded")
+        atomic_json(self.receipts / "other-job.json", {
+            "request_id": "other-job", "request_fingerprint": "unrelated",
+            "finished_at_utc": self.now.isoformat(), "state": "succeeded"})
+        atomic_json(self.receipts / "missing-time.json", {"request_id": "missing-time", "state": "succeeded"})
+        (self.receipts / "unreadable.json").write_text("{")
+        atomic_json(self.state / "browser_status.json", {"state": "SECRET_PAYLOAD", "pending_receipts": True})
+        atomic_json(self.state / "liveness.json", {"state": "SECRET_PAYLOAD", "issue_number": "SECRET_PAYLOAD"})
+        atomic_json(self.state / "incidents" / "SECRET_PAYLOAD.json", {})
+        report = build_summary(self.layout, since=self.since, now=self.now)
+        self.assertEqual(report["totals"], dict(succeeded=1, failed_or_blocked=0, cancelled=0, pending=2))
+        self.assertEqual(report["receipt_evidence"], {
+            "matched": 0, "legacy": 1, "invalid": 2, "incomplete": 1, "repeated_blockers": 0,
+        })
+        self.assertNotIn("SECRET_PAYLOAD", json.dumps(report))
+        self.assertIn("legacy, fingerprint unverified", render_summary(report))
+        self.assertIn("without running or retrying", render_summary(report))
+
+    def test_terminal_cancellations_count_once_in_window_with_or_without_marker(self):
+        self.write_request("cancelled-one", state="cancelled", matched=True)
+        self.write_cancellation("cancelled-one")
+        self.write_request("cancelled-two", state="cancelled", matched=True)
+        self.write_request("cancelled-old", state="cancelled", matched=True, at=self.since - timedelta(days=1))
+        report = build_summary(self.layout, since=self.since, now=self.now)
+        self.assertEqual(report["totals"], dict(succeeded=0, failed_or_blocked=0, cancelled=2, pending=0))
+        self.assertEqual(report["cancellation_evidence"], {"requested": 0, "invalid": 0})
+        self.assertEqual(report["receipt_evidence"]["matched"], 2)
+        self.assertEqual(len(report["recent_cancelled"]), 2)
+        self.assertEqual(report["recent_failed"], [])
+        self.assertIn("2 cancelled", render_summary(report))
+        self.assertNotIn("PRIVATE_MARKER", json.dumps(report))
+
+    def test_marker_beyond_pending_display_limit_still_withholds_run_guidance(self):
+        self.write_request("older-pending", at=self.since)
+        self.write_request("pending-marker")
+        self.write_cancellation("pending-marker")
+        report = build_summary(self.layout, since=self.since, now=self.now, max_items=1)
+        self.assertEqual(report["totals"]["pending"], 2)
+        self.assertEqual(report["totals"]["cancelled"], 0)
+        self.assertEqual(report["recent_pending"][0]["request_id"], "older-pending")
+        self.assertEqual(report["cancellation_evidence"], {"requested": 1, "invalid": 0})
+        body = render_summary(report)
+        self.assertIn("without running or retrying", body)
+        self.assertNotIn("Finish or inspect", body)
+        self.assertNotIn("PRIVATE_MARKER", json.dumps(report))
+
+    def test_conflict_or_invalid_marker_never_authorizes_completion_or_replay(self):
+        self.write_request("conflict-success", state="succeeded", matched=True)
+        self.write_cancellation("conflict-success")
+        self.write_request("unknown-cancellation")
+        self.write_cancellation("unknown-cancellation", valid=False)
+        report = build_summary(self.layout, since=self.since, now=self.now)
+        self.assertEqual(report["totals"], dict(succeeded=0, failed_or_blocked=0, cancelled=0, pending=1))
+        self.assertEqual(report["cancellation_evidence"], {"requested": 0, "invalid": 2})
+        self.assertEqual(report["receipt_evidence"]["invalid"], 2)
+        self.assertEqual(report["recent_pending"][0]["state"], "cancellation_unverified")
+        self.assertIn("without running or retrying", render_summary(report))
+        self.assertNotIn("PRIVATE_MARKER", json.dumps(report))
+
+    def test_durable_holds_and_uncertainty_remain_visible_even_with_empty_outbox(self):
+        for status, hold in (("submission_uncertain", None), ("ready", "browser_submission_uncertain.json"),
+                             ("ready", "browser_delivery_holds/hold.json")):
+            atomic_json(self.state / "browser_status.json", {"state": status, "pending_receipts": 0})
+            if hold:
+                atomic_json(self.state / hold, {"error": "PRIVATE_MARKER"})
+            report = build_summary(self.layout, since=self.since, now=self.now)
+            self.assertTrue(report["browser_delivery_held"])
+            self.assertNotEqual(report["browser_delivery_state"], "ready")
+            self.assertNotIn("Browser delivery: ready", render_summary(report))
+            self.assertIn("Browser delivery is unresolved", render_summary(report))
+            self.assertNotIn("PRIVATE_MARKER", json.dumps(report))
+            if hold:
+                (self.state / hold).unlink()
+
+    def test_outbox_overrides_ready_and_older_reports_still_render_safely(self):
+        atomic_json(self.state / "browser_status.json", {"state": "ready", "pending_receipts": 0})
+        atomic_json(self.state / "browser_outbox/receipt.json", {"error": "PRIVATE_MARKER"})
+        report = build_summary(self.layout, since=self.since, now=self.now)
+        self.assertEqual(report["browser_pending_receipts"], 1)
+        self.assertEqual(report["browser_delivery_state"], "queued")
+        self.assertTrue(report["browser_delivery_held"])
+        self.assertNotIn("PRIVATE_MARKER", json.dumps(report))
+        report["browser_delivery_state"] = "ready"
+        del report["totals"]["cancelled"], report["cancellation_evidence"], report["recent_cancelled"]
+        self.assertNotIn("Browser delivery: ready", render_summary(report))
+
+    def test_matching_receipts_and_repeat_failures_do_not_imply_a_useful_decision(self):
+        for rid in ("failed-job-1", "failed-job-2"):
+            self.write_request(rid, state="failed", matched=True)
+        report = build_summary(self.layout, since=self.since, now=self.now)
+        self.assertEqual(report["receipt_evidence"]["matched"], 2)
+        self.assertEqual(report["receipt_evidence"]["repeated_blockers"], 1)
+        self.assertEqual(report["latest_review"], "none")
 
     def test_no_receipt_never_claims_feature_shipped(self):
         self.write_request("feature-in-progress-01")
@@ -107,8 +217,10 @@ class LocalSessionRecapTests(unittest.TestCase):
         rendered = render_summary(report)
         path = save_summary(self.layout, report, rendered)
         self.assertTrue(path.is_file())
+        second = save_summary(self.layout, report, "Another report")
+        self.assertNotEqual(path, second)
         self.assertEqual(path.read_text(encoding="utf-8"), rendered)
-        self.assertEqual((self.state/"session_reports/latest.md").read_text(encoding="utf-8"), rendered)
+        self.assertEqual((self.state/"session_reports/latest.md").read_text(encoding="utf-8"), "Another report")
         self.assertEqual(json.loads((self.state/"session_reports/latest.json").read_text())["totals"]["succeeded"], 1)
         self.assertFalse((self.repo/"session_reports").exists())
         self.assertFalse((self.control/"session_reports").exists())

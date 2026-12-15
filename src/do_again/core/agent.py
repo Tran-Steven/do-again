@@ -4,9 +4,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import signal
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -18,12 +20,15 @@ from typing import Any, Callable
 
 from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
+from .control import cancellation_status, control_stat, single_path_commit
 from .schema import (
     OperatorError,
+    REQUEST_ID_RE,
     atomic_json,
     read_json,
     parse_utc,
     request_fingerprint,
+    unique_object,
     utc_now,
     validate_request,
 )
@@ -168,7 +173,25 @@ class Agent:
                 )
         return proc.stdout
 
-    def sync(self) -> None:
+    def sync(self) -> str | None:
+        return self._sync_control(fast_forward_only=self._isolated())
+
+    def _require_clean_head(self, expected: str) -> None:
+        if self.require_git("branch", "--show-current").strip() not in {"", self.branch}:
+            raise OperatorError("control checkout switched to another branch")
+        if (self.require_git("rev-parse", "HEAD").strip() != expected
+                or self.require_git("status", "--porcelain").strip()):
+            raise OperatorError("control worktree changed during publication")
+
+    def _fast_forward(self, base: str, target: str) -> str:
+        if self.git("merge-base", "--is-ancestor", base, target).returncode:
+            raise OperatorError("control contains local-only commits; reconcile before publishing")
+        self._require_clean_head(base)
+        self.require_git("merge", "--ff-only", "--no-edit", "--no-autostash", "--no-overwrite-ignore", target)
+        self._require_clean_head(target)
+        return target
+
+    def _sync_control(self, *, fast_forward_only: bool) -> str | None:
         status = self.require_git("status", "--porcelain")
         if status.strip():
             raise OperatorError("operator control worktree is dirty")
@@ -183,10 +206,16 @@ class Agent:
             raise OperatorError(f"control branch {self.branch!r} is missing from remote {self.remote!r}")
         local_head = self.require_git("rev-parse", "HEAD").strip()
         if matches[0] == local_head:
-            return
+            return local_head if fast_forward_only else None
+        if fast_forward_only:
+            self.require_git("fetch", "--quiet", "--no-tags", self.remote, remote_ref)
+            fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
+            if fetched_head != matches[0]:
+                raise OperatorError("control changed during synchronization")
+            return self._fast_forward(local_head, fetched_head)
         self.require_git("fetch", "--quiet", self.remote, self.branch)
-        self.require_git("rebase", "FETCH_HEAD")
         fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
+        self.require_git("rebase", fetched_head)
         if self.require_git("rev-parse", "HEAD").strip() == fetched_head:
             return
         push = self.git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
@@ -196,6 +225,9 @@ class Agent:
             self.require_git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
 
     def publish_json(self, relative: Path, value: dict[str, Any], message: str) -> None:
+        if self._isolated():
+            self._publish_pinned(self.sync(), relative, value, message)
+            return
         for attempt in range(4):
             try:
                 self.sync()
@@ -246,11 +278,112 @@ class Agent:
     def receipt_relative(self, request_id: str) -> Path:
         return Path(f"automation/do_again/receipts/{request_id}.json")
 
+    def _isolated(self) -> bool:
+        return self.policy.get("allowed_operations") == ["isolated_patch"]
+
+    def _control_stat(self, path: Path) -> os.stat_result | None:
+        return control_stat(self.control_worktree, path)
+
+    def _isolated_record(self, path: Path) -> dict | None:
+        if (path.parent not in {self.requests_dir, self.receipts_dir, self.claims_dir}
+                or path.suffix != ".json" or not REQUEST_ID_RE.fullmatch(path.stem)):
+            raise OperatorError("invalid isolated control identity")
+        before = self._control_stat(path)
+        if before is None:
+            if path.parent == self.requests_dir:
+                raise OperatorError("missing isolated request")
+            return None
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or not 0 < before.st_size <= 1_048_576):
+            raise OperatorError("unsafe isolated control evidence")
+        def invalid_constant(_):
+            raise OperatorError("non-finite isolated control value")
+
+        try:
+            with path.open("rb") as handle:
+                opened = os.fstat(handle.fileno())
+                raw = handle.read(before.st_size + 1)
+            after = self._control_stat(path)
+            if (after is None or not os.path.samestat(before, opened) or not os.path.samestat(opened, after)
+                    or before.st_mtime_ns != after.st_mtime_ns or len(raw) != before.st_size):
+                raise OperatorError("changed isolated control evidence")
+            value = json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise OperatorError("unreadable isolated control evidence") from exc
+        if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+                or value["schema_version"] != 1 or value.get("request_id") != path.stem):
+            raise OperatorError("invalid isolated control identity")
+        if path.parent != self.claims_dir and value.get("operation") != "isolated_patch":
+            raise OperatorError("invalid isolated operation")
+        if path.parent == self.requests_dir:
+            args = value.get("args")
+            if not isinstance(args, dict) or set(args) != {"manifest"} or not isinstance(args["manifest"], dict):
+                raise OperatorError("invalid isolated request")
+            return value
+        fingerprint = value.get("request_fingerprint")
+        if not isinstance(fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+            raise OperatorError("invalid isolated evidence fingerprint")
+        if path.parent == self.claims_dir:
+            if (not isinstance(value.get("agent_instance_id"), str) or not value["agent_instance_id"]
+                    or type(value.get("pid")) is not int or value["pid"] <= 0
+                    or not isinstance(value.get("host"), str) or not value["host"]):
+                raise OperatorError("invalid isolated claim")
+            parse_utc(value.get("claimed_at_utc"))
+        elif value.get("state") not in ("succeeded", "failed", "blocked", "error", "blocked_ambiguous_replay", "cancelled"):
+            raise OperatorError("invalid isolated receipt")
+        return value
+
+    def _pinned_head(self) -> str:
+        return self.sync() if self._isolated() else self._sync_control(fast_forward_only=True)
+
+    def _check_publication(self, base: str, relative: Path, value: dict) -> None:
+        if isinstance(self.executor, BrokerExecutor) and (self.control_worktree / relative).parent == self.claims_dir:
+            self.executor.check_authority()
+        self._require_clean_head(base)
+
+    def _observe_publication(self, base: str, commit: str) -> str:
+        return self._pinned_head()
+
+    def _publish_pinned(self, base: str, relative: Path, value: dict, message: str) -> bool:
+        target = self.control_worktree / relative
+        existing = self._control_stat(target)
+        immutable = target.parent in {self.requests_dir, self.receipts_dir, self.claims_dir}
+        if immutable and existing is not None:
+            if request_fingerprint(self._isolated_record(target)) != request_fingerprint(value):
+                raise OperatorError("isolated control evidence already exists with different contents")
+        raw = (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
+        commit = single_path_commit(self.control_worktree, base, relative, raw, message, immutable=immutable)
+        if commit == base:
+            return True
+
+        self._check_publication(base, relative, value)
+        if target.parent == self.claims_dir and not self._claimable(target.stem, value["request_fingerprint"]):
+            return False
+        try:
+            self.git("push", "--no-follow-tags", self.remote, f"{commit}:refs/heads/{self.branch}", timeout=90)
+        except subprocess.TimeoutExpired:
+            pass
+        observed = self._observe_publication(base, commit)
+        if observed == commit:
+            return True
+        if target.parent == self.claims_dir:
+            if not self._claimable(target.stem, value["request_fingerprint"]):
+                return False
+            owner = self.claim_payload(target.stem)
+            if (owner and owner.get("request_fingerprint") == value["request_fingerprint"]
+                    and owner.get("agent_instance_id") != self.instance_id):
+                return False
+        raise OperatorError("publication is uncertain; inspect the remote control branch")
+
     def receipt_exists(self, request_id: str) -> bool:
+        if self._isolated():
+            return self.receipt_payload(request_id) is not None
         return (self.control_worktree / self.receipt_relative(request_id)).is_file()
 
     def receipt_payload(self, request_id: str) -> dict[str, Any] | None:
         path = self.control_worktree / self.receipt_relative(request_id)
+        if self._isolated():
+            return self._isolated_record(path)
         if not path.is_file():
             return None
         try:
@@ -264,6 +397,8 @@ class Agent:
 
     def claim_payload(self, request_id: str) -> dict[str, Any] | None:
         path = self.control_worktree / self.claim_relative(request_id)
+        if self._isolated():
+            return self._isolated_record(path)
         if not path.is_file():
             return None
         try:
@@ -275,84 +410,83 @@ class Agent:
     def cancellation_relative(self, request_id: str) -> Path:
         return Path(f"automation/do_again/cancellations/{request_id}.json")
 
-    def cancellation_payload(self, request_id: str) -> dict[str, Any] | None:
-        path = self.control_worktree / self.cancellation_relative(request_id)
-        if not path.is_file():
-            return None
-        try:
-            value = read_json(path)
-        except Exception:
-            return None
-        return value if isinstance(value, dict) else None
+    def _cancellation_requested(self, request: dict) -> bool:
+        status = cancellation_status(self.control_worktree, request["request_id"], request)
+        if status not in ("absent", "requested"):
+            raise OperatorError("invalid or conflicting cancellation evidence")
+        return status == "requested"
+
+    def _current_request(self, request_id: str, fingerprint: str) -> dict:
+        path = self.requests_dir / f"{request_id}.json"
+        if self._isolated():
+            current = self._isolated_record(path)
+        else:
+            info = self._control_stat(path)
+            if info is None or not stat.S_ISREG(info.st_mode):
+                raise OperatorError("missing request before claim")
+            current = read_json(path)
+        if not isinstance(current, dict) or request_fingerprint(current) != fingerprint:
+            raise OperatorError("request changed before claim")
+        return current
+
+    def _claimable(self, request_id: str, fingerprint: str) -> bool:
+        current = self._current_request(request_id, fingerprint)
+        return not self.receipt_exists(request_id) and not self._cancellation_requested(current)
+
+    def _cancelled_receipt(self, request: dict, started_at: str) -> dict:
+        return self.make_receipt(request=request, state="cancelled", started_at=started_at,
+                                 error="cancelled before execution")
+
+    def _can_confirm_cancellation(self, request_id: str, fingerprint: str) -> bool:
+        self._pinned_head()
+        current = self._current_request(request_id, fingerprint)
+        if not self._cancellation_requested(current):
+            raise OperatorError("cancellation changed before confirmation")
+        if self._control_stat(self.control_worktree / self.receipt_relative(request_id)) is not None:
+            return False
+        if self._control_stat(self.control_worktree / self.claim_relative(request_id)) is None:
+            return True
+        owner = self.claim_payload(request_id)
+        return bool(owner and owner.get("agent_instance_id") == self.instance_id
+                    and owner.get("request_id") == request_id and owner.get("request_fingerprint") == fingerprint)
 
     def acquire_remote_claim(self, request: dict[str, Any]) -> bool:
         if isinstance(self.executor, BrokerExecutor):
-            from ..supervisor.admission import require_active
-            require_active(self.repo)
+            if self.executor.repo != self.repo:
+                raise OperatorError("broker and agent repositories differ")
+            self.executor.check_authority()
         request_id = str(request["request_id"])
         fingerprint = request_fingerprint(request)
         relative = self.claim_relative(request_id)
 
-        for attempt in range(5):
-            self.sync()
-            existing = self.claim_payload(request_id)
-            if existing is not None:
-                existing_fingerprint = str(
-                    existing.get("request_fingerprint") or ""
+        base = self._pinned_head()
+        if not self._claimable(request_id, fingerprint):
+            return False
+        existing = self.claim_payload(request_id)
+        if existing is not None:
+            existing_fingerprint = str(existing.get("request_fingerprint") or "")
+            if existing_fingerprint != fingerprint:
+                self.publish_conflict(
+                    request=request,
+                    reason="request_id conflicts with a durable remote claim",
+                    existing_fingerprint=existing_fingerprint or None,
+                    claim_base=base,
                 )
-                if existing_fingerprint != fingerprint:
-                    self.publish_conflict(
-                        request=request,
-                        reason="request_id conflicts with a durable remote claim",
-                        existing_fingerprint=existing_fingerprint or None,
-                    )
-                    return False
-                return existing.get("agent_instance_id") == self.instance_id
+                return False
+            return existing.get("agent_instance_id") == self.instance_id
 
-            payload = {
-                "schema_version": 1,
-                "request_id": request_id,
-                "request_fingerprint": fingerprint,
-                "agent_instance_id": self.instance_id,
-                "host": socket.gethostname(),
-                "pid": os.getpid(),
-                "claimed_at_utc": utc_now().isoformat(),
-            }
-            target = self.control_worktree / relative
-            atomic_json(target, payload)
-            self.require_git("add", str(relative))
-            commit = self.git(
-                "commit",
-                "-m",
-                f"Do Again claim {request_id}",
-                timeout=60,
-            )
-            if commit.returncode != 0:
-                combined = f"{commit.stdout}\n{commit.stderr}".lower()
-                if "nothing to commit" not in combined:
-                    raise OperatorError(
-                        f"git commit failed rc={commit.returncode}: "
-                        f"{(commit.stderr or commit.stdout).strip()}"
-                    )
-
-            push = self.git(
-                "push",
-                self.remote,
-                f"HEAD:{self.branch}",
-                timeout=90,
-            )
-            if push.returncode == 0:
-                return True
-
-            # Another agent may have won the race. Discard only our unpushed
-            # claim commit and inspect the authoritative remote branch.
-            self.require_git("fetch", "--quiet", self.remote, self.branch)
-            self.require_git("reset", "--hard", "FETCH_HEAD")
-            time.sleep(0.1 * (attempt + 1))
-
-        raise OperatorError(
-            f"unable to acquire durable remote claim for request {request_id}"
-        )
+        payload = {
+            "schema_version": 1,
+            "request_id": request_id,
+            "request_fingerprint": fingerprint,
+            "agent_instance_id": self.instance_id,
+            "host": socket.gethostname(),
+            "pid": os.getpid(),
+            "claimed_at_utc": utc_now().isoformat(),
+        }
+        if not self._publish_pinned(base, relative, payload, f"Do Again claim {request_id}"):
+            return False
+        return self._claimable(request_id, fingerprint) and self.claim_payload(request_id) == payload
 
     def conflict_relative(self, request_id: str, fingerprint: str) -> Path:
         return Path(
@@ -365,6 +499,7 @@ class Agent:
         request: dict[str, Any],
         reason: str,
         existing_fingerprint: str | None,
+        claim_base: str | None = None,
     ) -> bool:
         """Publish one conflict per distinct cause, not once per polling tick."""
         fingerprint = request_fingerprint(request)
@@ -390,9 +525,10 @@ class Agent:
             return False
         # Fetch authoritative control state once when a conflict is first
         # encountered or its root fingerprint/reason changed.
-        self.sync()
-        if same_published_conflict():
-            return False
+        if claim_base is None:
+            self.sync()
+            if same_published_conflict():
+                return False
         payload = {
             "schema_version": 1,
             "state": "blocked_request_id_reuse",
@@ -403,10 +539,11 @@ class Agent:
             "observed_at_utc": utc_now().isoformat(),
             "agent_instance_id": self.instance_id,
         }
-        self.publish_json(
-            relative, payload,
-            f"Do Again conflict {request_id}",
-        )
+        message = f"Do Again conflict {request_id}"
+        if claim_base is None:
+            self.publish_json(relative, payload, message)
+        else:
+            self._publish_pinned(claim_base, relative, payload, message)
         atomic_json(
             self.state_dir / "stale_request_blocked.json",
             {
@@ -544,7 +681,98 @@ class Agent:
         return value if isinstance(value, dict) else None
 
     def write_ledger(self, request_id: str, value: dict[str, Any]) -> None:
+        if (
+            self.receipt_callback is not None
+            and value.get("state") == "terminal"
+            and isinstance(value.get("receipt"), dict)
+            and "receipt_notification" not in value
+        ):
+            value = dict(value)
+            value["receipt_notification"] = {
+                "state": "pending",
+                "request_fingerprint": value.get("request_fingerprint"),
+            }
         atomic_json(self.ledger_path(request_id), value)
+
+    def matching_receipt_ledger(
+        self,
+        request: dict[str, Any],
+        receipt: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        request_id = str(request.get("request_id") or "")
+        try:
+            ledger = self.local_ledger(request_id)
+        except (OSError, json.JSONDecodeError):
+            return None
+        if (
+            ledger is None
+            or ledger.get("state") != "terminal"
+            or receipt.get("request_id") != request_id
+            or ledger.get("receipt") != receipt
+            or not self._request_matches_fingerprint(
+                request, str(ledger.get("request_fingerprint") or "")
+            )
+            or not self._request_matches_fingerprint(
+                request, str(receipt.get("request_fingerprint") or "")
+            )
+        ):
+            return None
+        return ledger
+
+    def recover_receipt_notification(
+        self,
+        request: dict[str, Any],
+        receipt: dict[str, Any],
+    ) -> None:
+        if self.receipt_callback is None:
+            return
+        ledger = self.matching_receipt_ledger(request, receipt)
+        if ledger is None:
+            return
+        if "receipt_notification" in ledger:
+            self.notify_receipt(receipt)
+            return
+        try:
+            progress = read_json(self.state_dir / "operator_progress.json")
+        except (OSError, json.JSONDecodeError):
+            return
+        continuation = request.get("continuation")
+        if (
+            not isinstance(progress, dict)
+            or not isinstance(continuation, dict)
+            or progress.get("request_id") != request.get("request_id")
+            or not self._request_matches_fingerprint(
+                request, str(progress.get("request_fingerprint") or "")
+            )
+            or progress.get("goal_id") != continuation.get("goal_id")
+            or progress.get("goal_state") not in (
+                "in_progress", "waiting_for_execution", "waiting_for_ci"
+            )
+            or not isinstance(progress.get("acknowledged_receipts", []), list)
+            or request.get("request_id") in progress.get("acknowledged_receipts", [])
+        ):
+            return
+        report_path = self.state_dir / "receipt_notification_recovery.json"
+        report = {
+            "schema_version": 1,
+            "state": "blocked_legacy_delivery_unknown",
+            "request_id": request.get("request_id"),
+            "request_fingerprint": ledger.get("request_fingerprint"),
+            "goal_id": progress.get("goal_id"),
+            "reason": (
+                "Published legacy receipt has no durable notification state; "
+                "inspect the bound conversation before continuing the goal"
+            ),
+        }
+        try:
+            previous = read_json(report_path)
+        except (OSError, json.JSONDecodeError):
+            previous = {}
+        if isinstance(previous, dict) and all(
+            previous.get(key) == value for key, value in report.items()
+        ):
+            return
+        atomic_json(report_path, {**report, "recorded_at_utc": utc_now().isoformat()})
 
     def record_operator_progress(
         self,
@@ -573,6 +801,7 @@ class Agent:
                 "goal_state": continuation.get("goal_state", "in_progress"),
                 "goal_id": continuation.get("goal_id"),
                 "summary": continuation.get("summary"),
+                **({"review_notice": continuation["review_notice"]} if "review_notice" in continuation else {}),
                 "recorded_at_utc": utc_now().isoformat(),
             },
         )
@@ -648,8 +877,34 @@ class Agent:
     def notify_receipt(self, receipt: dict[str, Any]) -> None:
         if self.receipt_callback is None:
             return
+        request_id = str(receipt.get("request_id") or "")
+        ledger = self.local_ledger(request_id)
+        if (
+            ledger is None
+            or ledger.get("state") != "terminal"
+            or ledger.get("receipt") != receipt
+        ):
+            return
+        notification = ledger.get("receipt_notification")
+        if (
+            not isinstance(notification, dict)
+            or notification.get("state") != "pending"
+            or notification.get("request_fingerprint") != ledger.get("request_fingerprint")
+        ):
+            return
         try:
             self.receipt_callback(receipt)
+            self.write_ledger(
+                request_id,
+                {
+                    **ledger,
+                    "receipt_notification": {
+                        **notification,
+                        "state": "accepted",
+                        "accepted_at_utc": utc_now().isoformat(),
+                    },
+                },
+            )
         except Exception as exc:
             atomic_json(
                 self.state_dir / "receipt_callback_error.json",
@@ -677,11 +932,24 @@ class Agent:
             close_fds=True,
         )
 
-    def process_path(self, path: Path) -> bool:
+    def process_path(self, path: Path, *, expected_fingerprint: str | None = None) -> bool:
         try:
-            raw = read_json(path)
+            if self._isolated():
+                if path.parent != self.requests_dir:
+                    raise OperatorError("unexpected isolated request path")
+                raw = self._isolated_record(path)
+            else:
+                raw = read_json(path)
         except Exception as exc:
+            if self._isolated():
+                raise
+            if expected_fingerprint is not None:
+                raise OperatorError("scoped request is unreadable") from exc
             return self.publish_invalid_request(path, exc)
+        if expected_fingerprint is not None and (
+            path.is_symlink() or not isinstance(raw, dict) or request_fingerprint(raw) != expected_fingerprint
+        ):
+            raise OperatorError("scoped request fingerprint mismatch")
         if not isinstance(raw, dict):
             return self.publish_invalid_request(path, "request must be an object")
 
@@ -699,6 +967,7 @@ class Agent:
                 existing_receipt.get("request_fingerprint") or ""
             )
             if self._request_matches_fingerprint(raw, existing_fingerprint):
+                self.recover_receipt_notification(raw, existing_receipt)
                 return False
             return self.publish_conflict(
                 request=raw,
@@ -716,6 +985,7 @@ class Agent:
                     existing_receipt.get("request_fingerprint") or ""
                 )
                 if self._request_matches_fingerprint(raw, existing_fingerprint):
+                    self.recover_receipt_notification(raw, existing_receipt)
                     return False
                 return self.publish_conflict(
                     request=raw,
@@ -738,7 +1008,16 @@ class Agent:
                 ledger_state = ledger.get("state")
                 stored_receipt = ledger.get("receipt")
                 if ledger_state == "terminal" and isinstance(stored_receipt, dict):
+                    if self.matching_receipt_ledger(raw, stored_receipt) is None:
+                        return self.publish_conflict(
+                            request=raw,
+                            reason="request_id conflicts with stored terminal receipt content",
+                            existing_fingerprint=str(stored_receipt.get("request_fingerprint") or "") or None,
+                        )
+                    if self.receipt_callback is not None and "receipt_notification" not in ledger:
+                        self.write_ledger(request_id, ledger)
                     self.publish_receipt(stored_receipt)
+                    self.notify_receipt(stored_receipt)
                     return True
                 if ledger_state == "started":
                     started_at = str(
@@ -765,14 +1044,11 @@ class Agent:
                     self.notify_receipt(receipt)
                     return True
 
-            cancellation = self.cancellation_payload(request_id)
-            if cancellation is not None:
-                receipt = self.make_receipt(
-                    request=raw,
-                    state="cancelled",
-                    started_at=str(cancellation.get("cancelled_at_utc") or utc_now().isoformat()),
-                    error=str(cancellation.get("reason") or "cancelled before execution"),
-                )
+            claimed = not self._cancellation_requested(raw) and self.acquire_remote_claim(raw)
+            if self._cancellation_requested(raw):
+                if not self._can_confirm_cancellation(request_id, fingerprint):
+                    return False
+                receipt = self._cancelled_receipt(raw, utc_now().isoformat())
                 self.write_ledger(
                     request_id,
                     {
@@ -785,7 +1061,7 @@ class Agent:
                 self.notify_receipt(receipt)
                 return True
 
-            if not self.acquire_remote_claim(raw):
+            if not claimed:
                 return False
 
             started_at = utc_now().isoformat()
@@ -813,16 +1089,17 @@ class Agent:
                         "agent_instance_id": self.instance_id,
                     },
                 )
-                payload = self.executor.execute(raw)
-                receipt_state = (
-                    "succeeded" if self.result_succeeded(payload) else "failed"
-                )
-                receipt = self.make_receipt(
-                    request=raw,
-                    state=receipt_state,
-                    started_at=started_at,
-                    result=payload,
-                )
+                if self._cancellation_requested(raw):
+                    receipt = self._cancelled_receipt(raw, started_at)
+                else:
+                    payload = self.executor.execute(raw)
+                    receipt_state = "succeeded" if self.result_succeeded(payload) else "failed"
+                    receipt = self.make_receipt(
+                        request=raw,
+                        state=receipt_state,
+                        started_at=started_at,
+                        result=payload,
+                    )
             except OperatorError as exc:
                 receipt = self.make_receipt(
                     request=raw,
@@ -870,6 +1147,10 @@ class Agent:
             self.release_request_lock(request_id)
 
     def request_paths(self) -> list[Path]:
+        if self._isolated():
+            for directory in (self.requests_dir, self.receipts_dir, self.invalid_dir,
+                              self.conflicts_dir, self.claims_dir, self.cancellations_dir):
+                self._control_stat(directory)
         self.requests_dir.mkdir(parents=True, exist_ok=True)
         self.receipts_dir.mkdir(parents=True, exist_ok=True)
         self.invalid_dir.mkdir(parents=True, exist_ok=True)
@@ -880,7 +1161,7 @@ class Agent:
         far_future = datetime.max.replace(tzinfo=timezone.utc)
         for path in self.requests_dir.glob("*.json"):
             try:
-                value = read_json(path)
+                value = self._isolated_record(path) if self._isolated() else read_json(path)
                 issued_raw = (
                     str(value.get("issued_at_utc") or "")
                     if isinstance(value, dict)
@@ -888,15 +1169,22 @@ class Agent:
                 )
                 issued = parse_utc(issued_raw) if issued_raw else far_future
             except Exception:
+                if self._isolated():
+                    raise
                 issued = far_future
             values.append((issued, path.name, path))
         values.sort()
         return [path for _, _, path in values]
 
-    def run(self, once: bool = False) -> int:
+    def run(self, once: bool = False, *, only_request: tuple[str, str] | None = None) -> int:
+        if only_request is not None and (
+            not once or not REQUEST_ID_RE.fullmatch(only_request[0]) or not only_request[1]
+        ):
+            raise OperatorError("scoped execution requires one request identity")
         if isinstance(self.executor, BrokerExecutor):
-            from ..supervisor.admission import require_active
-            require_active(self.repo)
+            if self.executor.repo != self.repo:
+                raise OperatorError("broker and agent repositories differ")
+            self.executor.check_authority()
         self.ledger_dir.mkdir(parents=True, exist_ok=True)
         try:
             self.publish_status("ready")
@@ -905,6 +1193,11 @@ class Agent:
         while not self.stop_requested:
             try:
                 self.sync()
+                if only_request is not None:
+                    request_id, fingerprint = only_request
+                    self.process_path(self.requests_dir / (request_id + ".json"),
+                                      expected_fingerprint=fingerprint)
+                    return 0
                 did_work = False
                 for path in self.request_paths():
                     if self.stop_requested:

@@ -7,6 +7,8 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from receipt_fixture import offline_pass, planning_turn
+
 from do_again.core.schema import OperatorError, utc_now
 from do_again.service.isolated_sandbox import (
     advance_isolated_sandbox, create_isolated_sandbox,
@@ -88,7 +90,7 @@ class IsolatedSandboxTests(unittest.TestCase):
             Path("automation/do_again/requests") / (self.request_id + ".json"),
             request, "synthetic isolated request")
         with patch("do_again.service.isolated_cycle._docker_test",
-                   return_value=True) as tested:
+                   side_effect=offline_pass) as tested:
             self.assertEqual(self.agent.run(once=True), 0)
         tested.assert_called_once()
         receipt = self.agent.receipt_payload(self.request_id)
@@ -101,8 +103,17 @@ class IsolatedSandboxTests(unittest.TestCase):
         ).hexdigest()
         folder = self.state / "receipt-reports"
         folder.mkdir(mode=0o700, exist_ok=True)
+        from do_again.service.isolated_planner import _execution_context
+        context = _execution_context(self.control, self.agent.branch, self.agent.executor.image, self.source)
+        shared = dict(planning_turn("https://chatgpt.com/c/isolated"),
+                      request_fingerprint=receipt["request_fingerprint"],
+                      execution_context_sha256=context, request_id=self.request_id)
+        intent = self.state / "planning-intents" / (self.request_id + ".json")
+        intent.parent.mkdir(mode=0o700, exist_ok=True)
+        intent.write_text(json.dumps(dict(shared, state="published", published_at_utc="2026-01-01T00:00:02Z",
+                                          source_head=receipt["result"]["result"]["isolated_patch"]["source_head"])))
         (folder / (self.request_id + ".json")).write_text(json.dumps({
-            "state": "acknowledged",
+            **shared, "state": "acknowledged", "acknowledged_at_utc": "2026-01-01T00:00:03Z",
             "request_id": self.request_id,
             "receipt_sha256": digest,
         }))
@@ -158,6 +169,31 @@ class IsolatedSandboxTests(unittest.TestCase):
         twice = advance_isolated_sandbox(self.agent, request_id=self.request_id)
         self.assertEqual(twice["state"], "already_advanced")
         self.assertEqual(twice["sandbox_commit"], result["sandbox_commit"])
+
+    def test_crash_after_commit_rejects_foreign_head_and_wrong_tree(self):
+        from do_again.core.schema import atomic_json
+        receipt = self.produce_receipt()
+        self.acknowledge(receipt)
+
+        def lose_completed(path, data):
+            if data.get("state") == "completed":
+                raise InterruptedError("after ref update")
+            atomic_json(path, data)
+
+        with patch("do_again.service.isolated_sandbox.atomic_json", side_effect=lose_completed):
+            with self.assertRaises(InterruptedError):
+                advance_isolated_sandbox(self.agent, request_id=self.request_id)
+        journal = self.state / "isolated-advances" / (self.request_id + ".json")
+        prepared = json.loads(journal.read_text())
+        self.assertEqual(prepared["state"], "commit_prepared")
+        journal.write_text(json.dumps(dict(prepared, sandbox_tree="0"*40)))
+        with self.assertRaisesRegex(OperatorError, "differs"):
+            advance_isolated_sandbox(self.agent, request_id=self.request_id)
+        journal.write_text(json.dumps(prepared))
+        self.git(self.workspace, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "commit", "--allow-empty", "-m", "foreign head")
+        with self.assertRaisesRegex(OperatorError, "uncertain"):
+            advance_isolated_sandbox(self.agent, request_id=self.request_id)
 
     def test_refuses_unacknowledged_receipts(self):
         self.produce_receipt()

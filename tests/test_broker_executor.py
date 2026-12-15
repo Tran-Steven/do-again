@@ -117,6 +117,8 @@ class BrokerExecutionTests(unittest.TestCase):
         args=Namespace(repo=str(self.repo))
         with patch.object(daemon,'parse_args',return_value=args), patch('do_again.supervisor.admission.require_active',side_effect=OperatorError('closed')), patch.object(daemon,'Agent') as agent, patch.object(daemon,'runtime_layout') as layout:
             with self.assertRaises(OperatorError):daemon.main([])
+            args.reviewed_read_canary = ["fixture", "a" * 64]
+            self.assertEqual(daemon.main([]), 2)
             agent.assert_not_called();layout.assert_not_called()
 
     def test_claim_rejects_before_control_branch_mutation(self):

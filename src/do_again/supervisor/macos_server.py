@@ -122,6 +122,9 @@ class ProjectBroker:
         if packet == {'operation':'qualify_capabilities'}:
             from .capability_probe import qualify_capabilities
             return qualify_capabilities(self)
+        if packet.get('operation') == 'canary_read':
+            from .read_canary import read_via_broker
+            return read_via_broker(self, packet)
         if packet.get('operation') == 'git_commit':
             from .git_broker import commit_via_broker
             return commit_via_broker(self, packet)

@@ -8,6 +8,8 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from receipt_fixture import offline_pass
+
 from do_again.core.schema import OperatorError, request_fingerprint, utc_now
 from do_again.service.isolated_worker import IsolatedPatchExecutor, create_isolated_worker
 
@@ -79,7 +81,7 @@ class IsolatedWorkerIntegration(unittest.TestCase):
     def test_sonary_and_jobpipe_have_independent_exact_once_receipts(self):
         projects = [self.project("Sonary"), self.project("jobpipe")]
         with patch("do_again.service.isolated_cycle._docker_test",
-                   return_value=True) as tested:
+                   side_effect=offline_pass) as tested:
             for source, control, baseline, rid, request in projects:
                 agent = create_isolated_worker(
                     repo=source, control_worktree=control,

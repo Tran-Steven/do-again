@@ -14,6 +14,8 @@ def main() -> int:
     root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     package = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    if (root / "templates/policy.json").read_bytes() != (root / "src/do_again/default_policy.json").read_bytes():
+        raise SystemExit("Refresh the compatibility template from src/do_again/default_policy.json")
 
     python_version = pyproject["project"]["version"]
     npm_version = package["version"]

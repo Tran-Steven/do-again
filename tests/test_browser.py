@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from receipt_fixture import transition_sender
 from do_again.browser import cdp
 from do_again.browser.runtime import (
     BrowserAuthRequired,
@@ -214,10 +215,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                 ),
                 patch(
                     "do_again.browser.runtime.send_message",
-                    return_value={
-                        "response": "DO_AGAIN_PROJECT_READY",
-                        "chat_url": "https://chatgpt.com/c/new-project",
-                    },
+                    side_effect=transition_sender("DO_AGAIN_PROJECT_READY", "https://chatgpt.com/c/new-project"),
                 ) as send_mock,
             ):
                 value = ensure_project_chat(
@@ -422,10 +420,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     ),
                     patch(
                         "do_again.browser.runtime.send_message",
-                        return_value={
-                            "response": "DO_AGAIN_HANDOFF_READY fixedtoken",
-                            "chat_url": "https://chatgpt.com/c/new",
-                        },
+                        side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixedtoken", "https://chatgpt.com/c/new"),
                     ),
                     patch("do_again.browser.runtime.cdp.close_target") as close_mock,
                 ):
@@ -434,7 +429,9 @@ class BrowserRuntimeTests(unittest.TestCase):
                     )
                 saved = project_record(repo)
 
-            self.assertEqual(target, new_target)
+            self.assertEqual(target.id, new_target.id)
+            self.assertEqual(target.websocket_url, new_target.websocket_url)
+            self.assertEqual(target.url, updated["chat_url"])
             self.assertEqual(updated["chat_url"], "https://chatgpt.com/c/new")
             self.assertEqual(saved["previous_chat_url"], "https://chatgpt.com/c/old")
             self.assertEqual(saved["rollover_count"], 1)
@@ -606,7 +603,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     patch("do_again.browser.runtime.send_message") as send_mock,
                 ):
                     value = notify_receipt(repo, {"request_id": "req-dup", "state": "succeeded"})
-            self.assertEqual(value["response"], "already_delivered")
+            self.assertEqual(value["response"], "marker_visible")
             send_mock.assert_not_called()
 
     def test_context_limit_rolls_project_to_new_chat_before_receipt(self) -> None:

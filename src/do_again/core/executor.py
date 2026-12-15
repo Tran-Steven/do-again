@@ -494,18 +494,22 @@ class LocalExecutor:
         if not path.is_file():
             raise OperatorError(f"read path is not a file: {path}")
         max_bytes = int(args.get("max_bytes", self.policy.get("max_output_bytes", 262144)))
-        max_bytes = max(1, min(max_bytes, int(self.policy.get("max_output_bytes", 262144))))
+        max_bytes = min(max_bytes, int(self.policy.get("max_output_bytes", 262144)))
+        if max_bytes <= 0:
+            raise OperatorError("read_file requires a positive byte limit")
         mode = str(args.get("mode", "tail"))
-        data = path.read_bytes()
-        if mode == "head":
-            data = data[:max_bytes]
-        elif mode == "tail":
-            data = data[-max_bytes:]
-        else:
+        if mode not in {"head", "tail"}:
             raise OperatorError("read_file mode must be head or tail")
+        with path.open("rb", buffering=0) as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if mode == "tail":
+                stream.seek(max(0, size - max_bytes))
+            data = stream.read(min(size, max_bytes))
+        if len(data) != min(size, max_bytes):
+            raise OperatorError("file changed during bounded read")
         return {
             "path": str(path),
-            "size_bytes": path.stat().st_size,
+            "size_bytes": size,
             "content": data.decode("utf-8", errors="replace"),
         }
 
@@ -753,13 +757,22 @@ class LocalExecutor:
         }
 
     def _artifact_payload(self, path: Path, *, max_bytes: int | None = None) -> dict[str, Any]:
-        maximum = int(max_bytes or self.policy.get("max_inline_artifact_bytes", 450000))
-        size = path.stat().st_size
-        if size > maximum:
-            raise OperatorError(
-                f"artifact is {size} bytes and exceeds inline maximum of {maximum} bytes"
-            )
-        data = path.read_bytes()
+        maximum = int(self.policy.get("max_inline_artifact_bytes", 450000))
+        if max_bytes is not None:
+            maximum = min(maximum, max_bytes)
+        if maximum <= 0:
+            raise OperatorError("artifact requires a positive byte limit")
+        with path.open("rb", buffering=0) as stream:
+            before = os.fstat(stream.fileno())
+            size = before.st_size
+            if size > maximum:
+                raise OperatorError(
+                    f"artifact is {size} bytes and exceeds inline maximum of {maximum} bytes"
+                )
+            data = stream.read(size + 1)
+            after = os.fstat(stream.fileno())
+        if len(data) != size or after.st_size != size or after.st_mtime_ns != before.st_mtime_ns:
+            raise OperatorError("artifact changed during bounded read")
         mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         return {
             "path": str(path),
@@ -777,12 +790,7 @@ class LocalExecutor:
         if not path.is_file():
             raise OperatorError(f"artifact path is not a file: {path}")
         requested = args.get("max_bytes")
-        maximum = (
-            min(int(requested), int(self.policy.get("max_inline_artifact_bytes", 450000)))
-            if requested is not None
-            else int(self.policy.get("max_inline_artifact_bytes", 450000))
-        )
-        return self._artifact_payload(path, max_bytes=maximum)
+        return self._artifact_payload(path, max_bytes=int(requested) if requested is not None else None)
 
     def _artifact_put(
         self,
@@ -795,11 +803,13 @@ class LocalExecutor:
         encoded = args.get("base64")
         if not isinstance(encoded, str) or not encoded:
             raise OperatorError("artifact_put base64 must be a non-empty string")
+        maximum = int(self.policy.get("max_inline_artifact_bytes", 450000))
+        if len(encoded) > 4 * ((maximum + 2) // 3):
+            raise OperatorError(f"artifact_put exceeds inline maximum of {maximum} bytes")
         try:
             data = base64.b64decode(encoded, validate=True)
         except Exception as exc:
             raise OperatorError("artifact_put base64 is invalid") from exc
-        maximum = int(self.policy.get("max_inline_artifact_bytes", 450000))
         if len(data) > maximum:
             raise OperatorError(
                 f"artifact_put exceeds inline maximum of {maximum} bytes"

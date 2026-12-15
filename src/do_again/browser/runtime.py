@@ -3,29 +3,36 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
 import socket
 import subprocess
 import sys
-import tempfile
-import threading
 import time
-import uuid
-from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
 from functools import wraps
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ..core.schema import request_fingerprint
 from ..platforms.process import pid_alive
-from . import cdp
+from . import cdp, handoff
+from .handoff import CHATGPT_URL, transfer_view as _checkpoint_transfer_view
+from .dispatch import (
+    COMPOSER_JS, chat_id as _chat_id, check_destination, observe_route,
+    project_route as _route_file, verified_chat_route,
+)
 from .errors import BrowserAuthRequired, BrowserError, BrowserSubmissionUncertain
+from .notifications import challenge, compatibility, marker_for
+from .storage import (
+    atomic_json as _atomic_json, file_lock as _file_lock,
+    read_json as _read_json, utc_now as _utc_now,
+)
 
 
-CHATGPT_URL = "https://chatgpt.com/"
 
 
 @dataclass(frozen=True)
@@ -37,10 +44,6 @@ class BrowserPaths:
     log: Path
     projects: Path
     lock: Path
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def browser_paths() -> BrowserPaths:
@@ -57,31 +60,6 @@ def browser_paths() -> BrowserPaths:
         projects=root / "projects",
         lock=root / "startup.lock",
     )
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, json.JSONDecodeError) as exc:
-        raise BrowserError(f"invalid browser state file {path}: {exc}") from exc
-    if not isinstance(value, dict):
-        raise BrowserError(f"browser state file must contain an object: {path}")
-    return value
 
 
 def _default_config() -> dict[str, Any]:
@@ -233,52 +211,6 @@ def _browser_command(
     elif mode != "background":
         argv.append("about:blank")
     return argv
-
-
-_lock_depth = threading.local()
-
-
-@contextmanager
-def _file_lock(path: Path, timeout: float = 120.0):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    held = getattr(_lock_depth, "held", None)
-    if held is None:
-        held = _lock_depth.held = set()
-    key = str(path.resolve())
-    if key in held:
-        yield
-        return
-    deadline = time.monotonic() + timeout
-    token = uuid.uuid4().hex
-    while True:
-        try:
-            path.mkdir()
-            _atomic_json(
-                path / "owner.json",
-                {"pid": os.getpid(), "token": token, "created_utc": _utc_now()},
-            )
-            break
-        except FileExistsError:
-            try:
-                owner = _read_json(path / "owner.json")
-                age = time.time() - path.stat().st_mtime
-            except (OSError, BrowserError):
-                owner = {}
-                age = 0
-            owner_pid = int(owner.get("pid") or 0)
-            if (owner_pid and not _pid_alive(owner_pid)) or (not owner_pid and age > 10):
-                shutil.rmtree(path, ignore_errors=True)
-                continue
-            if time.monotonic() >= deadline:
-                raise BrowserError(f"timed out waiting for browser lock {path.name}")
-            time.sleep(0.2)
-    held.add(key)
-    try:
-        yield
-    finally:
-        held.remove(key)
-        if _read_json(path / "owner.json").get("token") == token:
-            shutil.rmtree(path, ignore_errors=True)
 
 
 def _startup_lock(timeout: float = 120.0):
@@ -460,14 +392,14 @@ def stop_browser(*, force: bool = False) -> None:
 def _find_chatgpt_target(port: int, chat_url: str | None = None) -> cdp.Target | None:
     rows = [item for item in cdp.targets(port) if item.url.startswith("https://chatgpt.com/")]
     if chat_url:
-        exact = [item for item in rows if item.url == chat_url]
-        if exact:
-            return exact[0]
-        if "/c/" in chat_url:
-            chat_id = chat_url.split("/c/", 1)[1].split("?", 1)[0].split("#", 1)[0]
-            matched = [item for item in rows if f"/c/{chat_id}" in item.url]
-            if matched:
-                return matched[0]
+        chat_id = _chat_id(chat_url)
+        for item in rows:
+            if item.url == chat_url or (chat_id and _chat_id(item.url) == chat_id):
+                try:
+                    check_destination(chat_url, item.url)
+                except BrowserError:
+                    continue
+                return item
         return None
     return rows[0] if rows else None
 
@@ -778,6 +710,10 @@ const messageNodes = role => {
   }
   return Array.from(new Set(nodes));
 };
+const turnId = node => node && (node.getAttribute('data-message-id') ||
+    node.querySelector('[data-message-id]')?.getAttribute('data-message-id')) || null;
+const exactTurns = (nodes, text) => nodes.filter(node =>
+    (node.innerText || node.textContent || '').replace(/^You said:\s*\n/, '') === text).length;
 """
 
 
@@ -806,6 +742,71 @@ return {count: assistant.length, latest, busy: !!(stop && !stop.disabled), url: 
     return result
 
 
+def _composer_state(target, text: str, *, focus: bool = False) -> dict:
+    # Compare in the tab. Neither the prior draft nor other messages are returned.
+    expression = ("(() => {" + _MESSAGE_NODES_JS + COMPOSER_JS
+                  + "const expected = " + json.dumps(text) + ";"
+                  + ("if (el && value === '') el.focus({preventScroll:true});" if focus else "")
+                  + r"""
+return {url:location.href, surfaces, controls, users:users.length,
+        last_user_id:turnId(lastUser), matching_users:exactTurns(users, expected),
+        busy:!!(stop && !stop.disabled), focused:!!el && document.activeElement === el,
+        empty:value === '', matches:value === expected,
+        accepted:latest === expected};
+})()""")
+    state = cdp.evaluate(target, expression, timeout=10, user_gesture=focus)
+    if not isinstance(state, dict) or type(state.get("users")) is not int:
+        raise BrowserError("ChatGPT composer observation unavailable")
+    return state
+
+
+def _answer_state(target, text: str, expected_users: int) -> dict:
+    # Observe the user, following answer and selected route in one DOM read.
+    # Never return another turn's answer to a caller waiting on this request.
+    expression = ("(() => {" + _MESSAGE_NODES_JS + COMPOSER_JS
+                  + "const expected = " + json.dumps(text) + ";"
+                  + "const expectedUsers = " + str(expected_users) + ";"
+                  + r"""
+const accepted = !!lastUser && users.length === expectedUsers && latest === expected;
+const assistants = messageNodes('assistant');
+const following = accepted ? assistants.filter(node =>
+    lastUser.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) : [];
+const answer = following.length === 1 ? following[0] : null;
+return {url:location.href, surfaces, controls, users:users.length, accepted,
+        user_id:turnId(lastUser), previous_user_id:turnId(users[users.length-2]),
+        assistant_id:turnId(answer), matching_users:exactTurns(users, expected),
+        busy:!!(stop && !stop.disabled), count:assistants.length, following:following.length,
+        latest:answer ? (answer.innerText || answer.textContent || '').trim() : ''};
+})()""")
+    state = cdp.evaluate(target, expression, timeout=15.0)
+    if (not isinstance(state, dict) or state.get("accepted") is not True
+            or any(type(state.get(k)) is not int for k in ("count", "users", "following"))
+            or state["users"] != expected_users or state["following"] > 1):
+        raise BrowserError("assistant reply is not bound to the accepted user turn")
+    return state
+
+
+def _guarded_composer(state: dict, route: dict, required: dict | None) -> None:
+    if (state.get("busy") is not False or type(state.get("matching_users")) is not int
+            or state["matching_users"] != 0 or state.get("focused") is not True
+            or not verified_chat_route(dict(observed_route=route, required_route=required), required)):
+        raise BrowserError("guarded Chat dispatch needs a clear composer and exact visible route")
+
+
+def _ready_to_dispatch(target, text: str, expected: str, route: dict,
+                       required_route: dict | None, before: dict, *, guarded: bool = False) -> dict:
+    ready = _composer_state(target, text)
+    check_destination(expected, ready.get("url", ""))
+    if guarded:
+        _guarded_composer(ready, route, required_route)
+    if (not ready.get("matches") or not ready.get("focused") or ready.get("busy")
+            or ready["users"] != before["users"] or ready.get("last_user_id") != before.get("last_user_id")
+            or ready.get("matching_users") != before.get("matching_users")
+            or observe_route(ready, required_route) != route):
+        raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
+    return ready
+
+
 def send_message(
     target: cdp.Target,
     text: str,
@@ -813,95 +814,102 @@ def send_message(
     timeout: float = 180.0,
     wait_for_response: bool = True,
     before_dispatch: Callable[[], None] | None = None,
+    expected_chat_url: str | None = None,
+    required_route: dict | None = None,
+    evidence: dict | None = None,
+    verify_reservation: bool = False,
 ) -> dict[str, Any]:
     baseline = _assistant_snapshot(target)
-    if baseline.get("busy"):
+    if baseline.get("busy") is True:
         raise BrowserError("ChatGPT is still generating; retry delivery later")
+    if baseline.get("busy") is not False:
+        raise BrowserError("ChatGPT idle status is unavailable")
     if _context_limit_warning(target):
         raise BrowserError("ChatGPT conversation reached its context limit")
-    prep = r"""(() => {
-const visible = (el) => {
-  if (!el) return false;
-  const r = el.getBoundingClientRect();
-  const s = getComputedStyle(el);
-  return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-};
-const nodes = Array.from(document.querySelectorAll('#prompt-textarea,[data-testid="prompt-textarea"],textarea,div[contenteditable="true"]'));
-const el = nodes.find(visible) || nodes[0];
-if (!el) return 'no_prompt';
-el.focus({preventScroll:true});
-if ('value' in el) {
-  el.value = '';
-  el.dispatchEvent(new Event('input', {bubbles:true}));
-} else {
-  const sel = window.getSelection();
-  const range = document.createRange();
-  range.selectNodeContents(el);
-  sel.removeAllRanges();
-  sel.addRange(range);
-  document.execCommand('delete');
-}
-return 'ready';
-})()"""
-    if cdp.evaluate(target, prep, timeout=15.0, user_gesture=True) != "ready":
-        raise BrowserError("ChatGPT composer was not available")
+    if wait_for_response and (type(baseline.get("count")) is not int or baseline["count"] < 0):
+        raise BrowserError("assistant history is unavailable before submission")
+    expected = target.url if expected_chat_url is None else expected_chat_url
+    if expected_chat_url is not None and expected != CHATGPT_URL and not _chat_id(expected):
+        raise BrowserError("invalid bound ChatGPT destination")
+    check_destination(expected, target.url)
+    before = _composer_state(target, text, focus=True)
+    check_destination(expected, before.get("url", ""))
+    route = observe_route(before, required_route)
+    if verify_reservation:
+        if before_dispatch is None or evidence is None:
+            raise BrowserError("guarded dispatch requires a reservation and evidence")
+        _guarded_composer(before, route, required_route)
+    if not before.get("empty") or not before.get("focused") or before.get("busy"):
+        raise BrowserError("ChatGPT composer is unavailable or contains an existing draft")
+    if expected == CHATGPT_URL and (before["users"] or baseline.get("count")):
+        raise BrowserError("new ChatGPT destination already contains messages")
     dispatch_started = False
     try:
         cdp.insert_text(target, text)
         time.sleep(0.15)
-        # Persist the caller's durable, fail-closed send intent immediately
-        # before the sole browser gesture. Failure here means no Enter was
-        # attempted; the caller may still conservatively retain its intent.
+        ready = _ready_to_dispatch(target, text, expected, route, required_route, before, guarded=verify_reservation)
+        proof = dict(chat_url=ready["url"], target_id=getattr(target, "id", None),
+                     prompt_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                     prior_assistant_turns=baseline.get("count"),
+                     prior_user_id=ready.get("last_user_id"), prior_matches=ready.get("matching_users"),
+                     required_route=required_route, observed_route=route, prior_user_turns=ready["users"])
+        if evidence is not None:
+            evidence.update(proof)
         if before_dispatch is not None:
             before_dispatch()
-        # Exactly one gesture. From this point every exception is uncertain;
-        # absence of composer clearing never permits a fallback submission.
+        if verify_reservation:
+            _ready_to_dispatch(target, text, expected, route, required_route, ready, guarded=True)
+        # Exactly one gesture. Only a new matching user turn confirms acceptance.
         dispatch_started = True
         cdp.press_enter(target)
-        accepted = False
         for _ in range(20):
             time.sleep(0.1)
-            accepted = bool(cdp.evaluate(target, r"""(() => {
-    const el = document.querySelector('#prompt-textarea,[data-testid="prompt-textarea"],textarea,div[contenteditable="true"]');
-    return el && !(el.value || el.innerText || '').trim();
-    })()""", timeout=10.0))
-            if accepted:
+            sent = _composer_state(target, text)
+            actual = sent.get("url", "")
+            if expected == CHATGPT_URL and (actual == expected or actual.startswith(CHATGPT_URL + "c/local-")):
+                continue
+            check_destination(expected, actual, after=True)
+            if sent.get("empty") and sent.get("accepted") and sent["users"] == before["users"] + 1:
+                if observe_route(sent, required_route) != route:
+                    raise BrowserError("composer route changed at acceptance")
+                if (ready.get("matching_users") is not None
+                        and sent.get("matching_users") != ready["matching_users"] + 1):
+                    raise BrowserError("user turn identity changed at acceptance")
                 break
-        if not accepted:
+        else:
             raise BrowserSubmissionUncertain(
-                "ChatGPT did not confirm submission after the single Enter gesture; "
+                "ChatGPT did not confirm the exact turn after the single Enter gesture; "
                 "delivery outcome must be reconciled before another submission"
             )
-
         if not wait_for_response:
-            return {
-                "response": "submitted",
-                "chat_url": target.url,
-            }
+            return {"response": "submitted", "chat_url": actual, "dispatch": proof}
 
         deadline = time.monotonic() + timeout
-        last = baseline
-        stable = 0
+        previous = None
         while time.monotonic() < deadline:
             time.sleep(1.0)
-            current = _assistant_snapshot(target)
+            current = _answer_state(target, text, before["users"] + 1)
+            check_destination(actual, str(current.get("url") or ""))
             if _context_limit_warning(target):
                 raise BrowserError("ChatGPT conversation reached its context limit")
-            if (
-                int(current.get("count") or 0) > int(baseline.get("count") or 0)
-                and not current.get("busy")
-                and str(current.get("latest") or "").strip()
-            ):
-                if current.get("latest") == last.get("latest"):
-                    stable += 1
-                else:
-                    stable = 0
-                if stable >= 1 and "/c/local-" not in str(current.get("url") or ""):
-                    return {
-                        "response": str(current.get("latest") or ""),
-                        "chat_url": str(current.get("url") or ""),
-                    }
-            last = current
+            if current["count"] > baseline["count"] + 1:
+                raise BrowserError("multiple new assistant messages after one dispatch")
+            answer = _normalize_assistant_text(current.get("latest"))
+            if (current["count"] != baseline["count"] + 1 or current["following"] != 1
+                    or current.get("busy") is not False or not answer):
+                previous = None
+                continue
+            if observe_route(current, required_route) != route:
+                raise BrowserError("composer route changed while waiting for the reply")
+            if answer == previous:
+                proof.update(accepted_user_turns=current["users"],
+                             reply_sha256=hashlib.sha256(answer.encode()).hexdigest())
+                if expected == CHATGPT_URL:
+                    proof["accepted_chat_url"] = current["url"]
+                if evidence is not None:
+                    evidence.update(proof)
+                return {"dispatch": proof, "response": answer, "chat_url": current["url"]}
+            previous = answer
         raise BrowserError("timed out waiting for ChatGPT to finish the browser iteration")
 
     except Exception as exc:
@@ -932,18 +940,24 @@ def browser_self_test(*, target: cdp.Target | None = None) -> dict[str, Any]:
 
 def _page_contains(target: cdp.Target, text: str) -> bool:
     needle = json.dumps(text)
+    expected_url = json.dumps(target.url)
     expression = (
         "(() => {" + _MESSAGE_NODES_JS + r"""
 const needle = """ + needle + r""";
-const users = messageNodes('user');
-if (users.some(el => (el.innerText || el.textContent || '').includes(needle))) return true;
+const expected = new URL(""" + expected_url + r""");
+if (location.origin !== expected.origin || location.pathname !== expected.pathname) return false;
 const conversation = document.querySelector('[aria-label="Conversation"]') || document.body;
-if (!conversation) return false;
-const raw = String(conversation.innerText || conversation.textContent || '');
-const lines = raw.split(String.fromCharCode(10)).map(line => line.trim()).filter(Boolean);
-return lines.some((line, index) =>
-  line === 'You said:' && (lines[index + 1] || '').startsWith(needle)
-);
+const users = messageNodes('user').filter(el => conversation.contains(el));
+return users.some(el => {
+  const content = (el.innerText || el.textContent || '').trim().replace(/^You said:\s*\n/, '');
+  if (needle.startsWith('DO_AGAIN_RECEIPTS_READY request_ids=')) {
+    return content === needle || content.startsWith(needle + '. ');
+  }
+  if (needle.startsWith('DO_AGAIN_CI_GATE_COMPLETE token=') ||
+      needle.startsWith('DO_AGAIN_LIVENESS_CONTINUE token=')) return content.startsWith(needle + ': ');
+  if (needle.startsWith('DO_AGAIN_RECEIPT_READY request_id=')) return content.startsWith(needle);
+  return content.includes(needle);
+});
 })()"""
     )
     return bool(cdp.evaluate(target, expression, timeout=10.0))
@@ -994,12 +1008,6 @@ return hits[0] || '';
 
 
 
-def _chat_id(chat_url: str) -> str:
-    if "/c/" not in chat_url:
-        return ""
-    return chat_url.split("/c/", 1)[1].split("?", 1)[0].split("#", 1)[0]
-
-
 def _project_browser_dir(repo: Path) -> Path:
     path = browser_paths().root / "project_state" / _project_key(repo)
     path.mkdir(parents=True, exist_ok=True)
@@ -1012,6 +1020,110 @@ def _owned_chat_registry_path(repo: Path) -> Path:
 
 def _rollover_transaction_path(repo: Path) -> Path:
     return _project_browser_dir(repo) / "rollover_transaction.json"
+
+
+def _bootstrap_transaction_path(repo: Path) -> Path:
+    return _project_browser_dir(repo) / "bootstrap_transaction.json"
+
+
+def _transition_record(path: Path) -> dict:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise BrowserSubmissionUncertain("indirect chat transition record")
+    try:
+        return _read_json(path)
+    except BrowserError as exc:
+        raise BrowserSubmissionUncertain("unreadable chat transition record") from exc
+
+
+def _verify_current_binding(repo: Path, record: dict, tx: dict, route: dict | None) -> None:
+    token, kind = tx["handoff_token"], tx["kind"]
+    url = tx.get("successor_chat_url")
+    original = dict(record, chat_url=tx.get("predecessor_chat_url"))
+    if (not isinstance(url, str) or not _chat_id(url) or record.get("chat_url") != url
+            or record.get("repo") != str(repo.resolve()) or record.get("key") != _project_key(repo)
+            or tx.get("binding_sha256") != request_fingerprint(handoff.binding_fields(original))
+            or tx.get("required_route") != record.get("required_chat_route")
+            or tx.get("required_route") != route):
+        raise BrowserSubmissionUncertain("changed Chat transition binding")
+    handoff.verify_transition_dispatch(tx, tx.get("dispatch"), accepted=True)
+    if kind == "rollover":
+        checkpoint = _checkpoint_path(repo, token)
+        if (record.get("previous_chat_url") != tx.get("predecessor_chat_url")
+                or str(checkpoint) != tx.get("checkpoint_path")
+                or record.get("last_checkpoint_path") != str(checkpoint)
+                or checkpoint.is_symlink() or checkpoint.parent.is_symlink() or not checkpoint.is_file()
+                or _sha256_file(checkpoint) != tx.get("checkpoint_sha256")):
+            raise BrowserSubmissionUncertain("changed handoff checkpoint")
+    owned = _transition_record(_owned_chat_registry_path(repo)).get("chats")
+    rows = [row for row in owned if isinstance(row, dict)
+            and row.get("chat_id") == _chat_id(url)] if isinstance(owned, list) else []
+    if (len(rows) != 1 or rows[0].get("chat_url") != url or rows[0].get("project_key") != _project_key(repo)
+            or rows[0].get("repo") != str(repo.resolve()) or rows[0].get("handoff_token") != token
+            or rows[0].get("created_reason") != kind):
+        raise BrowserSubmissionUncertain("missing owned successor proof")
+
+
+def _check_transitions(repo: Path, *, recover: bool = False) -> tuple[dict, dict | None]:
+    record = project_record(repo)
+    proofs = record.get("transition_proofs", {})
+    if (not isinstance(proofs, dict) or set(proofs) - {"bootstrap", "rollover"}
+            or "pending_handoff_token" in record):
+        raise BrowserSubmissionUncertain("pending or invalid Chat transition")
+    route = _bound_route(repo, record)
+    current = "rollover" if "rollover" in proofs else "bootstrap"
+    for kind, path in (("bootstrap", _bootstrap_transaction_path(repo)), ("rollover", _rollover_transaction_path(repo))):
+        tx = _transition_record(path)
+        phase = tx.get("state")
+        if kind not in proofs:
+            if not tx and not path.exists():
+                continue
+            if phase in {"prepared", "failed"} and not any(key in tx for key in
+                    ("dispatch", "dispatch_reserved", "reply_sha256")) and not tx.get("successor_chat_url"):
+                continue
+            raise BrowserSubmissionUncertain("previous Chat transition needs reconciliation")
+        token = tx.get("handoff_token")
+        if (phase not in {"acknowledged", "bound"} or tx.get("kind") != kind
+                or not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", token)
+                or proofs[kind] != handoff.transition_identity(tx)):
+            raise BrowserSubmissionUncertain("changed or missing Chat transition proof")
+        if kind != current:
+            if phase != "bound":
+                raise BrowserSubmissionUncertain("unresolved previous Chat transition")
+            continue
+        if record.get("last_handoff_token") != token:
+            raise BrowserSubmissionUncertain("changed Chat transition token")
+        _verify_current_binding(repo, record, tx, route)
+        if phase == "acknowledged":
+            if not recover:
+                raise BrowserSubmissionUncertain("pending Chat transition recovery")
+            tx.update(state="bound", recovered_binding=True, updated_utc=_utc_now(),
+                      archive_state="pending" if kind == "rollover" else "not_applicable")
+            _atomic_json(path, tx)
+    if "last_handoff_token" in record and not proofs:
+        raise BrowserSubmissionUncertain("missing Chat transition proof")
+    if not record.get("chat_url"):
+        owned = _transition_record(_owned_chat_registry_path(repo)).get("chats", [])
+        if not isinstance(owned, list) or any(not isinstance(row, dict) or row.get("handoff_token") for row in owned):
+            raise BrowserSubmissionUncertain("missing project binding for owned Chat successor")
+    return record, route
+
+
+def _bound_route(repo: Path, record: dict) -> dict | None:
+    route = _route_file(repo)
+    if record.get("required_chat_route") is not None and record["required_chat_route"] != route:
+        raise BrowserError("bound project Chat route was removed or changed")
+    return route
+
+
+def project_route(repo: Path) -> dict | None:
+    _, route = _check_transitions(repo)
+    return route
+
+
+def check_project_target(repo: Path, url: str, route: dict | None) -> None:
+    record, observed = _check_transitions(repo)
+    if record.get("chat_url") != url or observed != route or project_record(repo) != record:
+        raise BrowserError("project conversation or Chat route changed before dispatch")
 
 
 def _checkpoint_path(repo: Path, token: str) -> Path:
@@ -1286,10 +1398,13 @@ def _chat_has_bootstrap_markers(
     remote_url: str,
     control_branch: str,
 ) -> bool:
+    repository = handoff.repository_marker(remote_url)
+    if not repository:
+        return False
     required = [
         "Do Again automation workspace bootstrap.",
         f"Project: {repo.name}",
-        f"Repository: {remote_url}",
+        f"Repository: {repository}",
         f"Control branch: {control_branch}",
     ]
     if not all(_page_contains(target, marker) for marker in required):
@@ -1536,115 +1651,7 @@ def _build_rollover_checkpoint(
     token: str,
     objective: str = "Continue the existing Do Again automation goal from Git and receipts.",
 ) -> dict[str, Any]:
-    repo = repo.resolve()
-    head = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        text=True, capture_output=True,
-    )
-    branch = subprocess.run(
-        ["git", "-C", str(repo), "branch", "--show-current"],
-        text=True, capture_output=True,
-    )
-    control = _control_worktree_for_repo(repo)
-    requests_dir = control / "automation/do_again/requests"
-    receipts_dir = control / "automation/do_again/receipts"
-    receipts: dict[str, dict[str, Any]] = {}
-    if receipts_dir.is_dir():
-        for path in sorted(receipts_dir.glob("*.json")):
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            request_id = str(payload.get("request_id") or path.stem)
-            receipts[request_id] = {
-                "state": payload.get("state"),
-                "sha256": _sha256_file(path),
-            }
-    request_ids = sorted(path.stem for path in requests_dir.glob("*.json")) if requests_dir.is_dir() else []
-    completed = sorted(request_id for request_id in request_ids if request_id in receipts)
-    pending = sorted(request_id for request_id in request_ids if request_id not in receipts)
-
-    request_rows: list[tuple[str, dict[str, Any]]] = []
-    if requests_dir.is_dir():
-        for path in requests_dir.glob("*.json"):
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if isinstance(payload, dict):
-                request_rows.append((str(payload.get("issued_at_utc") or ""), payload))
-    request_rows.sort(key=lambda item: item[0])
-
-    latest_continuation = None
-    for _, payload in reversed(request_rows):
-        continuation = payload.get("continuation")
-        if isinstance(continuation, dict):
-            latest_continuation = continuation
-            break
-
-    if latest_continuation and latest_continuation.get("summary"):
-        objective = str(latest_continuation.get("summary"))
-    unresolved = [
-        {"request_id": request_id, "state": row.get("state")}
-        for request_id, row in sorted(receipts.items())
-        if str(row.get("state") or "") not in {"succeeded", "cancelled"}
-    ]
-    if pending:
-        next_action = f"Inspect and complete pending request {pending[-1]}, then continue the existing goal once."
-    elif unresolved:
-        next_action = f"Inspect unresolved receipt {unresolved[-1]['request_id']} and continue with a newly scoped request if needed."
-    else:
-        next_action = "Continue the existing goal from the latest acknowledged receipt and Git state."
-
-    checkpoint = {
-        "schema_version": 1,
-        "handoff_token": token,
-        "project": repo.name,
-        "repo": str(repo),
-        "objective": objective,
-        "branch": branch.stdout.strip() if branch.returncode == 0 else None,
-        "head": head.stdout.strip() if head.returncode == 0 else None,
-        "control_branch": record.get("control_branch"),
-        "active_chat_url": record.get("chat_url"),
-        "completed_request_ids": completed,
-        "pending_request_ids": pending,
-        "receipts": {key: receipts[key] for key in completed},
-        "latest_operator_progress": latest_continuation,
-        "unresolved_issues": unresolved,
-        "next_action": next_action,
-        "created_utc": _utc_now(),
-    }
-    _atomic_json(_checkpoint_path(repo, token), checkpoint)
-    return checkpoint
-
-
-def _checkpoint_transfer_view(checkpoint: dict[str, Any], *, max_completed: int = 40, max_pending: int = 40) -> dict[str, Any]:
-    completed = list(checkpoint.get("completed_request_ids") or [])
-    pending = list(checkpoint.get("pending_request_ids") or [])
-    receipt_rows = checkpoint.get("receipts") if isinstance(checkpoint.get("receipts"), dict) else {}
-    selected_completed = completed[-max_completed:]
-    selected_pending = pending[-max_pending:]
-    return {
-        "schema_version": checkpoint.get("schema_version"),
-        "handoff_token": checkpoint.get("handoff_token"),
-        "project": checkpoint.get("project"),
-        "repo": checkpoint.get("repo"),
-        "objective": checkpoint.get("objective"),
-        "branch": checkpoint.get("branch"),
-        "head": checkpoint.get("head"),
-        "control_branch": checkpoint.get("control_branch"),
-        "active_chat_url": checkpoint.get("active_chat_url"),
-        "completed_request_ids": selected_completed,
-        "completed_request_count": len(completed),
-        "pending_request_ids": selected_pending,
-        "pending_request_count": len(pending),
-        "receipts": {key: receipt_rows[key] for key in selected_completed if key in receipt_rows},
-        "latest_operator_progress": checkpoint.get("latest_operator_progress"),
-        "unresolved_issues": list(checkpoint.get("unresolved_issues") or [])[-20:],
-        "next_action": checkpoint.get("next_action"),
-        "created_utc": checkpoint.get("created_utc"),
-        "durable_checkpoint_path": checkpoint.get("durable_checkpoint_path"),
-    }
+    return handoff.checkpoint(repo.resolve(), _control_worktree_for_repo(repo), record, token, objective, _utc_now())
 
 
 def _conversation_pressure_chars(target: cdp.Target) -> int:
@@ -1675,6 +1682,158 @@ def _rollover_needed(target: cdp.Target) -> bool:
     return _conversation_pressure_chars(target) >= threshold
 
 
+def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=None):
+    previous = str(record.get("chat_url") or "")
+    route = project_route(repo)
+    reason = "rollover" if checkpoint is not None else "bootstrap"
+    token = checkpoint["handoff_token"] if checkpoint is not None else secrets.token_hex(16)
+    tx = {
+        "schema_version": 1, "kind": reason, "handoff_token": token, "state": "prepared",
+        "predecessor_chat_url": previous or None, "successor_chat_url": None,
+        "created_utc": _utc_now(), "archive_state": "not_started",
+        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+        "prompt_bytes": len(prompt.encode()), "required_route": route,
+        "binding_sha256": request_fingerprint(handoff.binding_fields(record)),
+    }
+    if checkpoint is not None:
+        tx.update(checkpoint_path=str(_checkpoint_path(repo, token)),
+                  checkpoint_sha256=_sha256_file(_checkpoint_path(repo, token)))
+
+    stored = _transition_record(path)
+    reserved = False
+
+    def verify_storage():
+        if request_fingerprint(_transition_record(path)) != request_fingerprint(stored):
+            raise BrowserSubmissionUncertain("changed or lost chat transition record")
+
+    def persist(state, **values):
+        nonlocal stored
+        verify_storage()
+        tx.update(values, state=state, updated_utc=_utc_now())
+        try:
+            _atomic_json(path, tx)
+        except OSError:
+            if _transition_record(path) == tx:
+                stored = tx.copy()
+            raise
+        stored = tx.copy()
+        verify_storage()
+
+    def check_binding():
+        current = project_record(repo)
+        if (handoff.binding_fields(record) != handoff.binding_fields(current) or _bound_route(repo, current) != route
+                or current.get("pending_handoff_token") != (token if reserved else None)
+                or current.get("transition_proofs") != record.get("transition_proofs")):
+            raise BrowserError("project binding changed during chat transition")
+        if checkpoint is not None and _sha256_file(_checkpoint_path(repo, token)) != tx["checkpoint_sha256"]:
+            raise BrowserError("rollover checkpoint changed during chat transition")
+        return current
+
+    check_binding()
+    if stored.get("state") != "bound":
+        persist("prepared")
+    target = cdp.create_target(port, CHATGPT_URL, background=True)
+    try:
+        target, _ = wait_for_authenticated(port, chat_url=target.url, timeout=30.0, target=target)
+        dispatch = {}
+
+        def reserve():
+            nonlocal reserved
+            if reserved:
+                raise BrowserSubmissionUncertain("reused chat transition reservation")
+            current = check_binding()
+            verify_storage()
+            tx["successor_target_id"] = target.id
+            handoff.verify_transition_dispatch(tx, dispatch)
+            reserved = True
+            _atomic_json(_project_record_path(repo), dict(current, pending_handoff_token=token))
+            persist("dispatching", dispatch_reserved=True, dispatch=json.loads(json.dumps(dispatch)))
+            check_binding()
+
+        result = send_message(target, prompt, timeout=180.0, before_dispatch=reserve,
+                              expected_chat_url=CHATGPT_URL, required_route=route,
+                              evidence=dispatch, verify_reservation=True)
+        if not reserved or tx["state"] != "dispatching":
+            raise BrowserSubmissionUncertain("missing Chat transition reservation")
+        verify_storage()
+        check_binding()
+        url = str(result.get("chat_url") or "")
+        answer = str(result.get("response") or "").strip()
+        if answer != expected:
+            persist("failed", rejection="unexpected_reply", successor_chat_url=url or None)
+            raise BrowserError("successor chat did not acknowledge the exact handoff token"
+                               if checkpoint is not None else "ChatGPT bootstrap did not return the exact readiness marker")
+        if not _chat_id(url) or _chat_id(url) == _chat_id(previous) or _chat_id(url) in _all_bound_chat_ids():
+            raise BrowserError("successor chat did not bind a distinct conversation URL")
+        reply = hashlib.sha256(answer.encode()).hexdigest()
+        accepted = dict(tx["dispatch"], accepted_chat_url=url, reply_sha256=reply, accepted_user_turns=1)
+        if (request_fingerprint(dispatch) != request_fingerprint(accepted)
+                or request_fingerprint(result.get("dispatch")) != request_fingerprint(accepted)):
+            raise BrowserSubmissionUncertain("changed Chat transition dispatch evidence")
+        handoff.verify_transition_dispatch(dict(tx, successor_chat_url=url, reply_sha256=reply), accepted, accepted=True)
+        persist("successor_created", successor_chat_url=url, reply_sha256=reply, dispatch=accepted)
+        persist("acknowledged")
+        _record_owned_chat(repo, url, created_reason=reason, handoff_token=token)
+        updated = dict(check_binding(), chat_url=url, updated_utc=_utc_now(), last_handoff_token=token)
+        updated.pop("pending_handoff_token")
+        updated["transition_proofs"] = {**record.get("transition_proofs", {}), reason: handoff.transition_identity(tx)}
+        if route is not None:
+            updated["required_chat_route"] = route
+        if checkpoint is not None:
+            updated.update(previous_chat_url=previous, rollover_count=int(record.get("rollover_count") or 0) + 1,
+                           last_rollover_utc=_utc_now(), last_checkpoint_path=tx["checkpoint_path"])
+        _verify_current_binding(repo, updated, tx, _bound_route(repo, updated))
+        verify_storage()
+        _atomic_json(_project_record_path(repo), updated)
+        if project_record(repo) != updated:
+            raise BrowserSubmissionUncertain("Chat transition binding did not persist")
+        persist("bound", archive_state="pending" if previous else "not_applicable")
+        return replace(target, url=url), updated, tx
+    except Exception as exc:
+        uncertain = isinstance(exc, BrowserSubmissionUncertain) or (reserved and tx["state"] != "failed")
+        if tx["state"] not in {"failed", "bound"} and (uncertain or stored.get("state") != "bound"):
+            if uncertain and not reserved:
+                current = project_record(repo)
+                if handoff.binding_fields(record) == handoff.binding_fields(current):
+                    _atomic_json(_project_record_path(repo), dict(current, pending_handoff_token=token))
+            persist("submission_uncertain" if uncertain else "failed", error_type=type(exc).__name__)
+        if not uncertain:
+            cdp.close_target(port, target.id)
+            raise
+        if isinstance(exc, BrowserSubmissionUncertain):
+            raise
+        raise BrowserSubmissionUncertain(
+            "Chat transition reached dispatch. Inspect the recorded successor before retrying"
+        ) from exc
+
+
+def _retire_predecessor(repo, transaction, port, old_target, target):
+    previous = transaction["predecessor_chat_url"]
+    try:
+        registry = _read_json(_owned_chat_registry_path(repo))
+        previous_id = _chat_id(previous)
+        if any(row.get("chat_id") == previous_id for row in registry.get("chats", [])):
+            queue_verified_archives(repo, candidate_ids=[previous_id], apply=True)
+            items = process_archive_queue(repo).get("items", [])
+            archived = next((row for row in items if row.get("chat_id") == previous_id), {})
+            transaction["archive_state"] = archived.get("state") or "pending"
+            if archived.get("last_error"):
+                transaction["archive_error"] = archived["last_error"]
+        else:
+            transaction["archive_state"] = "blocked_unowned"
+        if old_target is not None and old_target.id != target.id:
+            cdp.close_target(port, old_target.id)
+    except Exception as exc:
+        transaction.update(archive_state="retry", archive_error=f"{type(exc).__name__}: {exc}"[:512])
+    path = _rollover_transaction_path(repo)
+    current = _transition_record(path)
+    if current.get("state") != "bound" or handoff.transition_identity(current) != handoff.transition_identity(transaction):
+        raise BrowserSubmissionUncertain("changed Chat transition during predecessor retirement")
+    transaction["updated_utc"] = _utc_now()
+    _atomic_json(path, transaction)
+
+
+@_project_operation
 def _rollover_project_chat(
     repo: Path,
     record: dict[str, Any],
@@ -1682,127 +1841,24 @@ def _rollover_project_chat(
     port: int,
     old_target: cdp.Target | None = None,
 ) -> tuple[cdp.Target, dict[str, Any]]:
-    remote_url = str(record.get("remote_url") or "")
-    control_branch = str(record.get("control_branch") or "operator-control")
-    previous_url = str(record.get("chat_url") or "")
-    if not remote_url:
-        raise BrowserError("project browser record is missing remote_url")
-
+    _check_transitions(repo)
+    remote = str(record.get("remote_url") or "")
+    branch = str(record.get("control_branch") or "operator-control")
+    previous = str(record.get("chat_url") or "")
+    if not remote or not _chat_id(previous):
+        raise BrowserError("project browser record is missing remote_url or bound chat")
+    if old_target is not None:
+        check_destination(previous, old_target.url)
     token = secrets.token_hex(16)
     checkpoint = _build_rollover_checkpoint(repo, record, token=token)
     checkpoint["durable_checkpoint_path"] = str(_checkpoint_path(repo, token))
     _atomic_json(_checkpoint_path(repo, token), checkpoint)
-    transfer_checkpoint = _checkpoint_transfer_view(checkpoint)
-    transaction = {
-        "schema_version": 1,
-        "handoff_token": token,
-        "state": "prepared",
-        "predecessor_chat_url": previous_url or None,
-        "successor_chat_url": None,
-        "checkpoint_path": str(_checkpoint_path(repo, token)),
-        "created_utc": _utc_now(),
-        "updated_utc": _utc_now(),
-        "archive_state": "not_started",
-    }
-    _atomic_json(_rollover_transaction_path(repo), transaction)
-
-    prompt = _bootstrap_prompt(repo, remote_url, control_branch, readiness_marker=None) + (
-        "\n\nThis is a transactional Do Again rollover. Git, requests, receipts, and the "
-        "structured checkpoint below are the source of truth. Do not invent missing state."
-        "\nHandoff token: " + token
-        + "\nCheckpoint JSON:\n" + json.dumps(checkpoint, ensure_ascii=False, sort_keys=True)
-        + "\n\nAfter verifying the checkpoint, reply exactly: DO_AGAIN_HANDOFF_READY " + token
-    )
-
-    target = cdp.create_target(port, CHATGPT_URL, background=True)
-    try:
-        target, _ = wait_for_authenticated(port, chat_url=target.url, timeout=30.0, target=target)
-        result = send_message(target, prompt, timeout=180.0)
-        new_url = str(result.get("chat_url") or "")
-        transaction["successor_chat_url"] = new_url or None
-        transaction["state"] = "successor_created"
-        transaction["updated_utc"] = _utc_now()
-        _atomic_json(_rollover_transaction_path(repo), transaction)
-
-        expected = "DO_AGAIN_HANDOFF_READY " + token
-        if str(result.get("response") or "").strip() != expected:
-            raise BrowserError("successor chat did not acknowledge the exact rollover handoff token")
-        if "/c/" not in new_url:
-            raise BrowserError("successor chat did not bind a conversation URL")
-
-        transaction["state"] = "acknowledged"
-        transaction["updated_utc"] = _utc_now()
-        _atomic_json(_rollover_transaction_path(repo), transaction)
-        _record_owned_chat(
-            repo,
-            new_url,
-            created_reason="rollover",
-            handoff_token=token,
-        )
-
-        updated = register_project(
-            repo,
-            remote_url=remote_url,
-            control_branch=control_branch,
-            chat_url=new_url,
-        )
-        updated["previous_chat_url"] = previous_url or None
-        updated["rollover_count"] = int(record.get("rollover_count") or 0) + 1
-        updated["last_rollover_utc"] = _utc_now()
-        updated["last_handoff_token"] = token
-        updated["last_checkpoint_path"] = str(_checkpoint_path(repo, token))
-        _atomic_json(_project_record_path(repo), updated)
-
-        transaction["state"] = "bound"
-        transaction["archive_state"] = "pending" if previous_url else "not_applicable"
-        transaction["updated_utc"] = _utc_now()
-        _atomic_json(_rollover_transaction_path(repo), transaction)
-
-        if previous_url:
-            previous_id = _chat_id(previous_url)
-            registry = _read_json(_owned_chat_registry_path(repo))
-            chats = registry.get("chats") if isinstance(registry.get("chats"), list) else []
-            predecessor = next(
-                (row for row in chats if str(row.get("chat_id") or "") == previous_id),
-                None,
-            )
-            if predecessor is not None:
-                queue_verified_archives(repo, candidate_ids=[previous_id], apply=True)
-                try:
-                    archive_result = process_archive_queue(repo)
-                    archived = next(
-                        (
-                            row for row in archive_result.get("items", [])
-                            if str(row.get("chat_id") or "") == previous_id
-                        ),
-                        None,
-                    )
-                    transaction["archive_state"] = str(
-                        (archived or {}).get("state") or "pending"
-                    )
-                    if archived and archived.get("last_error"):
-                        transaction["archive_error"] = archived.get("last_error")
-                except Exception as archive_exc:
-                    transaction["archive_state"] = "retry"
-                    transaction["archive_error"] = f"{type(archive_exc).__name__}: {archive_exc}"
-                transaction["updated_utc"] = _utc_now()
-                _atomic_json(_rollover_transaction_path(repo), transaction)
-            else:
-                transaction["archive_state"] = "blocked_unowned"
-                transaction["archive_error"] = "predecessor is not in the verified owned-chat registry"
-                transaction["updated_utc"] = _utc_now()
-                _atomic_json(_rollover_transaction_path(repo), transaction)
-
-        if old_target is not None and old_target.id != target.id:
-            cdp.close_target(port, old_target.id)
-        return target, updated
-    except Exception as exc:
-        transaction["state"] = "failed"
-        transaction["error"] = f"{type(exc).__name__}: {exc}"
-        transaction["updated_utc"] = _utc_now()
-        _atomic_json(_rollover_transaction_path(repo), transaction)
-        cdp.close_target(port, target.id)
-        raise
+    prefix = _bootstrap_prompt(repo, remote, branch, readiness_marker=None)
+    prompt = handoff.prompt(prefix, checkpoint)
+    target, updated, tx = _send_transition(repo, record, port, prompt, "DO_AGAIN_HANDOFF_READY " + token,
+                                           _rollover_transaction_path(repo), checkpoint=checkpoint)
+    _retire_predecessor(repo, tx, port, old_target, target)
+    return target, updated
 
 
 def _project_key(repo: Path) -> str:
@@ -1829,6 +1885,14 @@ def register_project(
 ) -> dict[str, Any]:
     repo = repo.resolve()
     value = project_record(repo)
+    route = _bound_route(repo, value)
+    if value.get("transition_proofs") or value.get("pending_handoff_token"):
+        _check_transitions(repo)
+        for field, new in (("chat_url", chat_url), ("remote_url", remote_url), ("control_branch", control_branch)):
+            if new is not None and new != value.get(field):
+                raise BrowserError("cannot replace a verified Chat binding during registration")
+    if route is not None:
+        value["required_chat_route"] = route
     value.update(
         {
             "schema_version": 1,
@@ -1857,7 +1921,7 @@ def _bootstrap_prompt(
     prompt = f"""Do Again automation workspace bootstrap.
 
 Project: {repo.name}
-Repository: {remote_url}
+Repository: {handoff.repository_marker(remote_url) or '[remote withheld]'}
 Control branch: {control_branch}
 
 When development work is requested in this conversation, use the Do Again request/receipt loop for local execution. Submit scoped request JSON files under automation/do_again/requests on the control branch, read matching receipts under automation/do_again/receipts, inspect failures, and iterate until the goal is actually complete. Do not claim a local action succeeded without a receipt."""
@@ -1866,19 +1930,11 @@ When development work is requested in this conversation, use the Do Again reques
     return prompt
 
 
-def _bootstrap_new_chat(port: int, prompt: str) -> tuple[cdp.Target, dict[str, Any]]:
-    target = cdp.create_target(port, CHATGPT_URL, background=True)
-    try:
-        target, _ = wait_for_authenticated(port, chat_url=target.url, timeout=30.0, target=target)
-        result = send_message(target, prompt, timeout=180.0)
-        if "DO_AGAIN_PROJECT_READY" not in result.get("response", ""):
-            raise BrowserError("ChatGPT bootstrap did not return the expected readiness marker")
-        if "/c/" not in str(result.get("chat_url") or ""):
-            raise BrowserError("ChatGPT bootstrap did not bind a conversation URL")
-        return target, result
-    except Exception:
-        cdp.close_target(port, target.id)
-        raise
+def _bootstrap_new_chat(repo: Path, record: dict, port: int) -> dict:
+    prompt = _bootstrap_prompt(repo, record["remote_url"], record["control_branch"])
+    _, updated, _ = _send_transition(repo, record, port, prompt, "DO_AGAIN_PROJECT_READY",
+                                     _bootstrap_transaction_path(repo))
+    return updated
 
 
 @_project_operation
@@ -1889,27 +1945,23 @@ def ensure_project_chat(
     control_branch: str,
 ) -> dict[str, Any]:
     repo = repo.resolve()
-    status = ensure_browser_running(verify_auth=True)
-    port = int(status["port"])
+    saved, _ = _check_transitions(repo, recover=True)
+    if saved.get("chat_url") and (saved.get("remote_url", remote_url) != remote_url
+                                   or saved.get("control_branch", control_branch) != control_branch):
+        raise BrowserError("cannot reuse a chat for a different repository or control branch")
     record = register_project(repo, remote_url=remote_url, control_branch=control_branch)
     chat_url = str(record.get("chat_url") or "")
-    target = _find_chatgpt_target(port, chat_url or None)
-
-    if chat_url and target is None:
+    if chat_url and not _chat_id(chat_url):
+        raise BrowserError("invalid project conversation")
+    port = int(ensure_browser_running(verify_auth=True)["port"])
+    if not chat_url:
+        return _bootstrap_new_chat(repo, record, port)
+    target = _find_chatgpt_target(port, chat_url)
+    if target is None:
         target = cdp.create_target(port, chat_url, background=True)
-    if target is not None and chat_url:
-        wait_for_authenticated(port, chat_url=chat_url, timeout=30.0, target=target)
-        return record
-
-    _, result = _bootstrap_new_chat(port, _bootstrap_prompt(repo, remote_url, control_branch))
-    chat_url = result["chat_url"]
-    _record_owned_chat(repo, chat_url, created_reason="bootstrap")
-    return register_project(
-        repo,
-        remote_url=remote_url,
-        control_branch=control_branch,
-        chat_url=chat_url,
-    )
+    live, _ = wait_for_authenticated(port, chat_url=chat_url, timeout=30.0, target=target)
+    check_destination(chat_url, live.url)
+    return record
 
 
 def activate_project(repo: Path, *, daemon_pid: int | None = None) -> dict[str, Any]:
@@ -1966,166 +2018,86 @@ def stop_if_unused() -> bool:
 
 
 @_project_operation
-def notify_receipts(repo: Path, receipts: list[dict[str, Any]]) -> dict[str, Any]:
-    if not receipts:
-        return {"response": "nothing_to_deliver", "chat_url": ""}
-
-    record = project_record(repo)
-    chat_url = str(record.get("chat_url") or "")
-    if not chat_url:
-        raise BrowserError("project has no bound automation chat; run do-again setup")
-
-    rows: list[str] = []
-    ids: list[str] = []
-    for receipt in receipts:
-        request_id = str(receipt.get("request_id") or "")
-        state = str(receipt.get("state") or "")
-        ids.append(request_id)
-        rows.append(
-            f"- {request_id} state={state} "
-            f"path=automation/do_again/receipts/{request_id}.json"
-        )
-
-    batch_marker = "DO_AGAIN_RECEIPTS_READY request_ids=" + ",".join(ids)
-    newline = chr(10)
-    message = (
-        batch_marker
-        + ". Inspect these receipts on "
-        + str(record.get("control_branch", "operator-control"))
-        + " in order, continue the existing goal once across the batch, and use another scoped "
-        + "Do Again request only if more local work is needed:"
-        + newline
-        + newline.join(rows)
-    )
-
-    status = ensure_browser_running(verify_auth=True)
-    port = int(status["port"])
-    target = _find_chatgpt_target(port, chat_url)
-    if target is None:
-        target = cdp.create_target(port, chat_url, background=True)
-
-    if _rollover_needed(target):
-        if _assistant_snapshot(target).get("busy"):
-            raise BrowserError(
-                "rollover needed while ChatGPT is still busy; retrying later"
-            )
-        target, record = _rollover_project_chat(
-            repo,
-            record,
-            port=port,
-            old_target=target,
-        )
-
-    target, _ = wait_for_authenticated(
-        port,
-        chat_url=record["chat_url"],
-        timeout=30.0,
-        target=target,
-    )
-    if _assistant_snapshot(target).get("busy"):
-        raise BrowserError("ChatGPT is still generating; retry delivery later")
-
-    if _page_contains(target, batch_marker):
-        return {"response": "already_delivered", "chat_url": target.url}
-
-    try:
-        return send_message(
-            target,
-            message,
-            timeout=180.0,
-            wait_for_response=False,
-        )
-    except BrowserSubmissionUncertain:
-        # Never create a new chat or resend after an unverified CDP submit.
-        raise
-    except BrowserError:
-        warning = _context_limit_warning(target)
-        if not warning or _assistant_snapshot(target).get("busy"):
-            raise
-        target, _ = _rollover_project_chat(
-            repo,
-            project_record(repo),
-            port=port,
-            old_target=target,
-        )
-        if _page_contains(target, batch_marker):
-            return {"response": "already_delivered", "chat_url": target.url}
-        return send_message(
-            target,
-            message,
-            timeout=180.0,
-            wait_for_response=False,
-        )
+def notify_receipts(
+    repo: Path,
+    receipts: list[dict[str, Any]],
+    *,
+    before_dispatch: Callable[[str], None] | None = None,
+    evidence: dict | None = None,
+    reservation_id: str | None = None,
+) -> dict[str, Any]:
+    return _notify(repo, receipts, single=False, before_dispatch=before_dispatch,
+                   evidence=evidence, reservation_id=reservation_id)
 
 
 @_project_operation
 def notify_receipt(repo: Path, receipt: dict[str, Any]) -> dict[str, Any]:
+    return _notify(repo, [receipt], single=True)
+
+
+def _notify(repo: Path, receipts: list[dict], *, single: bool,
+            before_dispatch: Callable[[str], None] | None = None,
+            evidence: dict | None = None, reservation_id: str | None = None) -> dict:
+    if not receipts:
+        return {"response": "nothing_to_deliver", "chat_url": ""}
+    route = project_route(repo)
     record = project_record(repo)
     chat_url = str(record.get("chat_url") or "")
-    if not chat_url:
+    if not _chat_id(chat_url):
         raise BrowserError("project has no bound automation chat; run do-again setup")
-
-    request_id = str(receipt.get("request_id") or "")
-    state = str(receipt.get("state") or "")
-    marker = f"DO_AGAIN_RECEIPT_READY request_id={request_id}"
-    message = (
-        f"{marker} state={state}. "
-        f"Inspect automation/do_again/receipts/{request_id}.json on "
-        f"{record.get('control_branch', 'operator-control')}, continue the existing goal, "
-        "and use another scoped Do Again request if more local work is needed."
-    )
-
+    control_branch = str(record.get("control_branch", "operator-control"))
+    if reservation_id is None:
+        marker, message = compatibility(receipts, control_branch, single=single)
+    else:
+        if before_dispatch is None or evidence is None:
+            raise BrowserSubmissionUncertain("missing durable receipt reservation")
+        marker = marker_for([row["request_id"] for row in receipts])
+        message, _ = challenge(receipts, control_branch, reservation_id, "notification")
     status = ensure_browser_running(verify_auth=True)
     port = int(status["port"])
     target = _find_chatgpt_target(port, chat_url)
     if target is None:
         target = cdp.create_target(port, chat_url, background=True)
-    warning = _context_limit_warning(target)
-    if warning:
+    reserved = False
+
+    def record_dispatch() -> None:
+        nonlocal reserved
+        check_project_target(repo, record["chat_url"], route)
+        if str(project_record(repo).get("control_branch", "operator-control")) != control_branch:
+            raise BrowserError("control branch changed before receipt notification")
+        if evidence is not None:
+            evidence["control_branch"] = control_branch
+        if before_dispatch is not None:
+            reserved = True
+            before_dispatch(str(record["chat_url"]))
+
+    def submit() -> dict:
+        check_destination(record["chat_url"], target.url)
+        if _page_contains(target, marker):
+            return {"response": "marker_visible", "chat_url": target.url}
         if _assistant_snapshot(target).get("busy"):
-            raise BrowserError(
-                "context limit detected while ChatGPT is still busy; retrying later"
-            )
-        target, record = _rollover_project_chat(
-            repo,
-            record,
-            port=port,
-            old_target=target,
-        )
-
-    target, _ = wait_for_authenticated(port, chat_url=record["chat_url"], timeout=30.0, target=target)
-    if _assistant_snapshot(target).get("busy"):
-        raise BrowserError("ChatGPT is still generating; retry delivery later")
-    if _page_contains(target, marker + " state="):
-        return {"response": "already_delivered", "chat_url": target.url}
-
-    try:
+            raise BrowserError("ChatGPT is still generating; retry delivery later")
         return send_message(
-            target,
-            message,
-            timeout=180.0,
-            wait_for_response=False,
+            target, message, timeout=180.0, wait_for_response=False,
+            expected_chat_url=record["chat_url"], required_route=route,
+            before_dispatch=record_dispatch, evidence=evidence,
+            verify_reservation=reservation_id is not None,
         )
+
+    rollover = _context_limit_warning(target) if single else _rollover_needed(target)
+    if rollover:
+        if _assistant_snapshot(target).get("busy"):
+            raise BrowserError("rollover needed while ChatGPT is still busy; retrying later")
+        if _page_contains(target, marker):
+            return {"response": "marker_visible", "chat_url": target.url}
+        target, record = _rollover_project_chat(repo, record, port=port, old_target=target)
+    target, _ = wait_for_authenticated(port, chat_url=record["chat_url"], timeout=30.0, target=target)
+    try:
+        return submit()
     except BrowserSubmissionUncertain:
-        # Preserve the durable outbox for DOM/receipt reconciliation.
         raise
     except BrowserError:
-        # A conversation can cross the limit exactly when the continuation is
-        # submitted. Detect that case, roll over once, and retry safely.
-        warning = _context_limit_warning(target)
-        if not warning or _assistant_snapshot(target).get("busy"):
+        if rollover or reserved or not _context_limit_warning(target) or _assistant_snapshot(target).get("busy"):
             raise
-        target, _ = _rollover_project_chat(
-            repo,
-            project_record(repo),
-            port=port,
-            old_target=target,
-        )
-        if _page_contains(target, marker + " state="):
-            return {"response": "already_delivered", "chat_url": target.url}
-        return send_message(
-            target,
-            message,
-            timeout=180.0,
-            wait_for_response=False,
-        )
+        target, record = _rollover_project_chat(repo, project_record(repo), port=port, old_target=target)
+        return submit()

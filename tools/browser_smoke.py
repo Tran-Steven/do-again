@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import signal
@@ -21,6 +22,9 @@ class Handler(BaseHTTPRequestHandler):
         body = b"<!doctype html><title>Do Again Browser Smoke</title><div>ready</div>"
         if modern or legacy or labeled:
             body = ("""<!doctype html><title>Do Again Browser Smoke</title>
+<button aria-pressed="true">Chat</button>
+<button aria-pressed="false">Work</button>
+<button data-testid="model-switcher-dropdown-button">6.2 High</button>
 <main id="messages"></main>
 <div contenteditable="true" role="textbox" aria-label="Ask ChatGPT" style="width:600px;min-height:30px"></div>
 <button aria-label="Send">Send</button>
@@ -30,6 +34,7 @@ const labeled = """ + str(labeled).lower() + """;
 const editor = document.querySelector('[contenteditable]');
 const addMessage = (role, text) => {
   const node = document.createElement('div');
+  node.dataset.messageId = 'msg-' + document.querySelector('#messages').children.length;
   if (labeled) {
     const heading = document.createElement('h4');
     heading.textContent = role === 'user' ? 'You said:' : 'ChatGPT said:';
@@ -43,6 +48,7 @@ const addMessage = (role, text) => {
     node.dataset.messageAuthorRole = role;
   }
   const content = document.createElement('p');
+  content.style.whiteSpace = 'pre-wrap';
   content.textContent = text;
   node.append(content);
   document.querySelector('#messages').append(node);
@@ -54,7 +60,10 @@ editor.addEventListener('keydown', event => {
   if (!text) return;
   addMessage('user', text);
   editor.innerText = '';
-  setTimeout(() => addMessage('assistant', 'DO_AGAIN_BROWSER_OK'), 100);
+  const reply = text.startsWith('DO_AGAIN_RECEIPTS_READY request_ids=fixture-001.')
+    ? 'DO_AGAIN_RECEIPT_ACK token=' + 'a'.repeat(32) + '\\nfixture-001 succeeded ' + 'b'.repeat(64)
+    : 'DO_AGAIN_BROWSER_OK';
+  setTimeout(() => addMessage('assistant', reply), 100);
 });
 </script>""").encode("utf-8")
         self.send_response(200)
@@ -93,6 +102,24 @@ def wait_title(cdp_module, target, expected: str, timeout: float = 15.0) -> None
     )
 
 
+def verify_receipt_turn(fixture, route: dict) -> None:
+    from do_again.browser import cdp
+    from do_again.browser.notifications import challenge
+    from do_again.browser.runtime import send_message
+    from do_again.service.receipt_proof import stable_turn
+
+    receipt = {"request_id": "fixture-001", "state": "succeeded", "request_fingerprint": "b"*64}
+    prompt, expected = challenge([receipt], "operator-control", "a"*32, "notification")
+    proof, reservations = {}, []
+    send_message(fixture, prompt, timeout=15.0, required_route=route, evidence=proof,
+                 before_dispatch=lambda: reservations.append(dict(proof)), verify_reservation=True)
+    if len(reservations) != 1 or stable_turn(fixture, fixture.url, reservations[0], prompt, expected) is None:
+        raise RuntimeError("bound receipt acknowledgment missing")
+    cdp.evaluate(fixture, "document.querySelector('#messages').lastElementChild.previousElementSibling.lastChild.textContent += ' suffix'")
+    if stable_turn(fixture, fixture.url, reservations[0], prompt, expected) is not None:
+        raise RuntimeError("altered receipt suffix was accepted")
+
+
 def kill_browser(pid: int) -> None:
     if os.name == "nt":
         subprocess.run(
@@ -109,6 +136,27 @@ def kill_browser(pid: int) -> None:
 
 
 def main() -> int:
+    from unittest.mock import patch
+    from do_again.browser import runtime
+    command = runtime._browser_command
+
+    def loopback_command(*args, **kwargs):
+        initial = kwargs.get("initial_url")
+        if initial and not initial.startswith("http://127.0.0.1:"):
+            raise RuntimeError("browser fixture requires loopback")
+        argv = command(*args, **kwargs)
+        argv[1:1] = [
+            "--use-mock-keychain", "--password-store=basic", "--disable-background-networking",
+            "--disable-component-update", "--disable-sync", "--disable-client-side-phishing-detection",
+            "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=127.0.0.1",
+        ]
+        return argv
+
+    with patch.object(runtime, "_browser_command", loopback_command):
+        return run_smoke()
+
+
+def run_smoke() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--background",
@@ -121,7 +169,9 @@ def main() -> int:
         os.environ["DO_AGAIN_HOME"] = str(Path(tmp) / "home")
 
         from do_again.browser import cdp
+        from do_again.browser.errors import BrowserError
         from do_again.browser.runtime import (
+            _answer_state,
             _context_limit_warning,
             _page_contains,
             activate_project,
@@ -164,13 +214,27 @@ def main() -> int:
                 fixture = cdp.create_target(int(first["port"]), url + variant, background=True)
                 wait_title(cdp, fixture, "Do Again Browser Smoke")
                 prompt = "DO_AGAIN_RECEIPT_READY request_id=smoke state=succeeded. Quoted: maximum length for this conversation."
-                result = send_message(fixture, prompt, timeout=15.0)
+                route = {"surface": "Chat", "model": "GPT-6.2", "effort": "High"}
+                result = send_message(fixture, prompt, timeout=15.0, required_route=route)
+                if result["dispatch"]["observed_route"] != route:
+                    raise RuntimeError("selected route was not bound to the send")
                 if result.get("response") != "DO_AGAIN_BROWSER_OK":
                     raise RuntimeError(f"{variant} composer/response fixture failed: {result!r}")
+                if (result["dispatch"].get("accepted_user_turns") != 1 or
+                        result["dispatch"].get("reply_sha256") != hashlib.sha256(b"DO_AGAIN_BROWSER_OK").hexdigest()):
+                    raise RuntimeError(f"{variant} reply binding failed")
                 if not _page_contains(fixture, "DO_AGAIN_RECEIPT_READY request_id=smoke state="):
-                    raise RuntimeError(f"{variant} receipt acknowledgement was not detected")
+                    raise RuntimeError(f"{variant} visible receipt text was not detected")
                 if _page_contains(fixture, "request_id=not-posted state="):
                     raise RuntimeError(f"{variant} reported an unposted receipt")
+                verify_receipt_turn(fixture, route)
+                cdp.evaluate(fixture, "addMessage('user', 'another turn'); addMessage('assistant', 'unrelated')")
+                try:
+                    _answer_state(fixture, prompt, 1)
+                except BrowserError:
+                    pass
+                else:
+                    raise RuntimeError(f"{variant} accepted a reply to a later user")
                 if _context_limit_warning(fixture):
                     raise RuntimeError(f"{variant} quoted limit text caused a false rollover")
                 cdp.evaluate(fixture, "const alert = document.createElement('div'); alert.setAttribute('role','alert'); alert.textContent='maximum length for this conversation'; document.body.append(alert)")

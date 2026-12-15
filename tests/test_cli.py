@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
+from do_again import cli
+from do_again.browser import runtime as browser
+from do_again.browser.errors import BrowserError, BrowserSubmissionUncertain
 from do_again.cli import (
     list_projects,
     main,
@@ -21,6 +27,7 @@ from do_again.cli import (
     trace_request,
     verify_project,
 )
+from do_again.core.schema import OperatorError, atomic_json, request_fingerprint
 from do_again.service.runtime import runtime_layout
 
 
@@ -156,6 +163,34 @@ class CliOnboardingTests(unittest.TestCase):
                 self.assertEqual(setup_project(str(repo), browser=True, install_background=False), 0)
             fallback.assert_called_once()
 
+    def test_setup_never_retries_uncertain_bootstrap_in_a_second_browser_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            with (
+                patch.object(cli, "setup_browser", return_value={"mode": "headless"}),
+                patch.object(cli, "ensure_project_chat", side_effect=BrowserSubmissionUncertain("uncertain")) as chat,
+                patch.object(cli, "use_background_fallback") as fallback,
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(setup_project(str(repo), browser=True, install_background=False), 1)
+            chat.assert_called_once()
+            fallback.assert_not_called()
+
+    def test_closed_start_commands_do_not_launch_browser_or_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            with (
+                patch.object(cli.admission, "reject_legacy_runtime", side_effect=OperatorError("disabled")),
+                patch.object(cli, "_ensure_project_browser") as start,
+                patch.object(cli, "install_service") as install,
+                patch.object(cli, "restart_service") as restart,
+                redirect_stderr(io.StringIO()),
+            ):
+                for action in ("install", "start", "restart"):
+                    self.assertEqual(cli._service_action(action, str(repo)), 1)
+            start.assert_not_called()
+            install.assert_not_called()
+            restart.assert_not_called()
 
     def test_setup_browser_path_is_integrated_without_duplicate_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -182,95 +217,224 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertIn("automation_chat=https://chatgpt.com/c/test-project", output.getvalue())
             self.assertIn("browser = true", (repo / "do-again.toml").read_text())
 
-    def test_verify_reports_setup_ok_only_after_matching_success_receipt(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = self.make_repo(root)
-            (repo / "do-again.toml").write_text(
-                '[do_again]\n'
-                'control_branch = "operator-control"\n'
-                'remote = "origin"\n'
-                'browser = true\n',
-                encoding="utf-8",
-            )
-            control = root / "control"
-            request_dir = control / "automation/do_again/requests"
-            receipt_dir = control / "automation/do_again/receipts"
-            request_dir.mkdir(parents=True)
-            receipt_dir.mkdir(parents=True)
+    def _verification(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "private")}))
+        self.repo = self.make_repo(root)
+        (self.repo / "do-again.toml").write_text("[do_again]\nbrowser = true\n")
+        self.layout = runtime_layout(self.repo)
+        remote = git(self.repo, "remote", "get-url", "origin").stdout.strip()
+        git(self.repo, "push", "origin", "main:operator-control")
+        self.publisher = root / "publisher"
+        git(root, "clone", "-b", "operator-control", remote, str(self.publisher))
+        git(self.publisher, "config", "user.name", "Test")
+        git(self.publisher, "config", "user.email", "test@example.invalid")
+        git(root, "clone", "-b", "main", remote, str(self.layout.control_worktree))
+        git(self.layout.control_worktree, "remote", "set-url", "origin", remote)
+        self.binding = browser.register_project(self.repo, remote_url=remote, control_branch=self.layout.branch,
+                                                chat_url="https://chatgpt.com/c/project")
+        self.target = SimpleNamespace(id="project", url=self.binding["chat_url"])
+        self.service = self.enterContext(patch.object(cli, "service_status", return_value={"running": True}))
+        self.admission = self.enterContext(patch.object(cli.admission, "require_active",
+                                                        return_value={"epoch": 1, "goal_revision": "first"}))
+        self.start = self.enterContext(patch.object(cli, "ensure_browser_running", return_value={"port": 9223}))
+        self.existing = self.enterContext(patch.object(cli, "_find_chatgpt_target", return_value=self.target))
+        self.create_target = self.enterContext(patch.object(cli.cdp, "create_target"))
+        self.ready = self.enterContext(patch.object(cli.cdp, "evaluate", return_value="complete"))
+        self.busy = self.enterContext(patch.object(cli, "_assistant_snapshot", return_value={"busy": False}))
+        self.send = self.enterContext(patch.object(cli, "send_message", side_effect=self._gesture))
+        self.requests = []
+        self.pending = self.layout.state_dir / "verification/pending.json"
+        self.route = dict(surface="Chat", model="GPT-6.2", effort="High")
+        self.uncertain = False
 
-            class Layout:
-                browser_enabled = True
-                branch = "operator-control"
-                remote = "origin"
-                control_worktree = control
+    def _gesture(self, target, prompt, **kwargs):
+        request = json.loads(prompt.split("for this verification: ", 1)[1])
+        self.assertTrue(kwargs["verify_reservation"])
+        self.assertFalse(kwargs["wait_for_response"])
+        self.assertEqual(kwargs["expected_chat_url"], self.target.url)
+        kwargs["evidence"].update(target_id=target.id, chat_url=target.url, required_route=kwargs["required_route"],
+                                  observed_route=self.route, prior_matches=0, prior_user_turns=4,
+                                  prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
+        kwargs["before_dispatch"]()
+        self.assertTrue(self.pending.is_file())
+        self.requests.append(request)
+        if self.uncertain:
+            raise BrowserSubmissionUncertain("synthetic disconnect after Enter")
+        self._publish()
+        return {"response": "submitted", "chat_url": self.target.url}
 
-            captured = {}
+    def _publish(self, *, omit_request=False, change_request=False, conflict=False, ledger=True, state="succeeded",
+                 stale=False):
+        request = self.requests[-1]
+        rid = request["request_id"]
+        fingerprint = request_fingerprint(request)
+        receipt = dict(request_id=rid, operation="status", state=state,
+                       started_at_utc=request["issued_at_utc"],
+                       finished_at_utc="2001-01-01T00:00:00Z" if stale else request["issued_at_utc"],
+                       request_fingerprint="d" * 64 if conflict else fingerprint,
+                       result=dict(operation="status", request_fingerprint=fingerprint, result={"private": "PRIVATE_DATA"}))
+        base = self.publisher / "automation/do_again"
+        if not omit_request:
+            atomic_json(base / "requests" / f"{rid}.json", request | ({"operation": "other"} if change_request else {}))
+        atomic_json(base / "receipts" / f"{rid}.json", receipt)
+        if ledger:
+            atomic_json(self.layout.state_dir / "ledger" / f"{rid}.json",
+                        dict(state="terminal", request_fingerprint=fingerprint, receipt=receipt))
+        else:
+            (self.layout.state_dir / "ledger" / f"{rid}.json").unlink(missing_ok=True)
+        git(self.publisher, "add", "automation")
+        git(self.publisher, "commit", "--allow-empty", "-m", "synthetic status")
+        git(self.publisher, "push", "origin", self.layout.branch)
 
-            def fake_send(target, prompt, **kwargs):
-                match = __import__("re").search(r'"request_id": "(verify-[a-f0-9]+)"', prompt)
-                self.assertIsNotNone(match)
-                request_id = match.group(1)
-                captured["request_id"] = request_id
-                (request_dir / f"{request_id}.json").write_text("{}")
-                (receipt_dir / f"{request_id}.json").write_text(
-                    __import__("json").dumps({"request_id": request_id, "state": "succeeded"})
-                )
-                return {"response": "submitted", "chat_url": "https://chatgpt.com/c/project"}
+    def _verify(self, code, timeout=3):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            rc = verify_project(str(self.repo), timeout_seconds=timeout)
+        self.assertEqual(rc, code, output.getvalue())
+        self.assertNotIn("PRIVATE_DATA", output.getvalue())
+        if code:
+            self.assertNotIn("SETUP_OK", output.getvalue())
+        return output.getvalue()
 
-            git_calls = []
+    def test_verify_reports_setup_ok_only_after_matching_success_receipt(self):
+        self._verification()
+        control = self.layout.control_worktree
+        head = git(control, "rev-parse", "HEAD").stdout
+        self.ready.side_effect = [BrowserError("Cannot find default execution context"), "complete"]
+        self.busy.side_effect = [{"busy": True}, {"busy": False}]
+        safe_sleep = Mock()
+        with patch.object(cli, "time", SimpleNamespace(monotonic=cli.time.monotonic, sleep=safe_sleep)):
+            output = self._verify(0)
+        self.assertEqual(git(control, "rev-parse", "HEAD").stdout, head)
+        self.assertEqual(git(control, "status", "--porcelain").stdout, "")
+        self.existing.assert_called_once()
+        self.create_target.assert_not_called()
+        self.assertEqual(self.ready.call_count, 2)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.busy.call_count, 2)
+        self.assertEqual(safe_sleep.call_args_list, [call(0.4), call(1.0)])
+        self.assertIn("SETUP_OK", output)
+        self.assertIn("verification=end_to_end", output)
+        rid = self.requests[0]["request_id"]
+        self.assertIn(rid, output)
+        record = (self.pending.parent / f"{rid}.json").read_text()
+        for secret in ("PRIVATE_DATA", "chatgpt.com", "setup verification", str(self.repo)):
+            self.assertNotIn(secret, record)
+        self.assertEqual(json.loads(record)["dispatch"]["observed_route"], self.route)
 
-            def fake_git_run(args, **kwargs):
-                git_calls.append(args)
-                verb = args[3]
-                if verb == "fetch":
-                    return subprocess.CompletedProcess(args, 0, "", "")
-                if verb == "rev-parse":
-                    return subprocess.CompletedProcess(args, 0, "a" * 40 + "\n", "")
-                if verb == "show":
-                    target = args[-1].split(":", 1)[1]
-                    file = control / target
-                    return subprocess.CompletedProcess(
-                        args, 0 if file.is_file() else 128,
-                        file.read_text() if file.is_file() else "", ""
-                    )
-                raise AssertionError(f"unexpected/destructive git command: {args}")
+    def test_verify_withholds_success_when_lock_release_fails_after_completion(self):
+        self._verification()
+        original = browser._file_lock
 
-            output = io.StringIO()
-            with (
-                patch("do_again.cli.runtime_layout", return_value=Layout()),
-                patch("do_again.cli.service_status", return_value={"running": True}),
-                patch("do_again.cli.project_record", return_value={"chat_url": "https://chatgpt.com/c/project"}),
-                patch("do_again.cli.ensure_browser_running", return_value={"port": 9223}),
-                patch("do_again.cli._find_chatgpt_target", return_value=object()) as existing_tab,
-                patch("do_again.cli.cdp.create_target") as create_tab,
-                patch("do_again.cli.cdp.evaluate", side_effect=[
-                    __import__("do_again.browser.errors", fromlist=["BrowserError"]).BrowserError(
-                        "CDP Runtime.evaluate failed: Cannot find default execution context"
-                    ),
-                    "complete",
-                ]) as readiness,
-                patch("do_again.cli.time.sleep") as safe_sleep,
-                patch("do_again.cli._assistant_snapshot", side_effect=[
-                    {"busy": True}, {"busy": False},
-                ]) as busy,
-                patch("do_again.cli.send_message", side_effect=fake_send) as send,
-                patch("do_again.cli.subprocess.run", side_effect=fake_git_run),
-                redirect_stdout(output),
-            ):
-                rc = verify_project(str(repo), timeout_seconds=1.0)
-            self.assertEqual(rc, 0)
-            self.assertFalse(any(args[3] == "reset" for args in git_calls))
-            self.assertTrue(any(args[3] == "show" for args in git_calls))
-            existing_tab.assert_called_once()
-            create_tab.assert_not_called()
-            self.assertEqual(readiness.call_count, 2)
-            self.assertEqual(send.call_count, 1)
-            self.assertEqual(busy.call_count, 2)
-            self.assertEqual(safe_sleep.call_count, 2)
-            self.assertIn("SETUP_OK", output.getvalue())
-            self.assertIn("verification=end_to_end", output.getvalue())
-            self.assertIn(captured["request_id"], output.getvalue())
+        @contextmanager
+        def fail_release(path, *args, **kwargs):
+            with original(path, *args, **kwargs):
+                yield
+            if path == self.pending.parent / "verify.lock":
+                raise BrowserError("synthetic lock release failure")
+
+        with patch.object(browser, "_file_lock", fail_release):
+            output = self._verify(1)
+        self.assertIn("synthetic lock release failure", output)
+        self.assertNotIn("verification=end_to_end", output)
+        self.send.assert_called_once()
+        history = self.pending.parent / f"{self.requests[0]['request_id']}.json"
+        self.assertEqual(json.loads(history.read_bytes())["state"], "succeeded")
+
+    def test_uncertain_verification_polls_only_then_allows_a_new_explicit_check(self):
+        self._verification()
+        self.uncertain = True
+        self.assertIn("uncertain", self._verify(1))
+        self._verify(1, timeout=.1)
+        self._publish()
+        self.service.return_value = {"running": False}
+        self.admission.side_effect = AssertionError("read-only reconciliation requires no new authority")
+        (self.repo / "do-again.toml").write_text("[do_again]\nbrowser = false\n")
+        self._verify(0)
+        self.start.assert_called_once()
+        self.send.assert_called_once()
+        self.assertFalse(self.pending.exists())
+        (self.repo / "do-again.toml").write_text("[do_again]\nbrowser = true\n")
+        self.admission.side_effect = None
+        self.service.return_value = {"running": True}
+        self.uncertain = False
+        self._verify(0)
+        self.assertEqual(len({row["request_id"] for row in self.requests}), 2)
+
+    def test_closed_or_changed_admission_prevents_manual_verification(self):
+        self._verification()
+        self.admission.side_effect = OperatorError("closed")
+        self._verify(1)
+        self.start.assert_not_called()
+        self.send.assert_not_called()
+        self.admission.side_effect = [{"epoch": 1}, {"epoch": 2}]
+        self._verify(1)
+        self.assertFalse(self.pending.exists())
+        self.assertFalse(self.requests)
+
+    def test_concurrent_verify_and_interrupted_cleanup_do_not_send_another_prompt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self._verification()
+        original = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == self.pending:
+                raise InterruptedError("synthetic interruption")
+            return original(path, *args, **kwargs)
+
+        def compete(*args, **kwargs):
+            self.assertEqual(self.send.call_count, 1)
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                second = worker.submit(verify_project, str(self.repo), timeout_seconds=1.0)
+                self.assertEqual(second.result(timeout=5), 1)
+            return self._gesture(*args, **kwargs)
+
+        self.send.side_effect = compete
+        with patch.object(Path, "unlink", interrupt):
+            self._verify(1)
+        self.assertTrue(self.pending.is_file())
+        self.assertTrue((self.pending.parent / f"{self.requests[0]['request_id']}.json").is_file())
+        self._verify(0)
+        self.start.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_verification_requires_exact_request_receipt_and_local_terminal_evidence(self):
+        self._verification()
+        self.uncertain = True
+        self._verify(1)
+        for change in (dict(omit_request=True), dict(change_request=True), dict(conflict=True), dict(ledger=False),
+                       dict(stale=True)):
+            self._publish(**change)
+            self._verify(1)
+            self.assertTrue(self.pending.is_file())
+        self._publish(state="blocked")
+        self.assertIn("completed with state blocked", self._verify(1))
+        self.assertFalse(self.pending.exists())
+        self.send.assert_called_once()
+
+    def test_rejected_route_or_unknown_activity_never_issues_a_request(self):
+        self._verification()
+        self.busy.return_value = {}
+        self._verify(1)
+        self.send.assert_not_called()
+        self.busy.return_value = {"busy": False}
+        self.route["surface"] = "Work"
+        self._verify(1)
+        self.assertFalse(self.pending.exists())
+        self.assertFalse(self.requests)
+
+    def test_rebound_target_or_changed_verification_journal_is_not_a_retry(self):
+        self._verification()
+        self.uncertain = True
+        self._verify(1)
+        browser.register_project(self.repo, chat_url="https://chatgpt.com/c/another")
+        self._verify(1)
+        browser.register_project(self.repo, chat_url=self.target.url)
+        self.pending.write_text('{"schema_version":1,"schema_version":2}')
+        self._verify(1)
+        self.start.assert_called_once()
+        self.send.assert_called_once()
 
     def test_verify_fails_actionably_when_browser_is_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,6 +442,7 @@ class CliOnboardingTests(unittest.TestCase):
 
             class Layout:
                 browser_enabled = False
+                state_dir = Path(tmp) / "state"
 
             error = io.StringIO()
             with patch("do_again.cli.runtime_layout", return_value=Layout()), redirect_stderr(error):
@@ -464,71 +629,278 @@ class CliOnboardingTests(unittest.TestCase):
             setup_browser_mock.assert_not_called()
             self.assertIn("ACTION browser_auth: run do-again browser login", output.getvalue())
 
-    def test_cancel_refuses_claimed_request(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            layout = runtime_layout(repo)
-            base = layout.control_worktree / "automation/do_again"
-            (base / "requests").mkdir(parents=True, exist_ok=True)
-            (base / "claims").mkdir(parents=True, exist_ok=True)
-            request = {
-                "schema_version": 1,
-                "request_id": "req-claimed-1234",
-                "operation": "status",
-                "issued_at_utc": "2026-10-08T00:00:00+00:00",
-                "expires_at_utc": "2026-10-08T00:10:00+00:00",
-                "args": {}, "expected": {}, "limits": {},
-            }
-            (base / "requests/req-claimed-1234.json").write_text(json.dumps(request), encoding="utf-8")
-            (base / "claims/req-claimed-1234.json").write_text(json.dumps({"request_id":"req-claimed-1234"}), encoding="utf-8")
-            with patch("do_again.cli._sync_control"):
-                rc = cancel_request("req-claimed-1234", str(repo))
-            self.assertEqual(rc, 1)
-            self.assertFalse((base / "cancellations/req-claimed-1234.json").exists())
+    def _cancel_fixture(self, *, args=None):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "private")}))
+        self.repo = self.make_repo(root)
+        self.layout = runtime_layout(self.repo)
+        self.rid = "req-cancel-1234"
+        self.request = cli._verification_request(self.rid, cli.datetime.now(cli.timezone.utc))
+        if args is not None:
+            self.request["args"] = args
+        self.marker_path = Path(f"automation/do_again/cancellations/{self.rid}.json")
+        self._control_record("requests", self.request)
+        self.layout.control_worktree.parent.mkdir(parents=True, exist_ok=True)
+        git(self.repo, "worktree", "add", "--detach", str(self.layout.control_worktree), "HEAD")
 
-    def test_retry_uses_fresh_id_and_links_original(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            layout = runtime_layout(repo)
-            base = layout.control_worktree / "automation/do_again"
-            (base / "requests").mkdir(parents=True, exist_ok=True)
-            (base / "receipts").mkdir(parents=True, exist_ok=True)
-            layout.state_dir.joinpath("ledger").mkdir(parents=True, exist_ok=True)
-            request = {
-                "schema_version": 1,
-                "request_id": "req-failed-1234",
-                "operation": "status",
-                "issued_at_utc": "2026-10-08T00:00:00+00:00",
-                "expires_at_utc": "2026-10-08T00:10:00+00:00",
-                "args": {}, "expected": {}, "limits": {},
-            }
-            (base / "requests/req-failed-1234.json").write_text(json.dumps(request), encoding="utf-8")
-            (base / "receipts/req-failed-1234.json").write_text(json.dumps({"request_id":"req-failed-1234","state":"failed"}), encoding="utf-8")
-            (layout.state_dir / "ledger/req-failed-1234.json").write_text(json.dumps({"state":"terminal"}), encoding="utf-8")
-            captured = {}
-            def publish(layout_arg, relative, value, message):
-                captured.update(relative=relative, value=value, message=message)
-            with patch("do_again.cli._sync_control"), patch("do_again.cli._publish_control_json", side_effect=publish):
-                rc = retry_request("req-failed-1234", str(repo))
-            self.assertEqual(rc, 0)
-            clone = captured["value"]
-            self.assertNotEqual(clone["request_id"], "req-failed-1234")
-            self.assertIn("req-failed-1234", clone["continuation"]["acknowledged_receipts"])
-            self.assertEqual(clone["continuation"]["goal_state"], "in_progress")
+    def _control_record(self, kind, payload):
+        relative = Path("automation/do_again") / kind / (self.rid + ".json")
+        atomic_json(self.repo / relative, payload)
+        git(self.repo, "add", relative.as_posix())
+        git(self.repo, "commit", "-qm", "synthetic control record")
+        git(self.repo, "push", "origin", "HEAD:refs/heads/operator-control")
 
-    def test_retry_refuses_ambiguous_replay(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            layout = runtime_layout(repo)
-            base = layout.control_worktree / "automation/do_again"
-            (base / "requests").mkdir(parents=True, exist_ok=True)
-            (base / "receipts").mkdir(parents=True, exist_ok=True)
-            request = {"request_id":"req-ambiguous-1234","operation":"status"}
-            (base / "requests/req-ambiguous-1234.json").write_text(json.dumps(request), encoding="utf-8")
-            (base / "receipts/req-ambiguous-1234.json").write_text(json.dumps({"request_id":"req-ambiguous-1234","state":"blocked_ambiguous_replay"}), encoding="utf-8")
-            with patch("do_again.cli._sync_control"):
-                rc = retry_request("req-ambiguous-1234", str(repo))
-            self.assertEqual(rc, 1)
+    def _cancel(self, code, reason="synthetic-private-reason"):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            self.assertEqual(cancel_request(self.rid, str(self.repo), reason=reason), code)
+        self.assertNotIn("synthetic-private", output.getvalue())
+        return output.getvalue()
+
+    def test_cancel_refuses_claimed_request(self):
+        self._cancel_fixture()
+        self._control_record("claims", {"request_id": self.rid})
+        self.assertIn("claimed", self._cancel(1))
+        self.assertFalse((self.layout.control_worktree / self.marker_path).exists())
+
+    def test_cancel_rejects_unrelated_or_invalid_markers_without_replacing_them(self):
+        self._cancel_fixture()
+        marker = dict(schema_version=1, request_id=self.rid, request_fingerprint=request_fingerprint(self.request),
+                      state="cancelled_before_execution", reason="synthetic-private-reason",
+                      cancelled_at_utc=self.request["issued_at_utc"])
+        for change in (dict(request_fingerprint="a" * 64), dict(request_id="req-other-1234"),
+                       dict(state="other"), dict(extra="synthetic-private-field")):
+            self._control_record("cancellations", dict(marker, **change))
+            self.assertIn("invalid", self._cancel(1))
+            self.assertEqual(git(self.repo, "rev-parse", "origin/operator-control").stdout,
+                             git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_cancel_confirms_a_lost_push_reply_without_replacing_the_reason(self):
+        self._cancel_fixture()
+        run = cli._verification_git
+        pushes = []
+
+        def lose_reply(layout, *args, **kwargs):
+            result = run(layout, *args, **kwargs)
+            if args[0] == "push":
+                pushes.append(args[-1])
+                raise subprocess.TimeoutExpired("git push", timeout=30)
+            return result
+
+        with patch.object(cli, "_verification_git", side_effect=lose_reply):
+            self.assertIn("oversized", self._cancel(1, "x" * cli.CANCELLATION_BYTES))
+            self.assertFalse(json.loads(self._cancel(0))["already_requested"])
+            self.assertTrue(json.loads(self._cancel(0, "synthetic-private-replacement"))["already_requested"])
+        self.assertEqual(len(pushes), 1)
+        self.assertRegex(pushes[0], r"^[0-9a-f]+:refs/heads/operator-control$")
+        saved = json.loads((self.layout.control_worktree / self.marker_path).read_bytes())
+        self.assertEqual(saved["reason"], "synthetic-private-reason")
+        self.assertEqual(saved["request_fingerprint"], request_fingerprint(self.request))
+
+    def test_claim_arriving_during_cancel_leaves_no_local_or_remote_cancellation(self):
+        self._cancel_fixture()
+        run = cli._verification_git
+
+        def race(layout, *args, **kwargs):
+            if args[0] == "push":
+                self._control_record("claims", {"request_id": self.rid})
+            return run(layout, *args, **kwargs)
+
+        control = self.layout.control_worktree
+        original = git(control, "rev-parse", "HEAD").stdout
+        with patch.object(cli, "_verification_git", side_effect=race):
+            self.assertIn("claimed", self._cancel(1))
+        self.assertEqual(git(control, "rev-parse", "HEAD").stdout, original)
+        self.assertFalse(git(control, "status", "--porcelain").stdout)
+        self.assertFalse(git(control, "ls-tree", "origin/operator-control", "--", self.marker_path.as_posix()).stdout)
+
+    def test_cancel_refuses_local_execution_and_trace_withholds_legacy_reason(self):
+        self._cancel_fixture()
+        receipt = dict(request_id=self.rid, state="cancelled", error="synthetic-private-reason")
+        atomic_json(self.layout.state_dir / "ledger" / (self.rid + ".json"),
+                    dict(state="terminal", receipt=receipt))
+        self.assertIn("execution", self._cancel(1))
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(trace_request(self.rid, str(self.repo)), 0)
+        self.assertNotIn("synthetic-private", output.getvalue())
+        self.assertEqual(json.loads(output.getvalue())["ledger"]["receipt"]["state"], "cancelled")
+
+    def _retry_receipt(self, state="failed"):
+        return dict(schema_version=1, request_id=self.rid, operation=self.request["operation"],
+                    request_fingerprint=request_fingerprint(self.request), state=state,
+                    started_at_utc=self.request["issued_at_utc"], finished_at_utc=cli.datetime.now(cli.timezone.utc).isoformat(),
+                    error="synthetic-private-failure")
+
+    def _retry(self, code):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            self.assertEqual(retry_request(self.rid, str(self.repo)), code)
+        self.assertNotIn("synthetic-private", output.getvalue())
+        if code == 0:
+            result = json.loads(output.getvalue())
+            self.assertEqual(set(result), {"original_request_id", "new_request_id", "previous_state", "already_requested"})
+            self.assertEqual(result["original_request_id"], self.rid)
+            return result
+
+    def _published_request(self, rid):
+        remote = self.repo.parent / "origin.git"
+        ref = f"operator-control:automation/do_again/requests/{rid}.json"
+        return git(remote, "rev-parse", ref).stdout.strip(), json.loads(git(remote, "show", ref).stdout)
+
+    def test_retry_uses_fresh_id_and_links_original(self):
+        self._cancel_fixture(args={"note": "synthetic-private-argument", "options": [1, False]})
+        self._control_record("receipts", self._retry_receipt())
+        original = self._published_request(self.rid)
+        run = cli._verification_git
+        pushes = []
+
+        def lose_reply(layout, *args, **kwargs):
+            result = run(layout, *args, **kwargs)
+            if args[0] == "push":
+                pushes.append(args[-1])
+                raise subprocess.TimeoutExpired("git push", timeout=30)
+            return result
+
+        with patch.object(cli, "_verification_git", side_effect=lose_reply):
+            first = self._retry(0)
+            child = first["new_request_id"]
+            self.assertNotEqual(child, self.rid)
+            self.assertEqual(first["previous_state"], "failed")
+            self.assertFalse(first["already_requested"])
+            oid, clone = self._published_request(child)
+            self.assertEqual(self._retry(0), dict(first, already_requested=True))
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(self._published_request(child), (oid, clone))
+        self.assertEqual(self._published_request(self.rid), original)
+        paths = git(self.repo.parent / "origin.git", "ls-tree", "-r", "--name-only", "operator-control",
+                    "--", "automation/do_again/requests").stdout.splitlines()
+        self.assertCountEqual([Path(p).stem for p in paths], [self.rid, child])
+        self.assertEqual(clone["request_id"], child)
+        for key in ("operation", "args", "limits", "expected"):
+            self.assertEqual(clone[key], self.request[key])
+        issued = cli.parse_utc(clone["issued_at_utc"])
+        self.assertGreater(issued, cli.parse_utc(self.request["issued_at_utc"]))
+        self.assertEqual(cli.parse_utc(clone["expires_at_utc"]) - issued, cli.timedelta(minutes=5))
+        self.assertEqual(clone["continuation"]["acknowledged_receipts"], [self.rid])
+        self.assertEqual(clone["continuation"]["goal_state"], "in_progress")
+
+    def test_retry_allows_a_new_attempt_for_a_failed_child(self):
+        self._cancel_fixture()
+        self._control_record("receipts", self._retry_receipt("blocked"))
+        parent = self.rid
+        result = self._retry(0)
+        self.assertEqual(result["previous_state"], "blocked")
+        git(self.repo, "fetch", "origin", "refs/heads/operator-control")
+        git(self.repo, "merge", "--ff-only", "FETCH_HEAD")
+        self.rid = result["new_request_id"]
+        _, self.request = self._published_request(self.rid)
+        self._control_record("receipts", self._retry_receipt())
+        next_id = self._retry(0)["new_request_id"]
+        self.assertNotIn(next_id, {parent, self.rid})
+        _, body = self._published_request(next_id)
+        self.assertIn(self.rid, body["continuation"]["acknowledged_receipts"])
+
+    def test_retry_refuses_ambiguous_replay(self):
+        self._cancel_fixture()
+        receipt = self._retry_receipt()
+        legacy = {k: v for k, v in receipt.items() if k != "request_fingerprint"}
+        before = cli.parse_utc(receipt["started_at_utc"]) - cli.timedelta(seconds=1)
+        for invalid in (dict(receipt, state="blocked_ambiguous_replay"), dict(receipt, state="cancelled"),
+                        dict(receipt, state="succeeded"), dict(receipt, request_id="unrelated-1234"),
+                        dict(receipt, request_fingerprint="a" * 64), legacy,
+                        dict(receipt, started_at_utc=before.isoformat()),
+                        dict(receipt, finished_at_utc=before.isoformat()),
+                        dict(receipt, finished_at_utc=cli.parse_utc(receipt["finished_at_utc"]).replace(tzinfo=None).isoformat())):
+            with self.subTest(state=invalid["state"]):
+                self._control_record("receipts", invalid)
+                self._retry(1)
+                self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                                 git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_retry_respects_valid_and_unresolved_stop_markers(self):
+        self._cancel_fixture()
+        self._control_record("receipts", self._retry_receipt())
+        marker = dict(schema_version=1, request_id=self.rid, request_fingerprint=request_fingerprint(self.request),
+                      state="cancelled_before_execution", reason="synthetic-private-reason",
+                      cancelled_at_utc=self.request["issued_at_utc"])
+        for row in (marker, dict(marker, request_fingerprint="b" * 64)):
+            self._control_record("cancellations", row)
+            self._retry(1)
+            self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                             git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_retry_cannot_clone_a_one_request_read_fixture(self):
+        self._cancel_fixture()
+        self.request = cli.read_canary.request(self.rid, self.request["issued_at_utc"])
+        self._control_record("requests", self.request)
+        self._control_record("receipts", self._retry_receipt())
+        self._retry(1)
+        self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                         git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_legacy_retry_detected_before_a_second_child_is_published(self):
+        self._cancel_fixture()
+        self._control_record("receipts", self._retry_receipt())
+        original, self.rid = self.rid, "retry-0123456789abcdef"
+        previous = dict(self.request, request_id=self.rid, continuation=dict(
+            acknowledged_receipts=[original], goal_state="in_progress"))
+        self._control_record("requests", previous)
+        self.rid = original
+        self._retry(1)
+        self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                         git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_retry_preserves_objective_and_drops_prior_ci_wait(self):
+        self._cancel_fixture()
+        self.request["continuation"] = dict(goal_id="goal-test", goal_state="waiting_for_ci",
+                                            summary="Check the result", ci=dict(
+                                                repository="example/source", head_sha="a" * 40,
+                                                run_id=3, run_attempt=1))
+        self._control_record("requests", self.request)
+        terminal = self._retry_receipt()
+        self._control_record("receipts", terminal)
+        _, child = self._published_request(self._retry(0)["new_request_id"])
+        self.assertEqual(child["retry_of"]["receipt_sha256"], request_fingerprint(terminal))
+        self.assertEqual(child["continuation"]["summary"], "Check the result")
+        self.assertNotIn("ci", child["continuation"])
+        self.assertEqual(cli.validate_request(child, max_ttl_seconds=3600)["request_id"], child["request_id"])
+
+    def test_retry_cannot_revive_a_paused_goal_hidden_by_an_unrelated_request(self):
+        self._cancel_fixture()
+        self.request["continuation"] = dict(goal_id="goal-original", goal_state="in_progress")
+        self._control_record("requests", self.request)
+        self._control_record("receipts", self._retry_receipt())
+        original = self.rid
+        for rid, goal, state in (("pause-old-goal", "goal-original", "paused"),
+                                 ("other-request", "goal-other", "in_progress")):
+            self.rid = rid
+            row = cli._verification_request(rid, cli.datetime.now(cli.timezone.utc))
+            row["continuation"] = dict(goal_id=goal, goal_state=state)
+            self._control_record("requests", row)
+        self.rid = original
+        self._retry(1)
+        self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                         git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_status_lookup_of_an_existing_retry_survives_a_later_stop_without_publication(self):
+        self._cancel_fixture()
+        self.request["continuation"] = dict(goal_id="goal-original", goal_state="in_progress")
+        self._control_record("requests", self.request)
+        self._control_record("receipts", self._retry_receipt())
+        child = self._retry(0)["new_request_id"]
+        git(self.repo, "fetch", "origin", "refs/heads/operator-control")
+        git(self.repo, "merge", "--ff-only", "FETCH_HEAD")
+        original, self.rid = self.rid, "new-stop-marker"
+        stop = cli._verification_request(self.rid, cli.datetime.now(cli.timezone.utc))
+        stop["continuation"] = dict(goal_id="goal-original", goal_state="paused")
+        self._control_record("requests", stop)
+        self.rid = original
+        result = self._retry(0)
+        self.assertTrue(result["already_requested"])
+        self.assertEqual(result["new_request_id"], child)
+        self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                         git(self.repo, "rev-parse", "HEAD").stdout)
 
     def test_chats_cleanup_is_dry_run_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

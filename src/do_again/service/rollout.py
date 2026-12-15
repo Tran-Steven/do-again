@@ -82,36 +82,31 @@ def _request_state(layout: RuntimeLayout) -> dict[str, Any]:
 
 
 def _process_rows() -> list[dict[str, Any]]:
-    if os.name == "nt":
+    windows = os.name == "nt"
+    if windows:
         powershell = shutil.which("powershell.exe") or shutil.which("powershell")
         if not powershell:
-            return []
+            raise ServiceError("process inventory unavailable")
         proc = subprocess.run(
             [powershell, "-NoProfile", "-NonInteractive", "-Command",
              "Get-CimInstance Win32_Process | ForEach-Object { "
              "'{0}|{1}|{2}' -f $_.ProcessId,$_.ParentProcessId,$_.CommandLine }"],
             text=True, capture_output=True, check=False, timeout=15,
         )
-        rows = []
-        for line in proc.stdout.splitlines():
-            parts = line.split("|", 2)
-            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-                rows.append({"pid": int(parts[0]), "ppid": int(parts[1]), "command": parts[2]})
-        return rows
-    proc = subprocess.run(
-        ["ps", "-axo", "pid=,ppid=,state=,command="],
-        text=True, capture_output=True, check=False, timeout=15,
-    )
+    else:
+        proc = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,state=,command="],
+            text=True, capture_output=True, check=False, timeout=15,
+        )
+    if proc.returncode or not proc.stdout.strip():
+        raise ServiceError("process inventory unavailable")
     rows = []
     for line in proc.stdout.splitlines():
-        parts = line.strip().split(None, 3)
-        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
-            rows.append({
-                "pid": int(parts[0]),
-                "ppid": int(parts[1]),
-                "state": parts[2],
-                "command": parts[3],
-            })
+        parts = line.split("|", 2) if windows else line.strip().split(None, 3)
+        if len(parts) != (3 if windows else 4) or not parts[0].isdigit() or not parts[1].isdigit():
+            raise ServiceError("incomplete process inventory")
+        rows.append({"pid": int(parts[0]), "ppid": int(parts[1]),
+                     "state": "" if windows else parts[2], "command": parts[-1]})
     return rows
 
 
@@ -193,7 +188,12 @@ def assess_upgrade(repo: Path, *, process_rows: list[dict[str, Any]] | None = No
     outbox = layout.state_dir / "browser_outbox"
     pending_outbox = sorted(p.stem for p in outbox.glob("*.json")) if outbox.is_dir() else []
     browser = _json(layout.state_dir / "browser_status.json")
-    rows = process_rows if process_rows is not None else _process_rows()
+    blockers = []
+    try:
+        rows = process_rows if process_rows is not None else _process_rows()
+    except (OSError, ServiceError, subprocess.SubprocessError, ValueError):
+        rows = []
+        blockers.append({"kind": "process_inventory_unavailable"})
     descendants = _descendants(status.get("pid"), rows)
     # A zombie has already exited and cannot be executing user work. macOS can
     # briefly retain reaped Git children as "(git)" between quiescence checks;
@@ -207,7 +207,6 @@ def assess_upgrade(repo: Path, *, process_rows: list[dict[str, Any]] | None = No
     shared_browser_pids = _shared_browser_child_pids(rows, repo=repo)
     ignored_browser_children = [row for row in descendants if row["pid"] in shared_browser_pids]
     descendants = [row for row in descendants if row["pid"] not in shared_browser_pids]
-    blockers: list[dict[str, Any]] = []
 
     if not status.get("installed"):
         blockers.append({"kind": "service_not_installed", "detail": "install the project service before staged upgrade"})
@@ -221,7 +220,7 @@ def assess_upgrade(repo: Path, *, process_rows: list[dict[str, Any]] | None = No
         blockers.append({
             "kind": "executor_children",
             "processes": [
-                {"pid": row["pid"], "ppid": row["ppid"], "command": str(row["command"])[:240]}
+                {"pid": row["pid"], "ppid": row["ppid"]}
                 for row in descendants
             ],
         })

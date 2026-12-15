@@ -7,6 +7,7 @@ idempotent claims/receipts using the existing Agent journal.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,101 @@ import re
 import stat
 
 from ..core.agent import Agent
-from ..core.schema import OperatorError, atomic_json, request_fingerprint
-from .isolated_cycle import IMAGE_RE, run_isolated_cycle
+from ..core.schema import OperatorError, atomic_json, request_fingerprint, unique_object
+from .isolated_cycle import FIXED_TEST_SUITES, IMAGE_RE, TEST_COMMANDS, run_isolated_cycle
+
+
+def _journal(path: Path, label: str) -> dict:
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise OperatorError(f"unsafe {label}")
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise OperatorError(f"oversized {label}")
+        value = json.loads(raw, object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise OperatorError(f"unreadable {label}") from exc
+    if not isinstance(value, dict):
+        raise OperatorError(f"invalid {label}")
+    return value
+
+
+def _valid_report(report, command) -> bool:
+    metrics = {"passed", "skipped", "expected_failures", "elapsed_ms", "output_bytes"}
+    if (not isinstance(report, dict) or set(report) != metrics | {"suite", "output_sha256"}
+            or not all(type(report[k]) is int and report[k] >= 0 for k in metrics)
+            or not report["passed"] or not 0 < report["output_bytes"] <= 1_048_576
+            or not isinstance(report["output_sha256"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", report["output_sha256"])
+            or not isinstance(command, list) or not all(isinstance(item, str) for item in command)
+            or tuple(command) not in TEST_COMMANDS):
+        return False
+    expected = next((key for key, cmd in FIXED_TEST_SUITES.items() if tuple(command) == cmd), "python")
+    return report["suite"] == expected
+
+
+def _verified_patch(agent, receipt, manifest):
+    result = receipt.get("result")
+    execution = result.get("result") if isinstance(result, dict) else None
+    patch = execution.get("isolated_patch") if isinstance(execution, dict) else None
+    if (not isinstance(patch, dict) or not isinstance(manifest, dict)
+            or result.get("operation") != "isolated_patch"
+            or result.get("request_fingerprint") != receipt["request_fingerprint"]
+            or patch.get("manifest_sha256") != request_fingerprint(manifest)
+            or type(execution.get("returncode")) is not int or execution["returncode"] != 0
+            or patch.get("state") != "verified_isolated_patch"
+            or patch.get("tested_offline") is not True or patch.get("automatic_merge") is not False
+            or patch.get("production_deployed") is not False
+            or not manifest.get("expected_head") or patch.get("source_head") != manifest["expected_head"]
+            or patch.get("image_sha256") != agent.executor.image.rsplit(":", 1)[-1]
+            or not _valid_report(patch.get("test_report"), manifest.get("test_command"))):
+        raise OperatorError("success receipt lacks required isolated test attestation")
+    changes = manifest.get("changes")
+    if (not isinstance(changes, list) or not 1 <= len(changes) <= 10
+            or not all(isinstance(item, dict) and isinstance(item.get("path"), str) for item in changes)
+            or patch.get("files") != sorted(item["path"] for item in changes)):
+        raise OperatorError("tested files differ from the authorized changes")
+    name = patch.get("patch_file")
+    digest = patch.get("patch_sha256")
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-f0-9]{24}[.]patch", name)
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        raise OperatorError("success receipt references an invalid patch identity")
+    path = agent.state_dir / "isolated-patches" / name
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise OperatorError("tested isolated patch is not available locally")
+    with path.open("rb") as stream:
+        data = stream.read(800_001)
+    if (not 0 < len(data) <= 800000 or hashlib.sha256(data).hexdigest() != digest
+            or name != digest[:24] + ".patch"):
+        raise OperatorError("tested isolated patch digest mismatch")
+    local = _journal(path.with_suffix(".receipt.json"), "local isolated patch receipt")
+    if request_fingerprint(local) != request_fingerprint(patch):
+        raise OperatorError("isolated Git receipt differs from the local offline test result")
+
+
+def _load_verified_receipt(agent, request_id: str, *, refresh: bool = True) -> dict | None:
+    if not isinstance(request_id, str) or not re.fullmatch(r"isolated-[a-f0-9]{24}", request_id):
+        raise OperatorError("invalid isolated receipt identity")
+    if refresh:
+        agent.sync()
+    request_file = agent.requests_dir / (request_id + ".json")
+    request = agent._isolated_record(request_file)
+    if request.get("request_id") != request_id or request.get("operation") != "isolated_patch":
+        raise OperatorError("control-branch request identity does not match")
+    receipt = agent.receipt_payload(request_id)
+    if receipt is None:
+        return None
+    if (not isinstance(receipt, dict) or receipt.get("request_id") != request_id
+            or receipt.get("operation") != "isolated_patch"
+            or receipt.get("request_fingerprint") != request_fingerprint(request)
+            or receipt.get("state") not in ("succeeded", "failed", "blocked", "blocked_ambiguous_replay",
+                                            "cancelled", "error")):
+        raise OperatorError("Git receipt does not match the original isolated request")
+    if receipt["state"] == "succeeded":
+        args = request.get("args")
+        _verified_patch(agent, receipt, args.get("manifest") if isinstance(args, dict) else None)
+    return receipt
 
 
 class IsolatedPatchExecutor:

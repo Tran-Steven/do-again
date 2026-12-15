@@ -8,7 +8,9 @@ from unittest.mock import Mock, patch
 
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain
+from receipt_fixture import isolated_sender, offline_pass, planning_turn
 from do_again.core.schema import OperatorError, request_fingerprint
+from do_again.service.isolated_planner import _execution_context
 from do_again.service.isolated_receipts import report_isolated_receipt
 
 
@@ -32,12 +34,15 @@ class ReceiptDeliveryTests(unittest.TestCase):
         self.patch_bytes = b"synthetic validated patch"
         patchdir = self.state / "isolated-patches"
         patchdir.mkdir()
-        (patchdir / ("c" * 24 + ".patch")).write_bytes(self.patch_bytes)
+        patch_name = hashlib.sha256(self.patch_bytes).hexdigest()[:24] + ".patch"
+        (patchdir / patch_name).write_bytes(self.patch_bytes)
+        command = ["python", "-m", "unittest", "discover"]
         self.request = {
             "schema_version": 1,
             "request_id": self.rid,
             "operation": "isolated_patch",
-            "args": {"manifest": {"expected_head": self.head}},
+            "args": {"manifest": {"expected_head": self.head, "test_command": command,
+                                  "changes": [{"path": "app.py", "before_sha256": "9" * 64, "content": "x = 2"}]}},
             "expected": {},
             "limits": {"timeout_seconds": 300},
         }
@@ -48,12 +53,14 @@ class ReceiptDeliveryTests(unittest.TestCase):
             "operation": "isolated_patch",
             "state": "succeeded",
             "result": {
+                "operation": "isolated_patch", "request_fingerprint": request_fingerprint(self.request),
                 "result": {
                     "returncode": 0,
                     "isolated_patch": {
                         "state": "verified_isolated_patch",
+                        "manifest_sha256": request_fingerprint(self.request["args"]["manifest"]),
                         "source_head": self.head,
-                        "patch_file": "c" * 24 + ".patch",
+                        "patch_file": patch_name, "test_report": offline_pass(None, None, command), "image_sha256": "d" * 64,
                         "patch_sha256": hashlib.sha256(self.patch_bytes).hexdigest(),
                         "files": ["app.py"],
                         "tested_offline": True,
@@ -63,15 +70,22 @@ class ReceiptDeliveryTests(unittest.TestCase):
                 },
             },
         }
+        (patchdir / patch_name).with_suffix(".receipt.json").write_text(
+            json.dumps(self.receipt["result"]["result"]["isolated_patch"]))
         intents = self.state / "planning-intents"
         intents.mkdir()
         (intents / (self.rid + ".json")).write_text(json.dumps({
-            "state": "published",
+            **planning_turn(self.chat), "state": "published", "published_at_utc": "2026-01-01T00:00:02Z",
+            "execution_context_sha256": _execution_context(
+                self.control, "isolated-control", "python@sha256:" + "d" * 64, self.repo),
+            "request_fingerprint": request_fingerprint(self.request),
             "request_id": self.rid,
             "conversation_id": runtime._chat_id(self.chat),
             "source_head": self.head,
         }))
         self.agent = Mock()
+        self.agent._isolated_record.side_effect = lambda path: json.loads(path.read_text())
+        self.agent.executor.image = "python@sha256:" + "d" * 64
         self.agent.state_dir = self.state
         self.agent.requests_dir = self.requests
         self.agent.receipt_payload.return_value = self.receipt
@@ -106,7 +120,7 @@ class ReceiptDeliveryTests(unittest.TestCase):
             "do_again.browser.runtime.wait_for_authenticated",
             return_value=(self.target, {})))
         send = stack.enter_context(patch(
-            "do_again.browser.runtime.send_message", side_effect=sender))
+            "do_again.browser.runtime.send_message", side_effect=isolated_sender(sender)))
         return send, tab
 
     def test_sends_exact_success_receipt_once_and_saves_ack(self):
@@ -117,12 +131,13 @@ class ReceiptDeliveryTests(unittest.TestCase):
             self.assertEqual(payload["patch_sha256"], self.receipt[
                 "result"]["result"]["isolated_patch"]["patch_sha256"])
             self.assertTrue(payload["tested_offline"])
+            self.assertEqual(payload["test_report"]["passed"], 1)
             self.assertFalse(payload["automatic_merge"])
             before_dispatch()
             return {
                 "chat_url": self.chat,
                 "response": json.dumps({
-                    "request_id": self.rid, "acknowledged": True,
+                    "request_id": self.rid, "receipt_sha256": payload["receipt_sha256"], "acknowledged": True,
                 }),
             }
         send, tab = self.mocks(answer)
@@ -160,6 +175,44 @@ class ReceiptDeliveryTests(unittest.TestCase):
             report_isolated_receipt(**self.task)
         send.assert_not_called()
 
+    def test_confirmed_pre_dispatch_limit_and_unchanged_receipt_required(self):
+        from do_again.browser.errors import BrowserError
+        send, _ = self.mocks(BrowserError("not ready"))
+        with self.assertRaises(BrowserError):
+            report_isolated_receipt(**self.task)
+        self.receipt["extra"] = "different"
+        with self.assertRaisesRegex(OperatorError, "changed"):
+            report_isolated_receipt(**self.task)
+        send.assert_called_once()
+        del self.receipt["extra"]
+        for _ in range(2):
+            with self.assertRaises(BrowserError):
+                report_isolated_receipt(**self.task)
+        with self.assertRaisesRegex(OperatorError, "exhausted"):
+            report_isolated_receipt(**self.task)
+        self.assertEqual(send.call_count, 3)
+
+    def test_legacy_plan_or_changed_execution_context_cannot_send(self):
+        send, tab = self.mocks(Mock())
+        with self.assertRaisesRegex(OperatorError, "execution binding"):
+            report_isolated_receipt(**dict(self.task, image="python@sha256:" + "e" * 64))
+        intent = self.state / "planning-intents" / (self.rid + ".json")
+        planned = json.loads(intent.read_text())
+        del planned["request_fingerprint"]
+        intent.write_text(json.dumps(planned))
+        with self.assertRaisesRegex(OperatorError, "execution binding"):
+            report_isolated_receipt(**self.task)
+        send.assert_not_called()
+        tab.assert_not_called()
+
+    def test_missing_hook_uncertainty_stays_blocked(self):
+        send, _ = self.mocks(BrowserSubmissionUncertain("lost browser"))
+        with self.assertRaises(BrowserSubmissionUncertain):
+            report_isolated_receipt(**self.task)
+        with self.assertRaisesRegex(OperatorError, "uncertain"):
+            report_isolated_receipt(**self.task)
+        send.assert_called_once()
+
     def test_uncertain_send_cannot_be_replayed(self):
         def uncertain(target, message, *, before_dispatch, **kwargs):
             before_dispatch()
@@ -181,6 +234,44 @@ class ReceiptDeliveryTests(unittest.TestCase):
             report_isolated_receipt(**self.task)
         send.assert_not_called()
 
+    def test_success_requires_local_image_file_and_positive_report_evidence(self):
+        send, tab = self.mocks(Mock())
+        result = self.receipt["result"]["result"]["isolated_patch"]
+        report = result["test_report"]
+        for key, value in (("test_report", dict(report, passed=0)), ("test_report", dict(report, passed=True)),
+                           ("test_report", dict(report, passed=4)), ("test_report", dict(report, extra="raw")),
+                           ("test_report", dict(report, suite="bun")), ("image_sha256", "a"*64),
+                           ("files", ["private.md"])):
+            with self.subTest(key=key, value=value), patch.dict(result, {key: value}):
+                with self.assertRaises(OperatorError):
+                    report_isolated_receipt(**self.task)
+        send.assert_not_called()
+        tab.assert_not_called()
+
+    def test_a_different_replacement_cannot_borrow_the_same_files_local_result(self):
+        from do_again.service.isolated_worker import _load_verified_receipt
+        self.request["args"]["manifest"]["changes"][0]["content"] = "x = 3"
+        (self.requests / (self.rid + ".json")).write_text(json.dumps(self.request))
+        fingerprint = request_fingerprint(self.request)
+        self.receipt["request_fingerprint"] = fingerprint
+        self.receipt["result"]["request_fingerprint"] = fingerprint
+        with self.assertRaisesRegex(OperatorError, "attestation"):
+            _load_verified_receipt(self.agent, self.rid)
+
+    def test_ambiguous_receipt_ack_cannot_clear_reserved_turn(self):
+        def ambiguous(target, message, *, before_dispatch, **kwargs):
+            before_dispatch()
+            prompt = json.loads(message)
+            ack = json.dumps({"request_id": self.rid, "receipt_sha256": prompt["receipt_sha256"]})
+            return {"chat_url": self.chat, "response": ack[:-1] + ',"acknowledged":false,"acknowledged":true}'}
+
+        send, _ = self.mocks(ambiguous)
+        with self.assertRaisesRegex(OperatorError, "JSON"):
+            report_isolated_receipt(**self.task)
+        with self.assertRaisesRegex(OperatorError, "uncertain"):
+            report_isolated_receipt(**self.task)
+        send.assert_called_once()
+
     def test_non_success_receipt_is_reported_as_failure(self):
         self.receipt["state"] = "blocked"
         self.receipt["error"] = "source changed"
@@ -188,11 +279,13 @@ class ReceiptDeliveryTests(unittest.TestCase):
             payload = json.loads(message)
             self.assertEqual(payload["receipt_state"], "blocked")
             self.assertFalse(payload["tested_offline"])
+            self.assertNotIn(self.receipt["error"], message)
+            self.assertNotIn("error", payload)
             before_dispatch()
             return {
                 "chat_url": self.chat,
                 "response": json.dumps({
-                    "request_id": self.rid, "acknowledged": True,
+                    "request_id": self.rid, "receipt_sha256": payload["receipt_sha256"], "acknowledged": True,
                 }),
             }
         self.mocks(answer)
