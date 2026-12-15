@@ -166,13 +166,15 @@ def reopen(root, port, destination, *, project, revision, guard, failed_target_i
         return runtime.cdp.create_target(port, destination, background=True)
 
 
-def check_predecessor(root: Path, target, destination: str):
+def check_predecessor(root: Path, target, destination: str, *, required_route=None):
     """Refuse navigation while a review, delivery, response or draft still owns the tab."""
     if root.exists() or root.is_symlink():
         _private_root(root, observe_only=True)
         if any(_record(root / name) is not None for name in ("pending.json", "review.owner")):
             raise BrowserSubmissionUncertain("preserve the original turn before changing conversations")
-    runtime._check_predecessor(target, destination)
+    state = runtime._check_predecessor(target, destination)
+    if required_route is not None:
+        runtime.observe_route(state, required_route)
 
 
 def _claim(value):
@@ -244,6 +246,8 @@ def _deliver(root, target, prompt, request, guard, observe_only, fence, predeces
             return bool(saved and saved.get("request") == request and saved.get("dispatch") == proof
                         and _record(receipt) is None and _record(claim) == _claim(saved))
 
+        if fence is not None and hasattr(fence, "check_capacity"):
+            fence.check_capacity()
         result = runtime.send_message(target, prompt, expected_chat_url=request["destination"],
                                       required_route=request["route"], wait_for_response=False,
                                       verify_reservation=True, before_dispatch=reserve, before_press=authorized,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import tempfile
 import time
 import threading
@@ -153,6 +154,51 @@ class EmbeddedAdmissionTests(unittest.TestCase):
             with self.assertRaises(OperatorError):
                 admission.check_assignment(self.grant, self.project["key"], dict(status, **fields))
 
+    def test_policy_preflight_is_inactive_and_requires_both_exact_committed_inputs(self):
+        repo = self.broker.project.repo
+        repo.mkdir()
+        role = repo / "do-again.toml"
+        route = repo / "do-again-chat-route.json"
+        role.write_text("[do_again]\nbrowser = false\nembedded_chat = true\n")
+        route.write_text(json.dumps(self.grant["route"]))
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.email=dev@local.invalid", "-c", "user.name=test",
+                                            *args], cwd=repo, timeout=10).decode().strip()
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "test")
+        grant = dict(self.grant, authority=dict(repo_head=git("rev-parse", "HEAD"), repo_branch=None))
+        home = self.root / "home"
+        with patch.object(Path, "home", return_value=home), patch.dict(
+                os.environ, DO_AGAIN_HOME=str(home / ".do_again")), patch.object(
+                admission, "broker_request", side_effect=AssertionError("contacted broker")):
+            row = admission.preflight_embedded(repo, grant)
+            self.assertFalse(row["active"])
+            self.assertEqual(row["native_admission"], "unchecked")
+            self.assertEqual(row["proposal_sha256"], request_fingerprint(grant))
+            for path in (role, route):
+                original = path.read_bytes()
+                path.write_bytes(original+b"\n")
+                with self.assertRaises(OperatorError):
+                    admission.preflight_embedded(repo, grant)
+                path.write_bytes(original)
+            git("rm", "-q", role.name)
+            git("commit", "-qm", "remove")
+            role.write_text("[do_again]\nbrowser = false\nembedded_chat = true\n")
+            with self.assertRaises(OperatorError):
+                admission.preflight_embedded(repo, grant)
+            self.assertFalse(home.exists())
+
+    def test_embedded_and_general_permissions_cannot_share_a_registration(self):
+        for changes in (dict(github_repository="test/repo"), dict(uid=432, gid=432), dict(fixture=True)):
+            with self.assertRaises(OperatorError):
+                server.ProjectBroker(self.config, dict(self.project, **changes))
+        left, right = socket.socketpair()
+        with left, right:
+            right.sendall(b'{"operation":"status","operation":"reserve_chat"}\n')
+            with self.assertRaises(OperatorError):
+                server.receive_packet(left)
+
     def test_old_assignment_cannot_be_reactivated_after_pause(self):
         self.broker.operator_intent("active")
         self.broker.operator_intent("paused")
@@ -167,6 +213,7 @@ class EmbeddedAdmissionTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.broker.chat_permit(self.packet, 501, left)
         self.broker = server.ProjectBroker(self.config, self.project)
+        self.assertEqual(self.broker.dispatch(dict(operation="status"), 501)["chat_remaining"], 1)
         for fields in ({}, dict(evidence="7"*64), dict(turn="7"*64, extra=True)):
             with self.assertRaises(OperatorError):
                 self.broker.chat_permit(dict(self.packet, **fields), 501, None)
@@ -176,6 +223,11 @@ class EmbeddedAdmissionTests(unittest.TestCase):
             self.broker.chat_permit(dict(self.packet, turn="7"*64), 501, left)
         with self.assertRaises(OperatorError):
             self.broker.chat_permit(dict(self.packet, turn="8"*64), 501, None)
+        status = self.broker.dispatch(dict(operation="status"), 501)
+        self.assertEqual(status["chat_remaining"], 0)
+        admission.check_assignment(self.grant, self.project["key"], status)
+        with patch.object(admission, "broker_request", return_value=status), self.assertRaises(OperatorError):
+            admission.DeliveryFence(self.broker.project.repo, self.packet["assignment"]).check_capacity()
 
     def test_pause_serializes_with_the_short_lived_delivery_connection(self):
         self.broker.operator_intent("active")

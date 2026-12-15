@@ -254,6 +254,18 @@ class ExecutionLedger:
             db.execute('CREATE TABLE IF NOT EXISTS capability_intent (project TEXT, request TEXT, '
                        'payload TEXT NOT NULL, PRIMARY KEY(project,request))')
 
+            db.execute("CREATE TABLE IF NOT EXISTS chat_permit(project TEXT NOT NULL, assignment TEXT NOT NULL, "
+                       "turn TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(project,turn))")
+
+    @staticmethod
+    def _spent(db, project, assignment):
+        return db.execute("SELECT count(*) FROM chat_permit WHERE project=? AND assignment=?",
+                          (project, assignment)).fetchone()[0]
+
+    def chat_remaining(self, project, assignment, limit):
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            return limit - self._spent(db, project, assignment)
+
     def intent(self, project: str, request: str) -> dict[str, Any] | None:
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute('SELECT payload FROM capability_intent WHERE project=? AND request=?',
@@ -264,10 +276,7 @@ class ExecutionLedger:
         """Consume one permission, independently of whether the external gesture is later confirmed."""
         with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("CREATE TABLE IF NOT EXISTS chat_permit(project TEXT NOT NULL, assignment TEXT NOT NULL, "
-                       "turn TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(project,turn))")
-            used = db.execute("SELECT count(*) FROM chat_permit WHERE project=? AND assignment=?",
-                              (project, assignment)).fetchone()[0]
+            used = self._spent(db, project, assignment)
             if used >= limit or db.execute("SELECT 1 FROM execution WHERE project=? AND state='started'",
                                            (project,)).fetchone():
                 raise ExecutionBlocked("delivery allowance exhausted or project unresolved")
@@ -331,7 +340,10 @@ def receive_packet(connection: socket.socket) -> dict[str, Any]:
     head, tail = bytes(data).split(b'\n', 1)
     if tail:
         raise ExecutionBlocked('one request per authenticated connection')
-    packet = json.loads(head)
+    try:
+        packet = json.loads(head, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
+        raise ExecutionBlocked("ambiguous or malformed broker request") from exc
     if not isinstance(packet, dict):
         raise ExecutionBlocked('broker request must be an object')
     return packet

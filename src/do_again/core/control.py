@@ -214,6 +214,10 @@ def project_settings(repo: Path) -> dict:
             raw = read_record_bytes(path)
     except OSError as exc:
         raise OperatorError("unreadable Do Again config") from exc
+    return parse_project_settings(raw)
+
+
+def parse_project_settings(raw: bytes) -> dict:
     try:
         settings = tomllib.loads(raw.decode("utf-8")).get("do_again", {})
     except (ValueError, RecursionError) as exc:

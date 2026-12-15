@@ -44,17 +44,15 @@ def reject_legacy_runtime(repo: Path) -> None:
     require_active(repo)
     raise OperatorError('legacy runtime preparation is disabled; use guarded immutable deployment')
 
-def check_assignment(grant, project, status):
-    """Validate the separately approved, time-limited role against the native project."""
+def _check_role(grant, project):
     from ..browser.dispatch import verified_chat_route
-    check_active_status(status, embedded=True)
     keys = {"version", "project", "source_sha", "controller_sha256", "uid", "goal_revision", "epoch",
             "authority", "route", "not_before", "expires", "limit", "conversation_sha256", "session_sha256"}
     if (not isinstance(grant, dict) or set(grant) != keys
             or any(type(grant[k]) is not int for k in ("version", "uid", "epoch", "not_before", "expires", "limit"))
             or grant["version"] != 1 or grant["project"] != project or grant["epoch"] <= 0
             or not 400 <= grant["uid"] < 500 or not 0 < grant["limit"] <= 64
-            or not grant["not_before"] <= time.time() < grant["expires"] <= grant["not_before"] + 36000
+            or not 0 < grant["not_before"] < grant["expires"] <= grant["not_before"] + 36000
             or not isinstance(grant["goal_revision"], str) or not grant["goal_revision"].strip()
             or not isinstance(grant["source_sha"], str) or not re.fullmatch("[a-f0-9]{40}", grant["source_sha"])
             or any(not isinstance(grant[k], str) or not re.fullmatch("[a-f0-9]{64}", grant[k])
@@ -64,23 +62,35 @@ def check_assignment(grant, project, status):
             or not re.fullmatch("[a-f0-9]{40}", grant["authority"]["repo_head"])
             or not (grant["authority"]["repo_branch"] is None or isinstance(grant["authority"]["repo_branch"], str)
                     and 0 < len(grant["authority"]["repo_branch"]) <= 255)
+            or not verified_chat_route(dict(required_route=grant["route"], observed_route=grant["route"]), grant["route"])):
+        raise OperatorError("invalid delivery role")
+
+
+def check_assignment(grant, project, status):
+    """Validate the separately approved, time-limited role against the native project."""
+    _check_role(grant, project)
+    check_active_status(status, embedded=True)
+    if (not grant["not_before"] <= time.time() < grant["expires"]
             or any(type(status.get(k)) is not type(grant[k]) or status[k] != grant[k]
                    for k in ("source_sha", "uid", "goal_revision", "epoch", "authority"))
             or status.get("worktree") != str(EXECUTION_ROOT / project / "worktree")
             or status.get("unresolved_executions") != []
             or status.get("enforcement_blocker") is not None
             or status.get("chat_assignment") != request_fingerprint(grant)
-            or not verified_chat_route(dict(required_route=grant["route"], observed_route=grant["route"]), grant["route"])):
+            or type(status.get("chat_remaining")) is not int or not 0 <= status["chat_remaining"] <= grant["limit"]):
         raise OperatorError("embedded assignment and active authority differ")
 
 
-def require_embedded(repo: Path, grant: dict) -> tuple:
-    """Only a dedicated project with no concurrent general-purpose operator can deliver."""
-    from ..browser.dispatch import project_route
-    from ..core.control import control_stat, project_settings
+def preflight_embedded(repo: Path, grant: dict) -> dict:
+    """Offline policy comparison only. No account lookup, native grant, browser or project creation."""
+    from ..browser.dispatch import embedded_profile
+    from ..browser.errors import BrowserError
+    from ..core.control import control_stat
     from ..service.runtime import _service_identity
-    if sys.platform != "darwin":
-        raise OperatorError("native delivery admission is unavailable")
+    if not repo.is_absolute() or repo.resolve(strict=True) != repo:
+        raise OperatorError("canonical project path required")
+    project = project_identity(repo)
+    _check_role(grant, project)
     home = Path.home() / ".do_again"
     layout = _service_identity(repo)
     resources = (layout.root, home / "browser/leases" / (layout.key + ".json"),
@@ -88,12 +98,42 @@ def require_embedded(repo: Path, grant: dict) -> tuple:
     if (layout.root.parents[1] != home.resolve() or home.is_symlink()
             or any(control_stat(home, path) is not None for path in resources)):
         raise OperatorError("reconcile the prior project and browser records before handoff")
-    settings = project_settings(repo)
+    try:
+        route, inputs = embedded_profile(repo, grant["authority"]["repo_head"])
+    except (BrowserError, OSError, ValueError, RecursionError) as exc:
+        raise OperatorError("unverified embedded policy") from exc
+    if route != grant["route"]:
+        raise OperatorError("delivery route differs from the project")
+    return dict(proposal_sha256=request_fingerprint(grant), project=project, profile=inputs,
+                native_admission="unchecked", active=False)
+
+
+def require_embedded(repo: Path, grant: dict, *, through=None) -> tuple:
+    """Only a dedicated project with no concurrent general-purpose operator can deliver."""
+    if sys.platform != "darwin":
+        raise OperatorError("native delivery admission is unavailable")
+    proposal = preflight_embedded(repo, grant)
     status = broker_request(repo, {"operation": "status"}, timeout=3)
-    check_assignment(grant, project_identity(repo), status)
-    if settings["browser"] or settings.get("embedded_chat") is not True or project_route(repo) != grant["route"]:
-        raise OperatorError("project is not configured for this embedded route")
-    return grant["route"], grant["goal_revision"], grant["epoch"], request_fingerprint(grant)
+    check_assignment(grant, proposal["project"], status)
+    if through is not None and (not status["chat_remaining"] or not time.time() < through < grant["expires"]):
+        raise OperatorError("insufficient remaining delivery permission for new work")
+    return grant["route"], grant["goal_revision"], grant["epoch"], proposal["proposal_sha256"]
+
+
+@dataclass(frozen=True)
+class DeliveryFence:
+    repo: Path
+    assignment: str
+
+    def check_capacity(self):
+        status = broker_request(self.repo, {"operation": "status"}, timeout=3)
+        check_active_status(status, embedded=True)
+        if (status["chat_assignment"] != self.assignment or type(status.get("chat_remaining")) is not int
+                or not 0 < status["chat_remaining"] <= 64):
+            raise OperatorError("delivery allowance is unavailable")
+
+    def __call__(self, request, proof):
+        return reserve_embedded(self.repo, self.assignment, request, proof)
 
 
 @dataclass(frozen=True)

@@ -82,8 +82,13 @@ class ProjectBroker:
         self.config = config
         if "chat_assignment" in project:
             self.chat_assignment = project["chat_assignment"]
-            if not isinstance(self.chat_assignment, dict):
-                raise ExecutionBlocked("invalid embedded assignment")
+            from .admission import _check_role
+            _check_role(self.chat_assignment, project["key"])
+            if (self.chat_assignment["uid"] != project["uid"]
+                    or self.chat_assignment["source_sha"] != config["source_sha"]
+                    or "github_repository" in project or "fixture" in project or "fixture" in config
+                    or config.get("dependency_artifacts", {}).get(project["key"])):
+                raise ExecutionBlocked("conflicting permissions for embedded delivery")
         self.project = project_from_dict(project)
         self.project.validate(config['operator_uid'])
         self.registry = AuthorityRegistry(Path(config['authority_path']), owner_uid=0)
@@ -97,8 +102,11 @@ class ProjectBroker:
             raise ExecutionBlocked('peer is not the trusted operator identity')
         if packet == {'operation': 'status'}:
             status = self.registry.status(self.project.repo)
-            scope = ({"chat_assignment": request_fingerprint(self.chat_assignment)}
-                     if self.chat_assignment is not None else {})
+            scope = {}
+            if self.chat_assignment is not None:
+                digest = request_fingerprint(self.chat_assignment)
+                scope.update(chat_assignment=digest, chat_remaining=self.ledger.chat_remaining(
+                    self.project.key, digest, self.chat_assignment["limit"]))
             return {**scope, 'operator_intent': status['intent'], 'epoch': status['epoch'],
                     'source_sha': self.config['source_sha'], 'uid': self.project.uid,
                     'worktree': str(self.project.worktree),

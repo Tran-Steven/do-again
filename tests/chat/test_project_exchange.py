@@ -339,6 +339,18 @@ class ProjectExchangeTests(unittest.TestCase):
             self.deliver()
         self.ui.enter.assert_not_called()
 
+    def test_exhausted_delivery_limit_does_not_leave_a_composer_draft(self):
+        from do_again.supervisor import admission
+        fence = admission.DeliveryFence(self.root.parent, "7"*64)
+        status = dict(operator_intent="active", enforcement_verified=True, production_ready=True,
+                      chat_assignment=fence.assignment, chat_remaining=0)
+        with patch.object(admission, "broker_request", return_value=status), self.assertRaises(OperatorError):
+            self.deliver(fence=fence)
+        self.ui.enter.assert_not_called()
+        self.ui.composer.assert_not_called()
+        self.assertEqual(self.ui.draft, "")
+        self.assertFalse((self.root / "pending.json").exists())
+
     def test_expired_native_fence_cannot_initiate_a_send_or_replay_after_restart(self):
         @contextmanager
         def fence(request, proof):
