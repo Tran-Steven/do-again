@@ -4,8 +4,7 @@ import unittest
 import os
 from unittest.mock import patch
 
-from do_again.platforms.detect import detect_platform
-from do_again.platforms.process import pid_alive
+from do_again.platforms import detect_platform, pid_alive
 
 
 class PlatformDetectionTests(unittest.TestCase):

@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from ..core.control import project_settings
 from ..core.schema import request_fingerprint
-from ..platforms.process import pid_alive
+from ..platforms import pid_alive
 from . import archive, cdp, handoff
 from .archive import archive_chat_via_ui as _archive_chat_via_ui
 from .handoff import CHATGPT_URL, transfer_view as _checkpoint_transfer_view

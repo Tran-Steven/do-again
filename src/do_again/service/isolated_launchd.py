@@ -9,7 +9,7 @@ import time
 from xml.parsers.expat import ExpatError
 
 from ..core.control import read_journal, read_record_bytes
-from ..platforms.macos import launchd_state, service_definition_path
+from ..platforms import launchd_state, macos_service_definition_path as service_definition_path
 from .runtime import ensure_packaged_runtime
 from ..core.schema import OperatorError, atomic_json, utc_now
 from .isolated_enrollment import (

@@ -12,7 +12,7 @@ from ..core.control import LEDGER_RECORD_BYTES, read_record, read_record_bytes, 
 from ..core.persistence import exclusive_guard
 from ..core.progress import receipt_status
 from ..core.schema import OperatorError, request_fingerprint
-from ..platforms.process import pid_alive
+from ..platforms import pid_alive
 from .runtime import RuntimeLayout, ServiceError, _legacy_disabled, find_repo, runtime_layout, service_status
 from .session_summary import delivery_snapshot
 

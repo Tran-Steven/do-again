@@ -32,7 +32,7 @@ from .browser import (
 )
 from .browser.errors import BrowserSubmissionUncertain
 from .browser.handoff import repository_marker
-from .platforms.detect import detect_platform
+from .platforms import detect_platform
 from .browser.runtime import use_background_fallback, _find_chatgpt_target
 from .commands.control import cancel_request, retry_request, verify_project
 from .commands.isolated import add_isolated_commands, run_isolated

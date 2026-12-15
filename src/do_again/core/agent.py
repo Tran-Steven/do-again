@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ..platforms.process import pid_alive
+from ..platforms import pid_alive
 from .broker_executor import BrokerExecutor, BrokerOutcomeUnknown, execution_policy, execution_state
 from .control import (
     CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head, control_git,

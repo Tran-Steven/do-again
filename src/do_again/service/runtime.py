@@ -21,11 +21,10 @@ from ..core.control import (
 )
 from ..core.schema import OperatorError
 from ..supervisor.admission import reject_legacy_runtime
-from ..platforms.detect import detect_platform
-from ..platforms.process import pid_alive
-from ..platforms.linux import service_definition_path as linux_service_definition_path
-from ..platforms.macos import launchd_state, service_definition_path as macos_service_definition_path
-from ..platforms.windows import service_name as windows_service_name
+from ..platforms import (
+    detect_platform, launchd_state, linux_service_definition_path, macos_service_definition_path,
+    pid_alive,
+)
 
 
 class ServiceError(RuntimeError):
@@ -423,20 +422,12 @@ def _linux_status(layout: RuntimeLayout, *, strict: bool = False) -> dict:
     return dict(result, pid=pid, running=active == "active" and pid is not None, stopped=stopped)
 
 
-def _windows_task(layout: RuntimeLayout) -> str:
-    return windows_service_name(layout.label)
-
-
-def _windows_launcher_path(layout: RuntimeLayout) -> Path:
-    return layout.root / "run-agent.cmd"
-
-
 def _schtasks(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return _run(["schtasks", *args], check=check)
 
 
 def _windows_task_exists(layout: RuntimeLayout) -> bool:
-    proc = _schtasks("/Query", "/TN", _windows_task(layout), check=False)
+    proc = _schtasks("/Query", "/TN", layout.label, check=False)
     if not proc.returncode:
         return True
     if proc.returncode == 1 and "cannot find the file specified" in (proc.stderr or proc.stdout).lower():
@@ -447,7 +438,7 @@ def _windows_task_exists(layout: RuntimeLayout) -> bool:
 def _windows_task_state(layout: RuntimeLayout) -> str:
     powershell = shutil.which("powershell.exe") or shutil.which("powershell")
     if powershell:
-        task = _windows_task(layout).replace("'", "''")
+        task = layout.label.replace("'", "''")
         proc = _run(
             [
                 powershell,
@@ -462,7 +453,7 @@ def _windows_task_state(layout: RuntimeLayout) -> str:
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip().lower()
 
-    proc = _schtasks("/Query", "/TN", _windows_task(layout), "/FO", "LIST", "/V", check=False)
+    proc = _schtasks("/Query", "/TN", layout.label, "/FO", "LIST", "/V", check=False)
     if proc.returncode != 0:
         return ""
     match = re.search(r"(?im)^Status:\s*(.+?)\s*$", proc.stdout)
@@ -509,7 +500,7 @@ def _stop(layout: RuntimeLayout, manager: str) -> dict:
     elif manager == "linux":
         _systemctl("stop", _linux_unit_name(layout))
     else:
-        _schtasks("/End", "/TN", _windows_task(layout))
+        _schtasks("/End", "/TN", layout.label)
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         observed = _status(layout, manager, strict=True)
@@ -543,12 +534,12 @@ def _registration(layout: RuntimeLayout, manager: str) -> tuple[Path | None, byt
     if manager == "windows":
         if not _windows_task_exists(layout):
             return None
-        raw = _schtasks("/Query", "/TN", _windows_task(layout), "/XML").stdout
+        raw = _schtasks("/Query", "/TN", layout.label, "/XML").stdout
         try:
             actions = ElementTree.fromstring(raw).findall("{*}Actions/*")
         except (ValueError, ElementTree.ParseError) as exc:
             raise ServiceError("unreadable project task registration") from exc
-        launcher = str(_windows_launcher_path(layout))
+        launcher = str(layout.root / "run-agent.cmd")
         if (len(actions) != 1 or actions[0].tag.split("}")[-1] != "Exec"
                 or actions[0].findtext("{*}Command") not in (launcher, f'"{launcher}"')
                 or actions[0].findtext("{*}Arguments")):
@@ -587,7 +578,7 @@ def uninstall_service(path: str | Path = ".") -> dict[str, Any]:
     if registration is not None:
         file, _ = registration
         if file is None:
-            _schtasks("/Delete", "/TN", _windows_task(layout), "/F")
+            _schtasks("/Delete", "/TN", layout.label, "/F")
         else:
             try:
                 file.unlink()

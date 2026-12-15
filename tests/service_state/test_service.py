@@ -13,7 +13,7 @@ from do_again.core import agent as worker, control
 from do_again.core.agent import Agent
 from do_again.core.schema import OperatorError, request_fingerprint
 from receipt_fixture import ReceiptSurface, terminal
-from do_again.platforms.base import PlatformInfo
+from do_again.platforms import PlatformInfo
 from do_again.service import daemon, liveness, runtime
 from do_again.service.runtime import (
     ServiceError,
