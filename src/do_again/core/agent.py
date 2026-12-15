@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..platforms.process import pid_alive
-from .broker_executor import BrokerExecutor
+from .broker_executor import BrokerExecutor, BrokerOutcomeUnknown, execution_policy, execution_state
 from .control import (
     CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head, control_git,
     control_records_at, control_stat, decode_record, file_stamp, push_control, read_journal, read_record_bytes,
@@ -76,14 +76,19 @@ class Agent:
         self._synced_head: str | None = None
         self._request_times: dict[Path, tuple[tuple, datetime]] = {}
         self.receipt_callback = receipt_callback
-        self.policy_path = policy_path.resolve()
+        self.policy_path = policy_path.absolute()
         self.state_dir = state_dir.resolve()
-        self.policy = read_json(self.policy_path)
         self.executor = executor if executor is not None else BrokerExecutor(
             repo=self.repo,
             policy_path=self.policy_path,
             state_dir=self.state_dir,
         )
+        if isinstance(self.executor, BrokerExecutor):
+            if self.executor.repo != self.repo or self.executor.policy_path != self.policy_path:
+                raise OperatorError("agent and broker require the same project and policy")
+            self.policy = self.executor.policy
+        else:
+            self.policy = execution_policy(self.policy_path)
         requests = Path("automation/do_again/requests")
         self.requests_dir = self.control_worktree / requests
         self._configured_requests = control_worktree.absolute() / requests
@@ -903,29 +908,9 @@ class Agent:
             payload["operator_progress"] = continuation
         return payload
 
-    def result_succeeded(self, payload: dict[str, Any]) -> bool:
-        result = payload.get("result")
-        if isinstance(result, dict) and "restart_after_receipt" in result:
-            return False
-        if payload.get("operation") == "git_publication_reconcile":
-            return (isinstance(result, dict)
-                    and result.get("state") == "succeeded"
-                    and result.get("returncode") == 0
-                    and result.get("reconciled_read_only") is True)
-        if not isinstance(result, dict):
-            return True
-        if "returncode" in result:
-            return result.get("returncode") == 0 and not result.get("timed_out")
-        if "retarget" in result:
-            retarget = result.get("retarget")
-            build = result.get("build")
-            return (
-                isinstance(build, dict)
-                and build.get("returncode") == 0
-                and isinstance(retarget, dict)
-                and retarget.get("returncode") == 0
-            )
-        return True
+    @staticmethod
+    def result_succeeded(payload: dict[str, Any]) -> bool:
+        return execution_state(payload) == "succeeded"
 
     def publish_receipt(self, receipt: dict[str, Any]) -> None:
         request_id = str(receipt["request_id"])
@@ -1132,13 +1117,21 @@ class Agent:
                     receipt = self._cancelled_receipt(raw, started_at)
                 else:
                     payload = self.executor.execute(raw)
-                    receipt_state = "succeeded" if self.result_succeeded(payload) else "failed"
+                    receipt_state = execution_state(payload, raw, fingerprint)
                     receipt = self.make_receipt(
                         request=raw,
                         state=receipt_state,
                         started_at=started_at,
                         result=payload,
                     )
+            except BrokerOutcomeUnknown as exc:
+                receipt = self.make_receipt(
+                    request=raw,
+                    state="blocked_ambiguous_replay",
+                    started_at=started_at,
+                    result=exc.observed,
+                    error=str(exc),
+                )
             except OperatorError as exc:
                 receipt = self.make_receipt(
                     request=raw,

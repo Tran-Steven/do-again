@@ -41,11 +41,30 @@ scripts, unit tests and approved extended commands go to the authenticated
 project socket and use supervisor-resolved interpreters in the assigned
 engineering tree. They have no local-execution fallback. Script-supplied
 environment variables and unsupported host administrative operations are blocked.
-Original request fingerprints remain attached to broker packets; the assigned
-HEAD is rechecked under the final pause/spawn fence. The root helper reads Git
-identity files directly rather than executing writable repository configuration.
-Dirty-state or legacy control-plane fences cannot yet be attested and therefore
-block rather than being silently ignored.
+The Agent reads one bounded policy snapshot. An older grant for a retired host
+operation cannot restore its handler. Explicit scripts keep their own interpreter
+route. Extended Python requires a selected module and Git requires a selected
+read subcommand. The supervisor must also register the exact executable.
+These checks narrow the request vocabulary. The dedicated worker and OS enforce
+the execution boundary.
+
+Every script launch binds the original request fingerprint, assigned HEAD and
+operator epoch. The broker checks the epoch before staging and again under the
+pause/spawn lock. Pausing and resuming at the same HEAD invalidates the old
+packet. Upgrade the client and supervisor together. The root helper reads Git
+identity files directly. Requests requiring unavailable dirty-state or legacy
+control-plane evidence remain blocked.
+
+A lost execution reply or lost final observation yields
+`blocked_ambiguous_replay`. Reconcile the original identity against the broker
+ledger before authorizing any replacement. A missing or boolean return code
+cannot prove process completion. Both `run_tests` and extended
+`python -m unittest` need a complete successful summary with at least one pass.
+The [shared parser](../src/do_again/core/runner_evidence.py) excludes skipped
+and expected failures from passes. Broker evidence hashes nonempty stdout and
+stderr in that order with a newline between streams. It records no inferred
+runner duration. These summaries show what the runner reported. They cannot
+prove test relevance or independent verification of worker code.
 
 Foreground run, install, restart and runtime preparation reject before source
 copying, service effects or browser preparation. Legacy runtime installation
@@ -58,15 +77,22 @@ This is partial production integration. The sealed production gate remains false
 Immutable engineering-daemon deployment, atomic
 claim/publication admission and browser delivery/rollover/archive admission are
 still required. These source changes do not upgrade a legacy installed daemon.
-The package keeps a refusal for callers importing `LocalExecutor`. Construction
-fails before any policy read or local write. Only [offline protocol checks](../tests/git_control/test_executor.py)
-inject a [test fixture](../tests/git_control/legacy_executor.py). The fixture omits
-host inventory, service restart, signal and self-update execution. The source
-archive excludes the test tree. Use a checkout for regression work.
-For historical inspection, recover the [pre-retirement source](https://github.com/Tran-Steven/do-again/tree/7164a2ee46f230538857dfdb54cb30f7faf00bc4)
-and its tests together in an isolated checkout. Keep that version out of installed
-services. Preserve launch state and journals through any rollback.
-Native installed isolation proofs and unit protocol fixtures are separate evidence.
+### Retired executor and regression scope
+
+Importing `LocalExecutor` remains possible. Construction fails before any policy
+read or write. The package and test tree contain no runnable copy. The
+[pre-retirement revision](https://github.com/Tran-Steven/do-again/tree/7164a2ee46f230538857dfdb54cb30f7faf00bc4)
+pairs the old source with its 43 original executor checks for isolated historical
+inspection. Keep that revision out of installed services and preserve journals.
+
+| Prior cases | Current coverage |
+| --- | --- |
+| 9 request, journal and restart cases | [Agent checks](../tests/git_control/test_executor.py) cover expiry, order, malformed records, conflicting identities, concurrent claims and ambiguous restarts. The former restart success case now requires refusal. |
+| 14 authority, script and extended command cases | [Broker checks](../tests/native/test_broker_executor.py) cover the authority mismatch, repository script, five scratch cases and seven command boundaries. They inspect packets, request fingerprints and mocked outcomes. |
+| 20 retired host cases | Six file and artifact cases, inventory parsing, screenshots, four update cases and eight launcher, signal or retarget cases leave the execution suite. The broker denial table covers their retired entrypoints even under an older policy. The [sealed read fixture](../tests/native/test_read_canary.py) and [rollout checks](../tests/service_state/test_rollout.py) have narrower scopes. |
+
+The counts describe the old cases by purpose. The new checks use parameterized
+inputs. They make no claim of equivalent host execution or installed Mac proof.
 
 
 ### Local Git commit capability

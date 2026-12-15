@@ -328,13 +328,11 @@ class ServiceRuntimeTests(unittest.TestCase):
     def test_default_policy_is_packaged(self) -> None:
         policy = _default_policy()
         self.assertEqual(policy["schema_version"], 1)
-        self.assertIn("scratch_script", policy["allowed_operations"])
+        self.assertEqual(set(policy["allowed_operations"]),
+                         {"status", "run_tests", "repo_script", "scratch_script", "extended_exec"})
         self.assertTrue(policy["agent_launchd_label"].startswith("io.github.tran-steven.do-again"))
-
-        self.assertNotIn("control_plane_launcher", policy["allowed_operations"])
-        self.assertNotIn("deploy_cp1_bundle_at_stop", policy["allowed_operations"])
-        self.assertNotIn("launchctl_action", policy["allowed_operations"])
-        self.assertNotIn("capture_screenshot", policy["allowed_operations"])
+        self.assertFalse({"bash", "sh", "zsh"}.intersection(policy["extended_exec_binaries"]))
+        self.assertFalse({"fetch", "pull", "checkout", "switch"}.intersection(policy["git_allowed_subcommands"]))
 
     def test_launchd_plist_uses_copied_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

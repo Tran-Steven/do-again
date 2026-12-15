@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 
+from ..core.runner_evidence import MAX_REPORT_BYTES, positive_report
 from ..core.schema import OperatorError, atomic_json, request_fingerprint
 
 IMAGE_RE = re.compile(r"[a-z0-9._/-]+@sha256:[a-f0-9]{64}\Z")
@@ -147,102 +148,11 @@ def _export(repo: Path, workspace: Path, sha: str) -> set[str]:
     return tracked
 
 
-def _python_counts(lines: list[str]) -> tuple[int, int, int] | None:
-    summaries = [item for item in lines if item.startswith("Ran ")]
-    if len(summaries) != 1 or not lines or len(lines) < 2 or lines[-2] != summaries[0]:
-        return None
-    ran = re.fullmatch(r"Ran (\d{1,8}) tests? in \d+(?:\.\d+)?s", lines[-2])
-    end = re.fullmatch(r"OK(?: \(([^()]+)\))?", lines[-1])
-    if not ran or not end:
-        return None
-    excluded = {}
-    if end[1]:
-        for field in end[1].split(", "):
-            row = re.fullmatch(r"(skipped|expected failures)=(\d{1,8})", field)
-            if not row or row[1] in excluded:
-                return None
-            excluded[row[1]] = int(row[2])
-    return int(ran[1]) - sum(excluded.values()), excluded.get("skipped", 0), excluded.get("expected failures", 0)
-
-
-def _bun_counts(lines: list[str]) -> tuple[int, int, int] | None:
-    values = {}
-    total = None
-    for line in lines:
-        if line.startswith("Ran "):
-            summary = re.fullmatch(r"Ran (\d{1,8}) tests? across (\d{1,8}) files?\.?(?: \[[^\]]+\])?", line)
-            if total is not None or not summary or int(summary[2]) <= 0:
-                return None
-            total = int(summary[1])
-        row = re.fullmatch(r"(\d{1,8}) (pass|fail|skip|todo)", line)
-        if row:
-            if row[2] in values:
-                return None
-            values[row[2]] = int(row[1])
-    passed = values.get("pass", 0)
-    skipped = values.get("skip", 0) + values.get("todo", 0)
-    if values.get("fail") != 0 or total is not None and passed + skipped != total:
-        return None
-    return passed, skipped, 0
-
-
-def _case_counts(stats: str, total: int | None) -> tuple[int, int, int] | None:
-    counts = {}
-    for item in re.split(r"\s*[,|]\s*", stats):
-        row = re.fullmatch(r"(\d{1,8}) (passed|skipped|todo|xfailed|warnings?)", item)
-        if not row or row[2] in counts:
-            return None
-        counts[row[2]] = int(row[1])
-    passed = counts.get("passed", 0)
-    skipped = counts.get("skipped", 0) + counts.get("todo", 0)
-    expected = counts.get("xfailed", 0)
-    if total is not None and passed + skipped + expected != total:
-        return None
-    return passed, skipped, expected
-
-
-def _summary_counts(lines: list[str], suite: str) -> tuple[int, int, int] | None:
-    if suite == "python":
-        return _python_counts(lines)
-    if suite == "bun":
-        return _bun_counts(lines)
-    if suite == "pytest":
-        rows = [line.strip("= ") for line in lines if re.match(r"^\d+ \w+.* in ", line.strip("= "))]
-        if (len(rows) != 1 or rows[0] != lines[-1].strip("= ")
-                or not re.fullmatch(r".+ in \d+(?:\.\d+)?s(?: \(\d+:\d+:\d+\))?", rows[0])):
-            return None
-        return _case_counts(rows[0].rsplit(" in ", 1)[0], None)
-    found = {}
-    for line in lines:
-        if not re.match(r"^(Tests|Test Suites|Test Files)(?:\s|:)", line):
-            continue
-        row = re.fullmatch(r"(Tests|Test Suites|Test Files):?\s+(.+?)(?:\s+\((\d{1,8})\)|,\s*(\d{1,8}) total)", line)
-        if not row or row[1] in found:
-            return None
-        counts = _case_counts(row[2], int(row[3] or row[4]))
-        if not counts or counts[0] <= 0:
-            return None
-        found[row[1]] = counts
-    return found.get("Tests")
-
-
 def _test_report(argv: list[str], output: bytes, elapsed_ms: int) -> dict | None:
-    suite = next((name for name, cmd in FIXED_TEST_SUITES.items() if tuple(argv) == cmd), "python")
-    text = re.sub(r"\033\[[0-9;]*m", "", output.decode("utf-8", "replace"))
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    for line in lines:
-        if (len(line) > 512 and line.startswith(("Tests", "Test Files", "Test Suites"))
-                or re.search(r"(?i)^(?:FAILED\b|FAIL\b|ERROR\b|FATAL\b|no test(?: files|s) (?:found|ran)\b"
-                             r"|(?:ran|found|collected) 0 (?:tests?|items?)\b)|\b[1-9]\d* (?:fail(?:ed)?|errors?)\b", line)):
-            return None
-    counts = _summary_counts(lines, suite)
-    if not counts or counts[0] <= 0:
+    if tuple(argv) not in TEST_COMMANDS:
         return None
-    return {
-        "suite": suite, "passed": counts[0], "skipped": counts[1],
-        "expected_failures": counts[2], "elapsed_ms": elapsed_ms,
-        "output_bytes": len(output), "output_sha256": hashlib.sha256(output).hexdigest(),
-    }
+    suite = next((name for name, cmd in FIXED_TEST_SUITES.items() if tuple(argv) == cmd), "python")
+    return positive_report(suite, output, elapsed_ms)
 
 
 def _container_result(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -250,7 +160,7 @@ def _container_result(cmd: list[str]) -> subprocess.CompletedProcess:
         cid = Path(root) / "id"
         try:
             return _limited_output([*cmd[:2], "--cidfile=" + str(cid), *cmd[2:]],
-                                   limit=1_048_576, timeout=240)
+                                   limit=MAX_REPORT_BYTES, timeout=240)
         except (OSError, OperatorError) as exc:
             if cid.is_file() and re.fullmatch(r"[a-f0-9]{64}", value := cid.read_text().strip()):
                 subprocess.run(["docker", "rm", "--force", value], stdout=subprocess.DEVNULL,

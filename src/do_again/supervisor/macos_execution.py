@@ -164,7 +164,7 @@ def profile(project: ProjectExecution, scratch: Path, cache: Path) -> str:
 
 def launch_spec(project: ProjectExecution, packet: dict[str, Any], scratch: Path, cache: Path) -> dict[str, Any]:
     fields = {'operation', 'request_id', 'argv', 'cwd', 'timeout'}
-    optional = {'request_fingerprint', 'expected_head', 'expected_authority'}
+    optional = {'request_fingerprint', 'expected_head', 'expected_epoch', 'expected_authority'}
     if not fields <= set(packet) or set(packet) - fields - optional or packet['operation'] != 'execute':
         raise ExecutionBlocked('unknown broker operation or administrative fields')
     request_id = packet['request_id']

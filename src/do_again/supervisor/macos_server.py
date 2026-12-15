@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import json
 import os
 import platform
+import re
 import socket
 import stat
 import sys
@@ -45,7 +46,6 @@ def verify_installation(config: dict) -> None:
 
 def worktree_authority(worktree: Path) -> dict:
     """Read only Git identity files; never execute worktree Git configuration."""
-    import re
     git = worktree / '.git'
     if not git.is_dir() or git.is_symlink():
         raise ExecutionBlocked('assigned Git directory cannot be attested')
@@ -140,16 +140,22 @@ class ProjectBroker:
         if packet.get('operation') != 'execute':
             raise ExecutionBlocked('no administrative operations are exposed')
         with self.lock:
-            if self.registry.status(self.project.repo)['intent'] != 'active':
+            status = self.registry.status(self.project.repo)
+            if status['intent'] != 'active':
                 from .authority import AuthorityDenied
                 raise AuthorityDenied('operator intent blocks new execution')
+            epoch = packet.get('expected_epoch')
+            if type(epoch) is not int or epoch < 1 or epoch != status['epoch']:
+                raise ExecutionBlocked('stale or missing authority epoch')
+            expected = packet.get('expected_authority')
+            if (not isinstance(expected, dict) or not isinstance(packet.get('expected_head'), str)
+                    or not re.fullmatch('[0-9a-f]{40}', packet['expected_head'])
+                    or not isinstance(packet.get('request_fingerprint'), str)
+                    or not re.fullmatch('[0-9a-f]{64}', packet['request_fingerprint'])):
+                raise ExecutionBlocked('invalid request or worktree identity')
             verify_installation(self.config)
             if not self._verified():
                 raise ExecutionBlocked('native enforcement has not been verified for this OS/runtime')
-            if 'request_fingerprint' in packet:
-                import re
-                if not isinstance(packet['request_fingerprint'], str) or not re.fullmatch('[0-9a-f]{64}', packet['request_fingerprint']):
-                    raise ExecutionBlocked('invalid original request fingerprint')
             request_id = packet.get('request_id', '')
             from .macos_execution import REQUEST_ID
             if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
@@ -166,17 +172,16 @@ class ProjectBroker:
             # Pause and spawn share the same project admission fence.
             # Existing execution may drain; the lock is not held during capture.
             with self.admission():
-                if self.registry.status(self.project.repo)['intent'] != 'active':
+                current = self.registry.status(self.project.repo)
+                if current['intent'] != 'active' or current['epoch'] != epoch:
                     raise ExecutionBlocked('operator authority changed before launch')
-                if not self.config.get('production_ready', False):
+                if self.config.get('production_ready') is not True:
                     raise ExecutionBlocked('production entrypoint migration is incomplete')
-                if 'expected_head' in packet or 'expected_authority' in packet:
-                    actual = worktree_authority(self.project.worktree)
-                    expected = packet.get('expected_authority', {})
-                    if not isinstance(expected, dict) or any(key not in actual or actual[key] != value for key, value in expected.items()):
-                        raise ExecutionBlocked('assigned worktree authority changed before launch')
-                    if 'expected_head' in packet and packet['expected_head'] != actual['repo_head']:
-                        raise ExecutionBlocked('assigned worktree head changed before launch')
+                actual = worktree_authority(self.project.worktree)
+                if any(key not in actual or actual[key] != value for key, value in expected.items()):
+                    raise ExecutionBlocked('assigned worktree authority changed before launch')
+                if packet['expected_head'] != actual['repo_head']:
+                    raise ExecutionBlocked('assigned worktree head changed before launch')
                 recovered = self.ledger.reserve(self.project.key, request_id, fingerprint)
                 if recovered is not None:
                     return recovered

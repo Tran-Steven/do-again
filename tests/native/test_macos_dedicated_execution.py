@@ -141,10 +141,19 @@ class BrokerAdmissionTests(unittest.TestCase):
             def capture(*args,**kwargs):
                 started.set();release.wait(3)
                 return {'returncode':0}
+            packet = dict(operation="execute", request_id="request-123", argv=[sys.executable], cwd=".", timeout=1,
+                          expected_epoch=registry.status(repo)["epoch"], expected_head="a" * 40,
+                          expected_authority={}, request_fingerprint="b" * 64)
             def execute():
-                try:broker.dispatch({'operation':'execute','request_id':'request-123','argv':[sys.executable],'cwd':'.','timeout':1},501)
+                try:broker.dispatch(packet,501)
                 except Exception as exc:errors.append(exc)
-            with patch('do_again.supervisor.macos_server.EXECUTION_ROOT',root),patch('do_again.supervisor.macos_server.os.chown'),patch('do_again.supervisor.macos_server.verify_installation'),patch('do_again.supervisor.macos_server.launch_spec',return_value={}),patch.object(boundary,'MacOSProcesses') as processes,patch('subprocess.Popen'),patch('do_again.supervisor.macos_server.capture',side_effect=capture):
+            with (patch('do_again.supervisor.macos_server.EXECUTION_ROOT', root),
+                  patch('do_again.supervisor.macos_server.os.chown'),
+                  patch('do_again.supervisor.macos_server.verify_installation'),
+                  patch('do_again.supervisor.macos_server.worktree_authority', return_value={"repo_head": "a" * 40}),
+                  patch('do_again.supervisor.macos_server.launch_spec', return_value={}),
+                  patch.object(boundary,'MacOSProcesses') as processes,
+                  patch('subprocess.Popen'), patch('do_again.supervisor.macos_server.capture', side_effect=capture)):
                 processes.return_value.owned.return_value={}
                 thread=threading.Thread(target=execute);thread.start()
                 self.assertTrue(started.wait(2))
