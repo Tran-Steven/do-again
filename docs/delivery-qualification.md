@@ -71,6 +71,10 @@ The private checkpoint retains the full ordered history. Before dispatch and reb
 
 The planner reads up to five approved files from a single committed source snapshot. It checks sizes before reading the blobs and rechecks the source before dispatch and publication. For the same task and conversation, a prior verified advancement to this exact sandbox head contributes its receipt and patch digests, tested source and structured counts. Receipt messages omit raw process errors. They require the reply to echo the request ID and receipt digest. The local journal stores observed UI evidence, prompt length and hashes. Keep it private.
 
+A planning or receipt attempt reserves its identity before browser startup. The three-attempt limit includes setup failures. For one request and conversation the two stages share a single permission to open the bound tab. After a lost opening response, restore the exact tab and retry only within the remaining budget. A composer or submission outcome without a proven pre-dispatch failure stays blocked.
+
+An enrolled isolated cycle rechecks the accepted configuration digest, origin, source revision, cycle ledger and bound Chat route before pressing Enter and before advancing. Its authority comes from the enrollment. The separate read canary rechecks the active broker goal and epoch, fixture receipt and durable reservation immediately before Enter. A stop may use the project identity when enrollment is unreadable and requires positive evidence that launchd has unloaded the job. These source changes leave existing installations and sealed packages untouched.
+
 ### What the checks establish
 
 At the earlier source checkpoint, three retries after a lost bootstrap or interrupted handoff could create three targets. The disconnected sequence now creates one. Changing a CI goal label produced three simulated submissions for one attempt and now produces one. Two uncertain verification attempts now retain one request ID. A separate bare Git exercise introduced a competing local commit during publication. Only the intended single-file child reached the test remote.

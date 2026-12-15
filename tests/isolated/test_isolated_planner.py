@@ -38,7 +38,7 @@ class IsolatedPlannerTests(unittest.TestCase):
         self.state = self.root / "state"
         self.state.mkdir(mode=0o700)
         self.bound = "https://chatgpt.com/c/01234567-89ab-4cde-8012-0123456789ab"
-        self.target = SimpleNamespace(url=self.bound)
+        self.target = SimpleNamespace(id="synthetic-tab", url=self.bound)
         self.image = "python@sha256:" + "a" * 64
         self.worker = Mock(state_dir=self.state)
         self.worker.receipt_exists.return_value = False
@@ -63,11 +63,11 @@ class IsolatedPlannerTests(unittest.TestCase):
         stack.enter_context(patch(
             "do_again.browser.runtime.ensure_browser_running",
             return_value={"port": 9224}))
-        stack.enter_context(patch(
-            "do_again.browser.runtime._find_chatgpt_target",
-            return_value=None))
         create = stack.enter_context(patch(
             "do_again.browser.runtime.cdp.create_target", return_value=self.target))
+        stack.enter_context(patch(
+            "do_again.browser.runtime._find_chatgpt_target",
+            side_effect=lambda *args: self.target if create.called else None))
         stack.enter_context(patch(
             "do_again.browser.runtime.wait_for_authenticated",
             return_value=(self.target, {})))

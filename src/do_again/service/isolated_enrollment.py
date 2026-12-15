@@ -306,12 +306,20 @@ def _prepare_control(layout: dict, config: dict, journal: dict, saved: bool) -> 
 
 def run_enrolled_isolated(source_repo: Path) -> dict:
     layout, config = enrolled_config(source_repo)
-    require_enrollment_binding(layout, config)
     repo = layout["source_repo"]
-    if runtime._chat_id(str(runtime.project_record(repo).get("chat_url") or "")) != config["conversation_id"]:
-        raise OperatorError("bound project ChatGPT conversation changed after isolated enrollment")
-    if _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != config["original_head"]:
-        raise OperatorError("original checkout moved after isolated enrollment")
+    expected = _config_digest(config)
+
+    def check_enrollment():
+        current, live = enrolled_config(source_repo)
+        if current != layout or _config_digest(live) != expected:
+            raise OperatorError("accepted isolated enrollment changed during execution")
+        require_enrollment_binding(current, live)
+        if runtime._chat_id(str(runtime.project_record(repo).get("chat_url") or "")) != live["conversation_id"]:
+            raise OperatorError("bound project ChatGPT conversation changed after isolated enrollment")
+        if _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != live["original_head"]:
+            raise OperatorError("original checkout moved after isolated enrollment")
+
+    check_enrollment()
     test_command = list(FIXED_TEST_SUITES[config["test_suite"]])
     return run_isolated_auto(
         source_repo=repo,
@@ -323,4 +331,5 @@ def run_enrolled_isolated(source_repo: Path) -> dict:
         files=config["files"],
         test_command=test_command,
         cycles=config["cycles"],
+        _guard=check_enrollment,
     )

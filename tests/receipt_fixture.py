@@ -34,6 +34,8 @@ def isolated_sender(callback):
             proof = planning_turn(target.url, prompt, required=kwargs.get("required_route"))["dispatch"]
             evidence.update({k: v for k, v in proof.items() if k not in {"accepted_user_turns", "reply_sha256"}})
             before_dispatch()
+            if kwargs["before_press"]() is not True:
+                raise AssertionError("isolated dispatch authorization required")
 
         value = callback(target, prompt, before_dispatch=reserve, evidence=evidence, **kwargs)
         if evidence and isinstance(value, dict) and isinstance(value.get("response"), str):

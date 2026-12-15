@@ -18,7 +18,7 @@ from .isolated_worker import _load_verified_receipt, create_isolated_worker
 def run_isolated_auto(*, source_repo: Path, control_worktree: Path,
                       state_dir: Path, branch: str, image: str,
                       goal: str, files: list[str], test_command: list[str],
-                      cycles: int = 3) -> dict:
+                      cycles: int = 3, _guard=None) -> dict:
     if (not isinstance(cycles, int) or isinstance(cycles, bool)
             or not 1 <= cycles <= 10):
         raise OperatorError("isolated autonomous trial allows 1 to 10 bounded cycles")
@@ -34,7 +34,7 @@ def run_isolated_auto(*, source_repo: Path, control_worktree: Path,
             source_repo=source_repo, control_worktree=control_worktree,
             state_dir=state_dir, branch=branch, image=image,
             goal=goal, files=files, test_command=test_command,
-            cycles=cycles)
+            cycles=cycles, guard=_guard)
 
 
 def _result(ledger: dict, request_id: str | None = None) -> dict:
@@ -128,7 +128,7 @@ def _bound_intent(intent, identity, rid, parent):
 
 def _run_locked(*, source_repo: Path, control_worktree: Path,
                 state_dir: Path, branch: str, image: str, goal: str,
-                files: list[str], test_command: list[str], cycles: int) -> dict:
+                files: list[str], test_command: list[str], cycles: int, guard=None) -> dict:
     chat = runtime.project_record(source_repo).get("chat_url") or ""
     if not isinstance(chat, str) or not runtime._chat_id(chat):
         raise OperatorError("isolated auto requires a bound project conversation")
@@ -138,6 +138,8 @@ def _run_locked(*, source_repo: Path, control_worktree: Path,
         "execution_context_sha256": _execution_context(control_worktree, branch, image, source_repo),
         "conversation_id": runtime._chat_id(chat), "required_chat_route": runtime.project_route(source_repo),
     }
+    if guard is not None:
+        guard()
     ledger_path = state_dir / "isolated-auto.json"
     if not ledger_path.exists() and not ledger_path.is_symlink():
         create_isolated_sandbox(source_repo=source_repo, state_dir=state_dir)
@@ -152,8 +154,16 @@ def _run_locked(*, source_repo: Path, control_worktree: Path,
     _verify_history(agent, marker, ledger)
     if ledger["state"] in ("model_declared_complete", "failed", "completed"):
         return _result(ledger, ledger.get("last_request_id"))
-    while ledger["completed_cycles"] < cycles:
+
+    def check_assignment():
+        if guard is not None:
+            guard()
         runtime.check_project_target(source_repo, chat, identity["required_chat_route"])
+        if request_fingerprint(read_journal(ledger_path, "isolated auto ledger")) != request_fingerprint(ledger):
+            raise OperatorError("isolated auto ledger changed during the active cycle")
+
+    while ledger["completed_cycles"] < cycles:
+        check_assignment()
         request_id = ledger["active_request_id"]
         if request_id is None:
             ledger["state"] = "planning"
@@ -161,7 +171,8 @@ def _run_locked(*, source_repo: Path, control_worktree: Path,
             result = run_isolated_once(
                 repo=sandbox, chat_repo=source_repo, control_worktree=control_worktree,
                 state_dir=state_dir, branch=branch, image=image,
-                goal=goal, files=files, test_command=test_command)
+                goal=goal, files=files, test_command=test_command, _guard=check_assignment)
+            check_assignment()
             request_id = result["request_id"]
             if result["state"] != "completed":
                 ledger.update(state=result["state"], last_request_id=request_id)
@@ -171,7 +182,9 @@ def _run_locked(*, source_repo: Path, control_worktree: Path,
                 return _result(ledger, request_id)
             ledger.update(active_request_id=request_id, state="advancing")
             atomic_json(ledger_path, ledger)
+        check_assignment()
         advanced = advance_isolated_sandbox(agent, request_id=request_id)
+        check_assignment()
         if advanced["state"] not in {"advanced", "already_advanced"}:
             raise OperatorError("verified isolated patch did not advance")
         ledger["commits"].append(advanced["sandbox_commit"])
@@ -179,6 +192,7 @@ def _run_locked(*, source_repo: Path, control_worktree: Path,
         ledger.update(completed_cycles=len(ledger["requests"]), active_request_id=None,
                       state="running", updated_at_utc=utc_now().isoformat())
         atomic_json(ledger_path, ledger)
+    check_assignment()
     ledger.update(state="completed", finished_at_utc=utc_now().isoformat())
     atomic_json(ledger_path, ledger)
     return _result(ledger)

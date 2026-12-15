@@ -9,7 +9,7 @@ from unittest.mock import patch
 from receipt_fixture import isolated_sender, offline_pass
 
 from do_again.browser.errors import BrowserSubmissionUncertain
-from do_again.core.schema import OperatorError
+from do_again.core.schema import OperatorError, atomic_json
 from do_again.service.isolated_auto import run_isolated_auto
 
 
@@ -50,7 +50,7 @@ class BoundedAutoTests(unittest.TestCase):
         git(self.source, "worktree", "add", "--detach",
             str(self.control), "FETCH_HEAD")
         self.chat = "https://chatgpt.com/c/01234567-89ab-4cde-8012-0123456789ab"
-        self.target = SimpleNamespace(url=self.chat)
+        self.target = SimpleNamespace(id="synthetic-tab", url=self.chat)
         self.task = {
             "source_repo": self.source,
             "control_worktree": self.control,
@@ -126,6 +126,26 @@ class BoundedAutoTests(unittest.TestCase):
             "do_again.service.isolated_cycle._docker_test",
             side_effect=offline_pass))
         return sent, tested
+
+    def test_cycle_change_after_dispatch_reservation_cannot_press_or_start_the_worker(self):
+        sent, tested = self.browser(self.sender())
+        ledger = self.state / "isolated-auto.json"
+
+        def replace_cycle(path, value):
+            atomic_json(path, value)
+            if value["state"] == "dispatch_started":
+                current = json.loads(ledger.read_text())
+                current["completed_cycles"] = False
+                atomic_json(ledger, current)
+
+        with patch("do_again.service.isolated_planner.atomic_json", side_effect=replace_cycle):
+            with self.assertRaisesRegex(OperatorError, "ledger changed"):
+                run_isolated_auto(**self.task)
+        self.assertIs(json.loads(ledger.read_text())["completed_cycles"], False)
+        intent, = (self.state / "planning-intents").glob("*.json")
+        self.assertEqual(json.loads(intent.read_text())["state"], "dispatch_started")
+        sent.assert_called_once()
+        tested.assert_not_called()
 
     def test_crash_before_ref_update_recovers_exact_index_without_new_dispatch(self):
         from do_again.service.isolated_sandbox import _git

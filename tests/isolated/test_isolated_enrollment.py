@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from do_again.core.schema import OperatorError
 from do_again.service.isolated_enrollment import (
-    _private_layout, _remote_git, enroll_isolated_project, enrolled_config, run_enrolled_isolated,
+    _config_digest, _private_layout, _remote_git, enroll_isolated_project, enrolled_config, run_enrolled_isolated,
 )
 
 
@@ -340,6 +340,24 @@ class IsolatedEnrollmentTests(unittest.TestCase):
             with self.assertRaisesRegex(OperatorError, "conversation changed"):
                 run_enrolled_isolated(self.repo)
         execute.assert_not_called()
+
+    def test_even_a_valid_replacement_enrollment_cannot_inherit_the_active_cycle(self):
+        self.enroll()
+        layout, config = enrolled_config(self.repo)
+        with patch("do_again.service.isolated_enrollment.runtime.project_record",
+                   return_value={"chat_url": self.chat}), patch(
+                "do_again.service.isolated_enrollment.run_isolated_auto") as execute:
+            run_enrolled_isolated(self.repo)
+            recheck = execute.call_args.kwargs["_guard"]
+            recheck()
+            config["goal"] = "Different bounded goal"
+            layout["config_path"].write_text(json.dumps(config))
+            journal = json.loads(layout["journal_path"].read_text())
+            journal["config_sha256"] = _config_digest(config)
+            layout["journal_path"].write_text(json.dumps(journal))
+            self.assertEqual(enrolled_config(self.repo)[1], config)
+            with self.assertRaisesRegex(OperatorError, "enrollment changed"):
+                recheck()
 
     def test_enrolled_runtime_dispatches_bounded_private_cycle_without_legacy(self):
         self.enroll()

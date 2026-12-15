@@ -48,11 +48,11 @@ def run_isolated_once(*, repo: Path, control_worktree: Path,
                       state_dir: Path, branch: str, image: str,
                       goal: str, files: list[str],
                       test_command: list[str],
-                      chat_repo: Path | None = None) -> dict:
+                      chat_repo: Path | None = None, _guard=None) -> dict:
     plan = plan_isolated_request(
         repo=repo, control_worktree=control_worktree, state_dir=state_dir,
         branch=branch, image=image, goal=goal, files=files, test_command=test_command,
-        chat_repo=chat_repo, _resume=True)
+        chat_repo=chat_repo, _resume=True, _guard=_guard)
     request_id = plan["request_id"]
     reused = plan.get("planning_reused", False)
     if plan["state"] == "model_declared_complete":
@@ -64,6 +64,8 @@ def run_isolated_once(*, repo: Path, control_worktree: Path,
     agent = create_isolated_worker(
         repo=repo, control_worktree=control_worktree,
         state_dir=state_dir, branch=branch, image=image)
+    if _guard is not None:
+        _guard()
     planned = _publication(agent, request_id, context)
     receipt = _load_verified_receipt(agent, request_id) if reused else None
     acknowledged = agent.state_dir / "receipt-reports" / (request_id + ".json")
@@ -72,6 +74,8 @@ def run_isolated_once(*, repo: Path, control_worktree: Path,
     if receipt is None:
         if acknowledged.exists() or acknowledged.is_symlink():
             raise OperatorError("previous receipt delivery outcome is uncertain")
+        if _guard is not None:
+            _guard()
         if agent.run(once=True, only_request=(request_id, planned["request_fingerprint"])) != 0:
             raise OperatorError("isolated worker scan failed; do not retry the model send")
         receipt = _load_verified_receipt(agent, request_id)
@@ -106,7 +110,7 @@ def run_isolated_once(*, repo: Path, control_worktree: Path,
     feedback = report_isolated_receipt(
         repo=repo, control_worktree=control_worktree,
         state_dir=state_dir, branch=branch, image=image,
-        request_id=request_id, chat_repo=chat_repo)
+        request_id=request_id, chat_repo=chat_repo, _guard=_guard)
     if feedback["state"] != "acknowledged":
         return {
             "state": "awaiting_receipt", "request_id": request_id,

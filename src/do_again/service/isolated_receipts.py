@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from ..browser import runtime
-from ..core.schema import OperatorError, atomic_json, unique_object, utc_now
+from ..core.schema import OperatorError, atomic_json, request_fingerprint, unique_object, utc_now
 from .isolated_planner import (
     _dispatch_matches, _dispatch_once, _execution_context, _pre_dispatch_retry_attempts, _receipt_digest,
 )
@@ -31,7 +31,7 @@ def _failure_category(receipt):
 def report_isolated_receipt(*, repo: Path, control_worktree: Path,
                             state_dir: Path, branch: str, image: str,
                             request_id: str,
-                            chat_repo: Path | None = None) -> dict:
+                            chat_repo: Path | None = None, _guard=None) -> dict:
     if not isinstance(request_id, str) or not _REQUEST_RE.fullmatch(request_id):
         raise OperatorError("receipt delivery requires a bounded isolated request ID")
     repo = Path(repo).resolve()
@@ -41,10 +41,10 @@ def report_isolated_receipt(*, repo: Path, control_worktree: Path,
     with runtime._file_lock(agent.state_dir / "isolated-planner.lock", timeout=5.0):
         chat = Path(chat_repo).resolve() if chat_repo is not None else repo
         context = _execution_context(control_worktree, branch, image, chat)
-        return _report_with_agent(agent, chat_repo=chat, request_id=request_id, context=context)
+        return _report_with_agent(agent, chat_repo=chat, request_id=request_id, context=context, guard=_guard)
 
 
-def _report_with_agent(agent, *, chat_repo: Path, request_id: str, context: str) -> dict:
+def _report_with_agent(agent, *, chat_repo: Path, request_id: str, context: str, guard=None) -> dict:
     intent = agent.state_dir / "planning-intents" / (request_id + ".json")
     if intent.parent.is_symlink() or not intent.is_file() or intent.is_symlink():
         raise OperatorError("receipt has no durable ChatGPT planning identity")
@@ -132,7 +132,17 @@ def _report_with_agent(agent, *, chat_repo: Path, request_id: str, context: str)
         if any(key not in retry or retry[key] != journal[key] for key in keys):
             raise OperatorError("receipt pre-dispatch retry identity changed")
         journal["pre_dispatch_attempts"] = retry["pre_dispatch_attempts"] + 1
-    answer = _dispatch_once(chat_repo, bound, prompt, report_path, journal, retry=retry)
+
+    def recheck_receipt():
+        if guard is not None:
+            guard()
+        current = _load_verified_receipt(agent, request_id, refresh=False)
+        if (current is None or _receipt_digest(current) != journal["receipt_sha256"]
+                or request_fingerprint(read_journal(intent, "planning intent")) != request_fingerprint(planned)):
+            raise OperatorError("isolated receipt or planning evidence changed before acknowledgment")
+
+    answer = _dispatch_once(chat_repo, bound, prompt, report_path, journal, retry=retry,
+                            before_send=recheck_receipt)
     try:
         ack = json.loads(answer, object_pairs_hook=unique_object)
     except (TypeError, ValueError, RecursionError) as exc:

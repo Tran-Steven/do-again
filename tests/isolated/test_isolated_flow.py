@@ -64,7 +64,7 @@ class IsolatedFullCycleTests(unittest.TestCase):
         from contextlib import ExitStack
         stack = ExitStack()
         self.addCleanup(stack.close)
-        target = SimpleNamespace(url=chat)
+        target = SimpleNamespace(id="synthetic-tab", url=chat)
         stack.enter_context(patch(
             "do_again.browser.runtime.project_record",
             return_value={"chat_url": chat}))
