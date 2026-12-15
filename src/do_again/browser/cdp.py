@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
+import re
 import socket
 import struct
 import time
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from ..core.schema import unique_object
 from .errors import BrowserError
 
 
@@ -32,13 +34,40 @@ class Target:
 
 
 def http_json(port: int, path: str, *, timeout: float = 3.0) -> Any:
-    url = f"http://127.0.0.1:{int(port)}{path}"
+    if path not in ("/json/version", "/json/list") or type(port) is not int or not 0 < port <= 65535:
+        raise CdpError("invalid browser discovery request")
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except Exception as exc:
-        raise CdpError(f"CDP HTTP request failed for {url}: {type(exc).__name__}: {exc}") from exc
+        connection.request("GET", path, headers={"Connection": "close"})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise CdpError("browser discovery failed")
+            raw = response.read(2**21 + 1)
+            if not raw or len(raw) > 2**21:
+                raise CdpError("invalid browser discovery size")
+            return json.loads(raw.decode(), object_pairs_hook=unique_object)
+    except TimeoutError:
+        raise CdpTimeoutError("browser discovery timed out") from None
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        raise CdpError("invalid browser discovery response") from None
+    finally:
+        connection.close()
+
+
+def verify_endpoint(port: int, ws: str, *, target_id: str | None = None) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(ws)
+        if (parsed.scheme == "ws" and parsed.hostname in {"127.0.0.1", "::1", "localhost"}
+                and parsed.port == port and parsed.username is None and not parsed.query and not parsed.fragment
+                and not any(ch.isspace() for ch in ws)):
+            if target_id is None:
+                if re.fullmatch(r"/devtools/browser/[A-Za-z0-9_-]{1,160}", parsed.path):
+                    return ws
+            elif re.fullmatch(r"[A-Za-z0-9_-]{1,160}", target_id) and parsed.path == "/devtools/page/" + target_id:
+                return ws
+    except (ValueError, TypeError, AttributeError):
+        pass
+    raise CdpError("debugging endpoint differs from the selected browser or tab")
 
 
 def endpoint_ready(port: int) -> bool:
@@ -51,49 +80,32 @@ def endpoint_ready(port: int) -> bool:
 
 def browser_websocket_url(port: int) -> str:
     value = http_json(port, "/json/version", timeout=2.0)
-    if not isinstance(value, dict):
-        raise CdpError("CDP /json/version returned an unexpected payload")
-    ws = str(value.get("webSocketDebuggerUrl") or "")
-    if not ws:
-        raise CdpError("CDP browser websocket endpoint is unavailable")
-    return ws
+    if not isinstance(value, dict) or not value.get("Browser"):
+        raise CdpError("missing browser identity")
+    return verify_endpoint(port, value.get("webSocketDebuggerUrl"))
 
 
 def targets(port: int) -> list[Target]:
     value = http_json(port, "/json/list", timeout=2.0)
-    if not isinstance(value, list):
-        raise CdpError("CDP /json/list returned an unexpected payload")
-    rows: list[Target] = []
+    if not isinstance(value, list) or len(value) > 1024:
+        raise CdpError("invalid browser tab list")
+    rows = {}
     for item in value:
         if not isinstance(item, dict) or item.get("type") != "page":
             continue
-        target_id = str(item.get("id") or "")
-        ws = str(item.get("webSocketDebuggerUrl") or "")
-        if not target_id or not ws:
-            continue
-        rows.append(
-            Target(
-                id=target_id,
-                url=str(item.get("url") or ""),
-                title=str(item.get("title") or ""),
-                websocket_url=ws,
-            )
-        )
-    return rows
-
-
-def _recv_exact(sock: socket.socket, length: int) -> bytes:
-    chunks = bytearray()
-    while len(chunks) < length:
-        chunk = sock.recv(length - len(chunks))
-        if not chunk:
-            raise CdpError("CDP websocket closed unexpectedly")
-        chunks.extend(chunk)
-    return bytes(chunks)
+        key = item.get("id")
+        if not isinstance(key, str) or not key or key in rows:
+            raise CdpError("ambiguous browser tab")
+        ws = verify_endpoint(port, item.get("webSocketDebuggerUrl"), target_id=key)
+        rows[key] = Target(key, str(item.get("url") or ""), str(item.get("title") or ""), ws)
+    return list(rows.values())
 
 
 class WebSocket:
+    deadline = None
+
     def __init__(self, url: str, *, timeout: float = 30.0) -> None:
+        self.deadline = time.monotonic() + timeout
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme != "ws":
             raise CdpError(f"unsupported websocket scheme: {parsed.scheme!r}")
@@ -107,13 +119,18 @@ class WebSocket:
             raise CdpError("CDP websocket must be on loopback")
         try:
             self.sock = socket.create_connection((host, port), timeout=timeout)
-        except OSError as exc:
-            raise CdpError(f"CDP websocket connection failed: {exc}") from exc
+        except TimeoutError:
+            raise
+        except OSError:
+            raise CdpError("browser socket connection failed") from None
         try:
             self._handshake(host, port, path, timeout)
-        except OSError as exc:
+        except TimeoutError:
             self.sock.close()
-            raise CdpError(f"CDP websocket handshake failed: {exc}") from exc
+            raise
+        except OSError:
+            self.sock.close()
+            raise CdpError("browser socket handshake failed") from None
         except Exception:
             self.sock.close()
             raise
@@ -135,7 +152,7 @@ class WebSocket:
 
         header = bytearray()
         while b"\r\n\r\n" not in header:
-            chunk = self.sock.recv(4096)
+            chunk = self._receive(4096)
             if not chunk:
                 raise CdpError("CDP websocket handshake closed unexpectedly")
             header.extend(chunk)
@@ -166,14 +183,23 @@ class WebSocket:
         except Exception:
             pass
 
+    def _receive(self, size):
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("browser socket deadline reached")
+            self.sock.settimeout(remaining)
+        return self.sock.recv(size)
+
     def _read(self, length: int) -> bytes:
-        if len(self._buffer) >= length:
-            data = bytes(self._buffer[:length])
-            del self._buffer[:length]
-            return data
-        prefix = bytes(self._buffer)
-        self._buffer.clear()
-        return prefix + _recv_exact(self.sock, length - len(prefix))
+        while len(self._buffer) < length:
+            chunk = self._receive(length - len(self._buffer))
+            if not chunk:
+                raise CdpError("CDP websocket closed unexpectedly")
+            self._buffer.extend(chunk)
+        data = bytes(self._buffer[:length])
+        del self._buffer[:length]
+        return data
 
     def send_text(self, text: str) -> None:
         payload = text.encode("utf-8")
@@ -240,12 +266,13 @@ class WebSocket:
 
 
 def call(url: str, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
     try:
         ws = WebSocket(url, timeout=timeout)
     except TimeoutError as exc:
         raise CdpTimeoutError(f"CDP {method} connection timed out") from exc
     try:
-        deadline = time.monotonic() + timeout
+        ws.deadline = deadline
         message_id = int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF
         ws.send_text(
             json.dumps(
@@ -261,13 +288,19 @@ def call(url: str, method: str, params: dict[str, Any] | None = None, *, timeout
             if remaining <= 0:
                 raise CdpTimeoutError(f"CDP {method} timed out")
             ws.sock.settimeout(remaining)
-            payload = json.loads(ws.recv_text())
-            if payload.get("id") != message_id:
+            payload = json.loads(ws.recv_text(), object_pairs_hook=unique_object)
+            if not isinstance(payload, dict):
+                raise CdpError("invalid browser response")
+            if type(payload.get("id")) is not int or payload["id"] != message_id:
                 continue
             if "error" in payload:
-                raise CdpError(f"CDP {method} failed: {payload['error']}")
+                raise CdpError(f"CDP {method} failed")
             result = payload.get("result")
-            return result if isinstance(result, dict) else {}
+            if not isinstance(result, dict):
+                raise CdpError(f"CDP {method} returned no result")
+            return result
+    except (ValueError, RecursionError):
+        raise CdpError(f"CDP {method} returned malformed data") from None
     except TimeoutError as exc:
         raise CdpTimeoutError(f"CDP {method} response timed out") from exc
     finally:
@@ -295,14 +328,12 @@ def create_target(port: int, url: str, *, background: bool = True) -> Target:
     result = browser_call(
         port,
         "Target.createTarget",
-        {"url": url, "background": bool(background)},
+        {"url": url, "background": bool(background), **({"focus": False} if background else {})},
         timeout=10.0,
     )
     target_id = str(result.get("targetId") or "")
     if not target_id:
         raise CdpError("CDP Target.createTarget returned no targetId")
-    import time
-
     for _ in range(50):
         for item in targets(port):
             if item.id == target_id:
@@ -319,7 +350,7 @@ def close_target(port: int, target_id: str) -> bool:
             {"targetId": target_id},
             timeout=5.0,
         )
-        return bool(result.get("success", True))
+        return result.get("success") is True
     except Exception:
         return False
 
@@ -331,7 +362,8 @@ def close_browser(port: int) -> None:
         pass
 
 
-def evaluate(target: Target, expression: str, *, timeout: float = 30.0, user_gesture: bool = False) -> Any:
+def evaluate(target: Target | str, expression: str, *, timeout: float = 30.0,
+             user_gesture: bool = False, port: int | None = None) -> Any:
     result = target_call(
         target,
         "Runtime.evaluate",
@@ -341,10 +373,10 @@ def evaluate(target: Target, expression: str, *, timeout: float = 30.0, user_ges
             "awaitPromise": True,
             "userGesture": bool(user_gesture),
         },
-        timeout=timeout,
+        port=port, timeout=timeout,
     )
     if result.get("exceptionDetails"):
-        raise CdpError(f"CDP JavaScript exception: {result['exceptionDetails']}")
+        raise CdpError("browser observation failed")
     remote = result.get("result")
     if not isinstance(remote, dict):
         return None
@@ -356,27 +388,7 @@ def insert_text(target: Target, text: str) -> None:
 
 
 def press_enter(target: Target) -> None:
-    target_call(
-        target,
-        "Input.dispatchKeyEvent",
-        {
-            "type": "keyDown",
-            "key": "Enter",
-            "code": "Enter",
-            "windowsVirtualKeyCode": 13,
-            "nativeVirtualKeyCode": 13,
-        },
-        timeout=10.0,
-    )
-    target_call(
-        target,
-        "Input.dispatchKeyEvent",
-        {
-            "type": "keyUp",
-            "key": "Enter",
-            "code": "Enter",
-            "windowsVirtualKeyCode": 13,
-            "nativeVirtualKeyCode": 13,
-        },
-        timeout=10.0,
-    )
+    for event in ("keyDown", "keyUp"):
+        target_call(target, "Input.dispatchKeyEvent",
+                    dict(type=event, key="Enter", code="Enter", windowsVirtualKeyCode=13, nativeVirtualKeyCode=13),
+                    timeout=10.0)
