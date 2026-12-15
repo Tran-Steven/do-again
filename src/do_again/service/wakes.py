@@ -82,12 +82,13 @@ def transition(prior: dict | None, now: float, recovery_seconds: int) -> str:
     return "observe"
 
 
-def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, config: dict) -> Callable[[], bool]:
+def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, config: dict,
+                   *, receipts: list[dict] | None = None) -> Callable[[], bool]:
     """Bind this tick to the poller's last clean remote observation, outside durable wake identities."""
     if (agent is None or agent.stop_requested or agent.repo != repo or agent.state_dir != state
             or agent.control_worktree != control or control == repo or config["browser"] is not True
             or agent.branch != config["control_branch"] or agent.remote != config["remote"]):
-        raise BrowserError("wake requires the configured control poller")
+        raise BrowserError("dispatch requires the configured control poller")
     head = agent.synced_control_head()
     if not head:
         raise BrowserError("waiting for a successful control synchronization")
@@ -105,6 +106,13 @@ def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, 
         verify_control_checkout(repo, control, detached=False)
     except OperatorError as exc:
         raise BrowserError("missing or unrelated control checkout") from exc
+    for receipt in receipts or ():
+        try:
+            _, committed = agent._receipt_pair(head, receipt["request_id"])
+        except OperatorError as exc:
+            raise BrowserError("receipt missing from the synchronized control commit") from exc
+        if request_fingerprint(committed) != request_fingerprint(receipt):
+            raise BrowserError("queued receipt differs from the synchronized control commit")
 
     def unchanged() -> bool:
         if identity() != source:
@@ -112,11 +120,11 @@ def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, 
         try:
             clean_control_head(control, agent.branch, head)
         except OperatorError as exc:
-            raise BrowserError("control checkout changed before wake") from exc
+            raise BrowserError("control checkout changed before dispatch") from exc
         return agent.synced_control_head() == head and identity() == source and not agent.stop_requested
 
     if not unchanged():
-        raise BrowserError("control checkout changed during wake preparation")
+        raise BrowserError("control checkout changed during dispatch preparation")
     return unchanged
 
 

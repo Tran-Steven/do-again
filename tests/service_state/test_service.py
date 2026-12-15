@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import subprocess
@@ -10,7 +11,8 @@ from unittest.mock import Mock, patch
 
 from do_again.core import control
 from do_again.core.agent import Agent
-from do_again.core.schema import OperatorError
+from do_again.core.schema import OperatorError, request_fingerprint
+from receipt_fixture import ReceiptSurface, terminal
 from do_again.platforms.base import PlatformInfo
 from do_again.service import daemon, liveness, runtime
 from do_again.service.runtime import (
@@ -42,7 +44,7 @@ class ServiceRuntimeTests(unittest.TestCase):
         git("commit", "--allow-empty", "-qm", "intended starting commit")
         return runtime_layout(repo), git
 
-    def _wake_setup(self):
+    def _poller_setup(self):
         layout, git = self._control_setup()
         (layout.repo / "do-again.toml").write_text("[do_again]\nbrowser=true\ncontinuous=true\n")
         layout = runtime_layout(layout.repo)
@@ -53,6 +55,11 @@ class ServiceRuntimeTests(unittest.TestCase):
         (layout.state_dir / "liveness.json").write_text('{"progress_at": 1}')
         agent = Agent(repo=layout.repo, control_worktree=layout.control_worktree, branch=layout.branch,
                       state_dir=layout.state_dir, policy_path=layout.policy_path, executor=Mock())
+        return agent, git
+
+    def _wake_setup(self):
+        agent, git = self._poller_setup()
+        layout = runtime_layout(agent.repo)
         self.enterContext(patch.object(liveness.wakes, "authority", return_value={
             "project": str(layout.repo), "goal_revision": "fixture", "branch": layout.branch,
             "chat_url": "https://chatgpt.com/c/fixture", "route": None,
@@ -104,16 +111,89 @@ class ServiceRuntimeTests(unittest.TestCase):
             liveness.check_liveness(*args, agent=agent)
         send.assert_called_once()
 
-    def test_continuous_browser_monitor_rejects_alternate_control_and_state_before_starting(self):
+    def _queued_batch(self):
+        agent, _ = self._poller_setup()
+        surface = ReceiptSurface(self, agent.repo, home=os.environ["DO_AGAIN_HOME"])
+        rid = "ordinary-callback"
+        request = dict(request_id=rid, operation="status")
+        receipt = dict(request, state="succeeded", request_fingerprint=request_fingerprint(request))
+        agent.write_ledger(rid, dict(state="terminal", request_fingerprint=receipt["request_fingerprint"], receipt=receipt))
+        daemon._queue_receipt(agent.state_dir, receipt)
+        return agent, surface, request, receipt
+
+    def test_receipt_uses_the_pollers_verified_commit_without_an_extra_sync(self):
+        agent, surface, request, receipt = self._queued_batch()
+        args = agent.repo, agent.state_dir
+        self.assertEqual(daemon._drain_browser_outbox(*args, agent=agent), 0)
+        self.assertFalse((agent.state_dir / "browser_delivery_retry.json").exists())
+        agent.publish_json(Path("automation/do_again/requests/ordinary-callback.json"), request, "request")
+        with self.assertRaisesRegex(daemon.BrowserError, "missing from the synchronized"):
+            daemon._drain_browser_outbox_locked(*args, agent=agent)
+        surface.notify.assert_not_called()
+        agent.publish_receipt(receipt)
+        with self.assertRaises(daemon.BrowserSubmissionUncertain):
+            daemon._drain_browser_outbox_locked(*args, agent=agent)
+        self.assertEqual(daemon._drain_browser_outbox_locked(*args, agent=agent), 1)
+        surface.enter.assert_called_once()
+
+    def test_disabling_browser_after_receipt_reservation_stops_the_final_press(self):
+        agent, surface, request, receipt = self._queued_batch()
+        agent.publish_json(Path("automation/do_again/requests/ordinary-callback.json"), request, "request")
+        agent.publish_receipt(receipt)
+        journal = daemon._uncertain_delivery_path(agent.state_dir)
+        reserve = daemon.reserve_bytes
+
+        def disable(path, content):
+            reserve(path, content)
+            if path == journal:
+                (agent.repo / "do-again.toml").write_text("[do_again]\nbrowser=false\n")
+
+        with patch.object(daemon, "reserve_bytes", side_effect=disable), self.assertRaises(daemon.BrowserError):
+            daemon._drain_browser_outbox_locked(agent.repo, agent.state_dir, agent=agent)
+        self.assertTrue(journal.exists())
+        surface.enter.assert_not_called()
+        self.assertTrue(daemon._pending_outbox(agent.state_dir))
+
+    def test_once_preserves_the_live_monitor_and_reports_delivery_separately(self):
+        agent, _ = self._poller_setup()
+        layout = runtime_layout(agent.repo)
+        args = [*runtime._agent_argv(layout)[3:], "--once"]
+        with (patch.object(daemon.admission, "require_active"), patch.object(daemon, "Agent") as create,
+              patch.object(daemon.signal, "signal"), patch.object(daemon, "activate_project") as activate,
+              patch.object(daemon, "deactivate_project") as release, patch.object(daemon, "stop_if_unused") as stop,
+              patch.object(daemon, "ensure_browser_running") as start, patch.object(daemon, "check_liveness") as wake):
+            with daemon.exclusive_guard(layout.state_dir / "browser_monitor.lock", 0) as held:
+                self.assertTrue(held)
+                with self.assertRaisesRegex(OperatorError, "already owns"):
+                    daemon.main(args)
+                create.assert_not_called()
+            create.return_value.run.return_value = 0
+            self.assertEqual(daemon.main(args), 0)
+            activate.assert_not_called()
+            start.assert_not_called()
+            stop.assert_not_called()
+            daemon._queue_receipt(layout.state_dir, terminal("offline", layout.state_dir))
+            with patch.object(daemon, "_drain_browser_outbox", side_effect=daemon.BrowserAuthRequired("expired")):
+                self.assertEqual(daemon.main(args), 0)
+            self.assertEqual(json.loads((layout.state_dir / "browser_status.json").read_text())["state"],
+                             "auth_required")
+            activate.assert_called_once()
+            release.assert_called_once()
+            stop.assert_called_once()
+            wake.assert_not_called()
+            self.assertEqual(create.return_value.run.call_count, 2)
+
+    def test_browser_monitor_rejects_alternate_control_and_state_before_starting(self):
         layout, _ = self._control_setup()
         (layout.repo / "do-again.toml").write_text("[do_again]\nbrowser=true\ncontinuous=true\n")
         command = runtime._agent_argv(layout)[3:]
         with patch.object(daemon.admission, "require_active"), patch.object(daemon, "Agent") as create:
-            for option in ("--control-worktree", "--state-dir", "--branch", "--remote"):
+            for option in ("--control-worktree", "--state-dir", "--branch", "--remote", "--policy"):
                 args = command.copy()
                 args[args.index(option) + 1] = "alternate"
-                with self.subTest(option=option), self.assertRaisesRegex(OperatorError, "configured control"):
-                    daemon.main(args)
+                for suffix in ([], ["--once"]):
+                    with self.subTest(option=option, suffix=suffix), self.assertRaisesRegex(OperatorError, "configured control"):
+                        daemon.main(args + suffix)
             create.assert_not_called()
 
     def test_control_creation_never_advances_an_intervening_branch(self):

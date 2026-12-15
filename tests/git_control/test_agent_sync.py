@@ -241,6 +241,18 @@ class AgentSyncTests(unittest.TestCase):
         self.assertNotIn("push", self.commands(spy))
         self.assertEqual(draft.read_text(), "keep me")
 
+    def test_new_publication_rebinds_poll_evidence_and_lost_push_withdraws_it(self):
+        first = self.agent._pinned_head()
+        self.agent.publish_status("ready")
+        published = git(self.bare, "rev-parse", "operator-control")
+        self.assertNotEqual(first, published)
+        self.assertEqual(self.agent.synced_control_head(), published)
+        with patch("do_again.core.agent.push_control", side_effect=OperatorError("lost push response")):
+            with self.assertRaisesRegex(OperatorError, "lost push"):
+                self.agent.publish_status("stopped")
+        self.assertIsNone(self.agent.synced_control_head())
+        self.assertEqual(self.agent._pinned_head(), published)
+
     def test_hidden_or_absent_tracked_request_invalidates_the_last_synchronized_tip(self):
         request, head = self.queued_status()
         self.assertEqual(self.agent.synced_control_head(), head)

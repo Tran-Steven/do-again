@@ -30,8 +30,10 @@ class DurableBrowserUncertaintyTests(unittest.TestCase):
         return daemon._queue_receipt(self.state, terminal(rid, self.state))
 
     def scheduled(self):
-        agent = SimpleNamespace(stop_requested=False, branch="operator-control")
-        return daemon._drain_browser_outbox(self.repo, self.state, agent=agent)
+        agent = SimpleNamespace(stop_requested=False, branch="operator-control", control_worktree=self.repo,
+                                synced_control_head=lambda: "a" * 40)
+        with patch.object(daemon.wakes, "checkout_guard", return_value=lambda: True):
+            return daemon._drain_browser_outbox(self.repo, self.state, agent=agent)
 
     def test_restarts_and_new_callbacks_cannot_spend_extra_launches_on_a_failed_head(self):
         first = self.enqueue("blocked-0001")

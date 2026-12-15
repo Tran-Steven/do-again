@@ -33,6 +33,10 @@ The current source combines the [receipt work](https://github.com/Tran-Steven/do
 
 ### Concurrent delivery and recovery
 
+A browser-enabled one-shot pass and the background service use the same project lock, configured paths and delivery checks. An empty one-shot pass leaves the browser alone. Its exit status describes the worker. Check `browser_status.json` and the retained outbox separately for delivery. The one-shot pass never requests an idle or CI continuation.
+
+Before a new receipt or acknowledgment probe, the poller verifies the queued data against the request and receipt in its synchronized Git commit. Publication withdraws the previous head until the exact child has been observed and checked locally. A failed sync, changed checkout or disabled browser blocks a new gesture. Existing confirmation evidence can still be reconciled without a new send.
+
 The scheduled [receipt monitor](../src/do_again/service/daemon.py) writes its retry window before opening the browser. A pending receipt anchors the window across daemon restarts and new callbacks. It starts at 15 seconds and grows to five minutes. Two attempts can request browser startup. Authentication failure switches immediately to observing an existing owned session. A new callback cannot reopen a missing tab. Receipt and watchdog openings share the same project, accepted goal revision and bound destination. Preserve `browser_delivery_retry.json`, `target-open` and the submission journal while recovering.
 
 After reservation and immediately before the gesture, receipt and probe delivery recheck the selected ledgers, holds, original destination, project goal and operator epoch. Idle and CI sends check the same wake reservation under the queue and authority guard. A later pause and resume invalidates the earlier permission. Old or unbound receipt reservations can still accept matching readback evidence. They cannot authorize a fresh probe without the original epoch proof. The [disconnected cases](../tests/chat/test_durable_browser_unknown.py) cover startup outages, interrupted probe preparation and changed authority. An installed browser exercise remains separate.

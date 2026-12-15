@@ -55,6 +55,7 @@ class RolloverControlTests(unittest.TestCase):
 
     def test_live_outbox_requires_a_successful_poll_even_with_a_local_tracking_ref(self):
         state = self.control.parent / "state"
+        (self.repo / "do-again.toml").write_text("[do_again]\nbrowser=true\n")
         queued = daemon._queue_receipt(state, terminal("receipt-handoff", state))
         agent = Mock(repo=self.repo, control_worktree=self.control, branch="operator-control",
                      state_dir=state, remote="origin", stop_requested=False)
@@ -68,11 +69,11 @@ class RolloverControlTests(unittest.TestCase):
             patch.object(browser, "_page_contains", return_value=False),
             patch.object(browser, "_composer_state", return_value=dict(url=self.old.url, busy=False, empty=True)),
         ):
-            with self.assertRaisesRegex(browser.BrowserError, "synchronized control"):
+            with self.assertRaisesRegex(browser.BrowserError, "successful control synchronization"):
                 daemon._drain_browser_outbox_locked(self.repo, state, agent=agent)
             agent.synced_control_head.return_value = self.head
             self.control.rename(self.control.with_name("removed"))
-            with self.assertRaisesRegex(browser.BrowserError, "rollover control"):
+            with self.assertRaisesRegex(browser.BrowserError, "missing or unrelated control checkout"):
                 daemon._drain_browser_outbox_locked(self.repo, state, agent=agent)
         self.assertTrue(queued.exists())
         self.assertFalse(daemon._uncertain_delivery_path(state).exists())
