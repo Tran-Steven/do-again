@@ -14,6 +14,14 @@ The operator journal records `active`, `paused`, `maintenance` or `stopped`, the
 
 The [original integration notes](https://github.com/Tran-Steven/do-again/blob/114de1cf48934eb73daf8d6e2abd3f019cd638b8/README.md#operator-authority-journal-integration-foundation) describe the first registry and Git primitives. For current source capabilities use the sections below. Only an authenticated installation and evidence tied to its sealed manifest can qualify that installation. Preserve the original confinement probe and start the subsequent Git exercise in fresh scratch space. Missing sealed Apple Git blocks that exercise.
 
+## Delivery-only projects
+
+The [embedded role](delivery-qualification.md#embedded-review) is a source integration. Neither the two-project installer below nor the [isolated fixture](isolated-read-fixture.md) can enroll this role. Keep the existing recovery installation intact. A future reviewed migration must preserve all enrolled identities, pending effects, operator intent and journals. It needs its own maintenance window, installation approval, enforcement evidence and explicit activation. No configuration example here grants those permissions.
+
+The sealed table must bind each canonical checkout, full project key, socket prefix, account and UID to a single project before starting any broker. A delivery role excludes generic execution, dependency approvals and publishing credentials. Its separate assignment binds the delivery and controller revisions, worktree authority, accepted goal, epoch, session and original conversation digests, visible route, interval and turn allowance. A pause changes the epoch. Reconcile earlier receipts before authorizing a fresh session. Never edit an existing grant to resume it.
+
+The broker checks active intent and production enforcement, consumes each turn at most once in SQLite and holds the pause lock through a short connection. The client rechecks the live connection and remaining time immediately before writing the key-down frame. A lost reply or expired connection leaves the spent permit intact. A zero balance prevents a new draft while still allowing the original receipt to settle. The maximum assignment is 64 permissions over ten hours. These are upper bounds for a separately approved project. The single-read fixture retains its one-gesture limit.
+
 ## Prepare and install
 
 Use a clean, committed and CI-validated source checkout. Preparation requires no administrator access:

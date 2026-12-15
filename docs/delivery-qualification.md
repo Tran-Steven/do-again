@@ -18,6 +18,32 @@ Reviewed the 18 [issues](https://github.com/Tran-Steven/do-again/issues?q=is%3Ai
 
 Optional incident reports reserve one attempt per project, destination, failure class and accepted goal revision. Unknown writes allow readback only. An old closed report without a bound key holds the first observed revision for review. A newly accepted goal may report again. Preserve `stall-reports`, `target-open` and `wake-history` through restart. A shared local journal protects competing monitors on one installation. It cannot coordinate independent machines.
 
+The recovery drafts [#70](https://github.com/Tran-Steven/do-again/pull/70) and [#122](https://github.com/Tran-Steven/do-again/pull/122) contain distinct work. Their [multi-line composer case](https://github.com/Tran-Steven/do-again/blob/08d2df1a36b2662e190260a3ce49119d6072b9f1/tests/test_browser_contenteditable_attestation.py) informed the present browser checks. Compare paragraph boundaries, rendered breaks and flattened text before submission. A different token, extra space, second editor or missing send control keeps the request unsent. Installation, custody and unresolved recovery state in the drafts require separate reconciliation.
+
+The [isolated cycle](../src/do_again/service/isolated_flow.py) now reuses the worker and revalidates the same terminal receipt through acknowledgment. [Planning](../src/do_again/service/isolated_planner.py) and [enrollment](../src/do_again/service/isolated_enrollment.py) share a Git reader that checks file sizes before transfer. Five explicitly named files need four Git operations in the enrollment path including the final head check. The limits are 10,000 bytes per file and 25,000 in aggregate. An unrelated `GIT_DIR`, hidden file, changed blob or moving head cannot substitute another source.
+
+## Embedded review
+
+[PR #129](https://github.com/Tran-Steven/do-again/pull/129) adds a library entry point for a project that already owns planning. It uses the [same composer, route observation and single gesture](../src/do_again/browser/runtime.py) as the rest of the package. The controller decides what to disclose, how to interpret the response and whether to accept a proposal. Do Again owns browser transport, original-turn recovery, review limits and proof of what was visible.
+
+Commit both the [ordinary Chat pin](../README.md#binding-a-project-to-ordinary-chat) and these settings in the project's `do-again.toml`.
+
+~~~toml
+[do_again]
+browser = false
+embedded_chat = true
+~~~
+
+1. Compare the proposed role with [preflight_embedded](../src/do_again/supervisor/admission.py). Both files must agree across the authorized revision, checkout HEAD and local bytes. Existing generic state, browser projects and leases block overlap. The result explicitly leaves native approval unchecked. Keep the project in maintenance until the [native gates](macos-execution.md#delivery-only-projects) are met.
+2. Use a separate private directory per project. [Review](../src/do_again/browser/exchange.py) takes a stable run key, plan digest, exact destination, visible route, deadline, turn limit and aggregate prompt bytes. The caller supplies a deterministic prompt renderer, decision interpreter, authority check and native delivery fence. A new key cannot displace an outstanding review.
+3. Each advance submits or observes one turn. The first call can request rollover before any prompt when the conversation lacks room. It never switches a pending turn to another thread. Every follow-up checks the IDs and content hashes of the earlier prompt and answer pairs in the visible thread. An edit, interleaved turn or missing context stops further delivery. A confirmed acceptance and a stable answer are different records.
+4. Reopen the same run after interruption. Reconcile a lost response using the original reservation and target. An unresolved turn holds its allowance and conversation. A missing acknowledgment after opening a tab permits observation only. Existing tabs with a draft, busy response or unconfirmed dispatch are preserved.
+5. Before acting, use `verify_completed` to reconstruct the exact prompts and validate each saved decision against project policy. It reads the local records without opening Chat. Checksums detect inconsistency within the trusted local state. They provide no independent attestation of model quality or project success.
+
+One review permits 1–12 turns, at most 32,768 UTF-8 bytes per prompt and 262,144 in total. The default response wait is 900 seconds. A project can lower the allowance or choose a response wait from 30 to 3,600 seconds inside its deadline. A new review cannot renew the native allowance.
+
+**Qualification boundary.** [Transport fault tests](../tests/chat/test_project_exchange.py) use a simulated composer. [Browser smoke](../tools/browser_smoke.py) drives Chromium on loopback and checks altered earlier messages. [Native tests](../tests/native/test_operator_authority.py) exercise locking, ledger charges, and a disconnected broker. The [one-read fixture](isolated-read-fixture.md) is pinned to its own source. Account identity, installed approval, actual Chat delivery, stop, sleep and recovery on the operator machine remain separate observations.
+
 ## Recovery evidence on December 14
 
 The current source combines the [receipt work](https://github.com/Tran-Steven/do-again/pull/123), [wake history](https://github.com/Tran-Steven/do-again/pull/124) and [isolated fixture](https://github.com/Tran-Steven/do-again/pull/125). The installed supervisor and the earlier sealed fixture retain their original identities. The examples below use synthetic data, temporary Git repositories and disconnected browser calls.
