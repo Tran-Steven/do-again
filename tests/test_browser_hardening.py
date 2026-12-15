@@ -914,21 +914,22 @@ class BrowserHardeningTests(unittest.TestCase):
         self.assertEqual(browser._read_json(browser._owned_chat_registry_path(self.repo)), {})
 
     def test_cleanup_inventory_excludes_active_bound_and_unverified_candidates(self):
-        record = self.bind()
+        self.bind()
         browser._record_owned_chat(
             self.repo, self.target.url, created_reason="bootstrap"
         )
         other = "11111111-2222-3333-4444-555555555555"
-        with patch.object(browser, "_candidate_receipt_evidence", return_value=[{"receipt": "x.json"}]):
-            inventory = browser.chat_cleanup_inventory(
-                self.repo, candidate_ids=[other]
-            )
+        directory = browser._control_worktree_for_repo(self.repo) / "automation/do_again/receipts"
+        directory.mkdir(parents=True)
+        (directory / "x.json").write_text(json.dumps({"chat_url": f"https://chatgpt.com/c/{other}"}))
+        inventory = browser.chat_cleanup_inventory(self.repo, candidate_ids=[other])
         owned = next(row for row in inventory["candidates"] if row["chat_id"] == "project")
         candidate = next(row for row in inventory["candidates"] if row["chat_id"] == other)
         self.assertTrue(owned["ownership_verified"])
         self.assertTrue(owned["active_bound"])
         self.assertFalse(owned["eligible"])
         self.assertFalse(candidate["ownership_verified"])
+        self.assertEqual([row["receipt"] for row in candidate["evidence"]], ["x.json"])
         self.assertFalse(candidate["eligible"])
         self.assertEqual(candidate["reason"], "needs_content_verification")
 
