@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -20,7 +21,13 @@ from typing import Any, Callable
 
 from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
-from .control import cancellation_status, control_stat, single_path_commit
+from .control import (
+    CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head, control_git,
+    control_records_at, control_stat, decode_record, file_stamp, push_control, read_journal, read_record_bytes,
+    single_path_commit,
+)
+from .persistence import replace_bytes
+from .progress import receipt_status
 from .schema import (
     OperatorError,
     REQUEST_ID_RE,
@@ -28,10 +35,24 @@ from .schema import (
     read_json,
     parse_utc,
     request_fingerprint,
-    unique_object,
     utc_now,
     validate_request,
 )
+
+
+_INVALID_REQUEST_ID = "request_id is missing or does not match the request filename"
+
+
+def _ledger_bytes(value: dict) -> bytes:
+    """Preflight the exact on-disk journal encoding before a write or callback."""
+    try:
+        text = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+        raw = text.replace("\n", os.linesep).encode("utf-8")
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise OperatorError("invalid execution ledger") from exc
+    if len(raw) > LEDGER_RECORD_BYTES:
+        raise OperatorError("execution ledger would exceed its byte limit")
+    return raw
 
 
 class Agent:
@@ -51,6 +72,9 @@ class Agent:
         self.control_worktree = control_worktree.resolve()
         self.branch = branch
         self.remote = remote
+        self._sync_lock = threading.Lock()
+        self._synced_head: str | None = None
+        self._request_times: dict[Path, tuple[tuple, datetime]] = {}
         self.receipt_callback = receipt_callback
         self.policy_path = policy_path.resolve()
         self.state_dir = state_dir.resolve()
@@ -60,9 +84,9 @@ class Agent:
             policy_path=self.policy_path,
             state_dir=self.state_dir,
         )
-        self.requests_dir = (
-            self.control_worktree / "automation/do_again/requests"
-        )
+        requests = Path("automation/do_again/requests")
+        self.requests_dir = self.control_worktree / requests
+        self._configured_requests = control_worktree.absolute() / requests
         self.receipts_dir = (
             self.control_worktree / "automation/do_again/receipts"
         )
@@ -78,12 +102,7 @@ class Agent:
         self.poll_seconds = max(1.0, float(self.policy.get("poll_seconds", 3)))
 
     def git(self, *args: str, timeout: float = 60) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["git", "-C", str(self.control_worktree), *args],
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-        )
+        return control_git(self.control_worktree, *args, text=True, timeout=timeout)
 
     def _recover_stale_index_lock(self, error: str) -> bool:
         """Repair only a demonstrably orphaned Git worktree lock.
@@ -94,61 +113,65 @@ class Agent:
         """
         if not all(part in error.lower() for part in ("index.lock", "file exists")):
             return False
-        if sys.platform not in {"darwin", "linux"} or not shutil.which("lsof"):
+        lsof = shutil.which("lsof")
+        if sys.platform not in {"darwin", "linux"} or not lsof:
             return False
-        location = self.git("rev-parse", "--git-path", "index.lock", timeout=8)
-        if location.returncode != 0 or not location.stdout.strip():
-            return False
-        lock = Path(location.stdout.strip())
-        if not lock.is_absolute():
-            lock = self.control_worktree / lock
-        lock = lock.resolve()
-        try:
-            st = lock.stat()
-        except FileNotFoundError:
-            return False
-        if st.st_size != 0 or time.time() - st.st_mtime < 600:
-            return False
-        git_dir = self.git("rev-parse", "--absolute-git-dir", timeout=8)
-        if git_dir.returncode != 0:
-            return False
-        expected = Path(git_dir.stdout.strip()).resolve() / "index.lock"
-        if lock != expected:
-            return False
-        try:
+
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        def idle(lock):
             opened = subprocess.run(
-                ["lsof", "-n", "--", str(lock)],
+                [lsof, "-n", "-P", "-Fp", "--", str(lock)],
                 capture_output=True, text=True, timeout=8,
             )
-            if opened.returncode != 1 or opened.stdout.strip():
+            if opened.returncode != 1 or opened.stdout or opened.stderr:
                 return False
             processes = subprocess.run(
-                ["ps", "-axo", "pid=,ppid=,command="],
+                ["ps", "-axo", "pid=,comm="],
                 capture_output=True, text=True, timeout=8,
             )
-            if processes.returncode != 0:
+            if processes.returncode or processes.stderr:
                 return False
+            own_pid = str(os.getpid())
+            present = False
             for line in processes.stdout.splitlines():
-                fields = line.strip().split(None, 2)
-                if len(fields) != 3:
-                    continue
-                cmd = fields[2]
-                binary = Path(cmd.split(None, 1)[0]).name
-                if (binary == "git" or binary.startswith("git-")) and (
-                    str(self.control_worktree) in cmd or str(self.repo) in cmd
-                ):
+                fields = line.split(None, 1)
+                if len(fields) != 2 or not fields[0].isdecimal():
                     return False
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        # Re-stat immediately before unlinking, rejecting any changed owner.
+                if fields[0] == own_pid:
+                    present = True
+                binary = Path(fields[1].strip()).name
+                if binary == "git" or binary.startswith("git-"):
+                    return False
+            return present
+
         try:
-            current = lock.stat()
-            if (current.st_ino, current.st_mtime_ns, current.st_size) != (
-                st.st_ino, st.st_mtime_ns, st.st_size
-            ):
+            location = self.git("rev-parse", "--git-path", "index.lock", timeout=8)
+            git_dir = self.git("rev-parse", "--absolute-git-dir", timeout=8)
+            if any(p.returncode or p.stderr or len(p.stdout.splitlines()) != 1 for p in (location, git_dir)):
                 return False
-            lock.unlink()
-        except OSError:
+            lock = self.control_worktree / location.stdout.rstrip("\n")
+            parent = Path(git_dir.stdout.rstrip("\n"))
+            if (lock != parent / "index.lock" or str(lock) not in error or parent.resolve(strict=True) != parent
+                    or (self.control_worktree / ".git").is_symlink()):
+                return False
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                directory = os.fstat(fd)
+                before = os.lstat(lock.name, dir_fd=fd)
+                if (directory.st_uid != os.geteuid() or not stat.S_ISREG(before.st_mode)
+                        or before.st_uid != os.geteuid() or before.st_nlink != 1
+                        or before.st_size != 0 or time.time() - before.st_mtime < 600 or not idle(lock)):
+                    return False
+                if (parent.resolve(strict=True) != parent or identity(directory) != identity(parent.lstat())
+                        or identity(before) != identity(os.lstat(lock.name, dir_fd=fd))):
+                    return False
+                os.unlink(lock.name, dir_fd=fd)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
             return False
         atomic_json(self.state_dir / "stale_git_lock_recovery.json", {
             "schema_version": 1,
@@ -174,14 +197,11 @@ class Agent:
         return proc.stdout
 
     def sync(self) -> str | None:
+        """Explicit ordinary sync can publish a clean local fast-forward. Polling is separate."""
         return self._sync_control(fast_forward_only=self._isolated())
 
     def _require_clean_head(self, expected: str) -> None:
-        if self.require_git("branch", "--show-current").strip() not in {"", self.branch}:
-            raise OperatorError("control checkout switched to another branch")
-        if (self.require_git("rev-parse", "HEAD").strip() != expected
-                or self.require_git("status", "--porcelain").strip()):
-            raise OperatorError("control worktree changed during publication")
+        clean_control_head(self.control_worktree, self.branch, expected)
 
     def _fast_forward(self, base: str, target: str) -> str:
         if self.git("merge-base", "--is-ancestor", base, target).returncode:
@@ -191,63 +211,77 @@ class Agent:
         self._require_clean_head(target)
         return target
 
-    def _sync_control(self, *, fast_forward_only: bool) -> str | None:
-        status = self.require_git("status", "--porcelain")
-        if status.strip():
-            raise OperatorError("operator control worktree is dirty")
+    def _remote_tip(self) -> str:
         remote_ref = f"refs/heads/{self.branch}"
-        remote = self.require_git("ls-remote", "--heads", self.remote, self.branch)
-        matches = [
-            line.split("\t", 1)[0]
-            for line in remote.splitlines()
-            if line.endswith(f"\t{remote_ref}")
-        ]
-        if len(matches) != 1:
+        remote = self.require_git("ls-remote", "--heads", self.remote, remote_ref)
+        head, _, ref = remote.strip().partition("\t")
+        if ref != remote_ref or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head):
             raise OperatorError(f"control branch {self.branch!r} is missing from remote {self.remote!r}")
+        return head
+
+    def _prior_receipt_commit(self, local: str, remote: str) -> tuple[Path, bytes] | None:
+        """Recognize the previous publisher's one pending terminal receipt, never arbitrary local work."""
+        if self.require_git("rev-list", "--parents", "-1", local).split() != [local, remote]:
+            return None
+        message = self.require_git("show", "-s", "--format=%B", local).rstrip("\n")
+        match = re.fullmatch(r"Do Again receipt ([A-Za-z0-9._-]{8,160}): ([a-z_]+)", message)
+        if not match:
+            return None
+        rid, state = match.groups()
+        relative = self.receipt_relative(rid)
+        paths = self.require_git("diff", "--no-renames", "--ignore-submodules=none", "--name-status",
+                                 remote, local).splitlines()
+        if paths != ["A\t" + relative.as_posix()]:
+            return None
+        request, receipt = self._receipt_pair(local, rid)
+        ledger = self.matching_receipt_ledger(request, receipt)
+        if (receipt["state"] != state or ledger is None
+                or "receipt_notification" in ledger and not self._pending_notification(ledger)):
+            return None
+        blob = control_git(self.control_worktree, "cat-file", "blob", f"{local}:{relative.as_posix()}")
+        return None if blob.returncode else (relative, blob.stdout)
+
+    def synced_control_head(self) -> str | None:
+        """Wait briefly for an overlapping poll rather than trusting an older success."""
+        if not self._sync_lock.acquire(timeout=3):
+            return None
+        try:
+            return self._synced_head
+        finally:
+            self._sync_lock.release()
+
+    def _sync_control(self, *, fast_forward_only: bool, recover_receipt: bool = False) -> str | None:
+        with self._sync_lock:
+            self._synced_head = None
+            self._synced_head = self._synchronize(fast_forward_only, recover_receipt)
+            return self._synced_head if fast_forward_only else None
+
+    def _synchronize(self, fast_forward_only: bool, recover_receipt: bool) -> str:
         local_head = self.require_git("rev-parse", "HEAD").strip()
-        if matches[0] == local_head:
-            return local_head if fast_forward_only else None
-        if fast_forward_only:
-            self.require_git("fetch", "--quiet", "--no-tags", self.remote, remote_ref)
-            fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
-            if fetched_head != matches[0]:
+        remote = self._remote_tip()
+        if local_head != remote:
+            self.require_git("fetch", "--quiet", "--no-tags", self.remote, f"refs/heads/{self.branch}")
+            if self.require_git("rev-parse", "FETCH_HEAD").strip() != remote:
                 raise OperatorError("control changed during synchronization")
-            return self._fast_forward(local_head, fetched_head)
-        self.require_git("fetch", "--quiet", self.remote, self.branch)
-        fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
-        self.require_git("rebase", fetched_head)
-        if self.require_git("rev-parse", "HEAD").strip() == fetched_head:
-            return
-        push = self.git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
-        if push.returncode != 0:
-            self.require_git("fetch", "--quiet", self.remote, self.branch)
-            self.require_git("rebase", "FETCH_HEAD")
-            self.require_git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
+            if ((not fast_forward_only or recover_receipt)
+                    and self.git("merge-base", "--is-ancestor", remote, local_head).returncode == 0):
+                record = self._prior_receipt_commit(local_head, remote) if fast_forward_only else None
+                if fast_forward_only and record is None:
+                    raise OperatorError("control contains local-only commits; reconcile before publishing")
+                self._require_clean_head(local_head)
+                if self.require_git("branch", "--show-current").strip() != self.branch:
+                    raise OperatorError("cannot publish detached local control work")
+                push_control(self.control_worktree, self.remote, self.branch, remote, local_head,
+                             record=record, git=self.git, timeout=90)
+                if self._remote_tip() != local_head:
+                    raise OperatorError("publication is uncertain; inspect the remote control branch")
+            else:
+                return self._fast_forward(local_head, remote)
+        self._require_clean_head(local_head)
+        return local_head
 
     def publish_json(self, relative: Path, value: dict[str, Any], message: str) -> None:
-        if self._isolated():
-            self._publish_pinned(self.sync(), relative, value, message)
-            return
-        for attempt in range(4):
-            try:
-                self.sync()
-                target = self.control_worktree / relative
-                atomic_json(target, value)
-                self.require_git("add", str(relative))
-                commit = self.git("commit", "-m", message, timeout=60)
-                if commit.returncode != 0:
-                    combined = f"{commit.stdout}\n{commit.stderr}".lower()
-                    if "nothing to commit" not in combined:
-                        raise OperatorError(
-                            f"git commit failed rc={commit.returncode}: "
-                            f"{(commit.stderr or commit.stdout).strip()}"
-                        )
-                self.require_git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
-                return
-            except Exception:
-                if attempt == 3:
-                    raise
-                time.sleep(1.5 * (attempt + 1))
+        self._publish_pinned(self._pinned_head(), relative, value, message)
 
     def status_payload(self, state: str, **extra: Any) -> dict[str, Any]:
         return {
@@ -284,33 +318,50 @@ class Agent:
     def _control_stat(self, path: Path) -> os.stat_result | None:
         return control_stat(self.control_worktree, path)
 
+    def _control_bytes(self, path: Path) -> bytes | None:
+        before = self._control_stat(path)
+        if before is None:
+            return None
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > CONTROL_RECORD_BYTES:
+            raise OperatorError("unsafe or oversized control evidence")
+        try:
+            data = read_record_bytes(path)
+        except OSError:
+            raise OperatorError("unreadable control evidence") from None
+        after = self._control_stat(path)
+        if (after is None or not os.path.samestat(before, after) or after.st_nlink != 1
+                or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns
+                or len(data) != before.st_size or after.st_size != before.st_size):
+            raise OperatorError("changed control evidence")
+        return data
+
+    def _control_record(self, path: Path) -> dict | None:
+        data = self._control_bytes(path)
+        if data is None:
+            return None
+        try:
+            return decode_record(data)
+        except (OperatorError, ValueError, RecursionError):
+            raise OperatorError("malformed control evidence") from None
+
+    def _request_bytes(self, path: Path) -> bytes:
+        if path.parent != self.requests_dir or path.suffix != ".json":
+            raise OperatorError("unexpected request path")
+        data = self._control_bytes(path)
+        if data is None:
+            raise OperatorError("missing control request")
+        return data
+
     def _isolated_record(self, path: Path) -> dict | None:
         if (path.parent not in {self.requests_dir, self.receipts_dir, self.claims_dir}
                 or path.suffix != ".json" or not REQUEST_ID_RE.fullmatch(path.stem)):
             raise OperatorError("invalid isolated control identity")
-        before = self._control_stat(path)
-        if before is None:
+        value = self._control_record(path)
+        if value is None:
             if path.parent == self.requests_dir:
                 raise OperatorError("missing isolated request")
             return None
-        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
-                or not 0 < before.st_size <= 1_048_576):
-            raise OperatorError("unsafe isolated control evidence")
-        def invalid_constant(_):
-            raise OperatorError("non-finite isolated control value")
-
-        try:
-            with path.open("rb") as handle:
-                opened = os.fstat(handle.fileno())
-                raw = handle.read(before.st_size + 1)
-            after = self._control_stat(path)
-            if (after is None or not os.path.samestat(before, opened) or not os.path.samestat(opened, after)
-                    or before.st_mtime_ns != after.st_mtime_ns or len(raw) != before.st_size):
-                raise OperatorError("changed isolated control evidence")
-            value = json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
-        except (OSError, ValueError, RecursionError) as exc:
-            raise OperatorError("unreadable isolated control evidence") from exc
-        if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+        if (type(value.get("schema_version")) is not int
                 or value["schema_version"] != 1 or value.get("request_id") != path.stem):
             raise OperatorError("invalid isolated control identity")
         if path.parent != self.claims_dir and value.get("operation") != "isolated_patch":
@@ -328,7 +379,10 @@ class Agent:
                     or type(value.get("pid")) is not int or value["pid"] <= 0
                     or not isinstance(value.get("host"), str) or not value["host"]):
                 raise OperatorError("invalid isolated claim")
-            parse_utc(value.get("claimed_at_utc"))
+            try:
+                parse_utc(value.get("claimed_at_utc"))
+            except (OperatorError, ValueError, OverflowError):
+                raise OperatorError("invalid isolated claim timestamp") from None
         elif value.get("state") not in ("succeeded", "failed", "blocked", "error", "blocked_ambiguous_replay", "cancelled"):
             raise OperatorError("invalid isolated receipt")
         return value
@@ -336,36 +390,70 @@ class Agent:
     def _pinned_head(self) -> str:
         return self.sync() if self._isolated() else self._sync_control(fast_forward_only=True)
 
+    def _records_at(self, head: str, rid: str, kinds=("requests", "receipts")) -> dict:
+        return control_records_at(lambda *args: control_git(self.control_worktree, *args), head, rid, kinds)
+
+    def _receipt_pair(self, head: str, rid: str, proposal: dict | None = None) -> tuple[dict, dict]:
+        records = self._records_at(head, rid)
+        request, saved = records.get("requests"), records.get("receipts")
+        if proposal is not None and saved is not None and request_fingerprint(saved) != request_fingerprint(proposal):
+            raise OperatorError("a different terminal receipt is already published")
+        receipt = saved if saved is not None else proposal
+        if (request is None or receipt is None or not receipt.get("request_fingerprint")
+                or receipt.get("operation") != request.get("operation")
+                or receipt_status(rid, request, receipt) == "conflict"):
+            raise OperatorError("terminal receipt is missing or does not match its committed request")
+        return request, receipt
+
     def _check_publication(self, base: str, relative: Path, value: dict) -> None:
         if isinstance(self.executor, BrokerExecutor) and (self.control_worktree / relative).parent == self.claims_dir:
             self.executor.check_authority()
         self._require_clean_head(base)
 
-    def _observe_publication(self, base: str, commit: str) -> str:
+    def _observe_publication(self, base: str, commit: str, relative: Path) -> str:
+        tip = self._remote_tip()
+        if tip == commit:
+            return self._fast_forward(base, commit)
+        if tip == base:
+            self._require_clean_head(base)
+            return base
         return self._pinned_head()
 
     def _publish_pinned(self, base: str, relative: Path, value: dict, message: str) -> bool:
         target = self.control_worktree / relative
         existing = self._control_stat(target)
         immutable = target.parent in {self.requests_dir, self.receipts_dir, self.claims_dir}
-        if immutable and existing is not None:
+        if self._isolated() and immutable and existing is not None:
             if request_fingerprint(self._isolated_record(target)) != request_fingerprint(value):
                 raise OperatorError("isolated control evidence already exists with different contents")
+        if target.parent == self.receipts_dir:
+            self._receipt_pair(base, target.stem, value)
+        elif target.parent == self.claims_dir:
+            current = self._records_at(base, target.stem, ("requests", "receipts", "cancellations"))
+            if request_fingerprint(current.get("requests")) != value["request_fingerprint"]:
+                raise OperatorError("claim requires the exact committed request")
+            if "receipts" in current or "cancellations" in current:
+                return False
         raw = (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
+        if immutable and len(raw) > CONTROL_RECORD_BYTES:
+            raise OperatorError("control evidence is too large to verify")
         commit = single_path_commit(self.control_worktree, base, relative, raw, message, immutable=immutable)
         if commit == base:
+            self._require_clean_head(base)
             return True
 
         self._check_publication(base, relative, value)
         if target.parent == self.claims_dir and not self._claimable(target.stem, value["request_fingerprint"]):
             return False
-        try:
-            self.git("push", "--no-follow-tags", self.remote, f"{commit}:refs/heads/{self.branch}", timeout=90)
-        except subprocess.TimeoutExpired:
-            pass
-        observed = self._observe_publication(base, commit)
+        push_control(self.control_worktree, self.remote, self.branch, base, commit,
+                     record=(relative, raw), git=self.git, timeout=90)
+        observed = self._observe_publication(base, commit, relative)
         if observed == commit:
             return True
+        if target.parent == self.receipts_dir and observed != base:
+            _, saved = self._receipt_pair(observed, target.stem)
+            if request_fingerprint(saved) == request_fingerprint(value):
+                return True
         if target.parent == self.claims_dir:
             if not self._claimable(target.stem, value["request_fingerprint"]):
                 return False
@@ -376,36 +464,18 @@ class Agent:
         raise OperatorError("publication is uncertain; inspect the remote control branch")
 
     def receipt_exists(self, request_id: str) -> bool:
-        if self._isolated():
-            return self.receipt_payload(request_id) is not None
-        return (self.control_worktree / self.receipt_relative(request_id)).is_file()
+        return self.receipt_payload(request_id) is not None
 
     def receipt_payload(self, request_id: str) -> dict[str, Any] | None:
         path = self.control_worktree / self.receipt_relative(request_id)
-        if self._isolated():
-            return self._isolated_record(path)
-        if not path.is_file():
-            return None
-        try:
-            value = read_json(path)
-        except Exception:
-            return None
-        return value if isinstance(value, dict) else None
+        return self._isolated_record(path) if self._isolated() else self._control_record(path)
 
     def claim_relative(self, request_id: str) -> Path:
         return Path(f"automation/do_again/claims/{request_id}.json")
 
     def claim_payload(self, request_id: str) -> dict[str, Any] | None:
         path = self.control_worktree / self.claim_relative(request_id)
-        if self._isolated():
-            return self._isolated_record(path)
-        if not path.is_file():
-            return None
-        try:
-            value = read_json(path)
-        except Exception:
-            return None
-        return value if isinstance(value, dict) else None
+        return self._isolated_record(path) if self._isolated() else self._control_record(path)
 
     def cancellation_relative(self, request_id: str) -> Path:
         return Path(f"automation/do_again/cancellations/{request_id}.json")
@@ -418,13 +488,9 @@ class Agent:
 
     def _current_request(self, request_id: str, fingerprint: str) -> dict:
         path = self.requests_dir / f"{request_id}.json"
-        if self._isolated():
-            current = self._isolated_record(path)
-        else:
-            info = self._control_stat(path)
-            if info is None or not stat.S_ISREG(info.st_mode):
-                raise OperatorError("missing request before claim")
-            current = read_json(path)
+        current = self._isolated_record(path) if self._isolated() else self._control_record(path)
+        if current is None:
+            raise OperatorError("missing request before claim")
         if not isinstance(current, dict) or request_fingerprint(current) != fingerprint:
             raise OperatorError("request changed before claim")
         return current
@@ -508,10 +574,7 @@ class Agent:
         old = self.control_worktree / relative
 
         def same_published_conflict() -> bool:
-            try:
-                existing = read_json(old) if old.is_file() else None
-            except (OSError, json.JSONDecodeError):
-                return False
+            existing = self._control_record(old)
             return (
                 isinstance(existing, dict)
                 and existing.get("request_fingerprint") == fingerprint
@@ -526,7 +589,7 @@ class Agent:
         # Fetch authoritative control state once when a conflict is first
         # encountered or its root fingerprint/reason changed.
         if claim_base is None:
-            self.sync()
+            claim_base = self._pinned_head()
             if same_published_conflict():
                 return False
         payload = {
@@ -540,10 +603,7 @@ class Agent:
             "agent_instance_id": self.instance_id,
         }
         message = f"Do Again conflict {request_id}"
-        if claim_base is None:
-            self.publish_json(relative, payload, message)
-        else:
-            self._publish_pinned(claim_base, relative, payload, message)
+        self._publish_pinned(claim_base, relative, payload, message)
         atomic_json(
             self.state_dir / "stale_request_blocked.json",
             {
@@ -557,38 +617,35 @@ class Agent:
         return True
 
     def invalid_relative(self, path: Path) -> Path:
-        return Path(f"automation/do_again/invalid/{path.name}.json")
+        if path.parent != self.requests_dir or path.suffix != ".json":
+            raise OperatorError("unexpected request path")
+        name = path.name
+        if not REQUEST_ID_RE.fullmatch(path.stem):
+            name = "invalid-" + hashlib.sha256(os.fsencode(name)).hexdigest() + ".json"
+        return Path("automation/do_again/invalid") / (name + ".json")
 
-    def publish_invalid_request(self, path: Path, error: Exception | str) -> bool:
-        try:
-            data = path.read_bytes()
-        except OSError:
-            return False
-        digest = hashlib.sha256(data).hexdigest()
+    def publish_invalid_request(self, path: Path, error: Exception | str, *, observed: bytes | None = None) -> bool:
         relative = self.invalid_relative(path)
-        existing_path = self.control_worktree / relative
-        if existing_path.is_file():
-            try:
-                existing = read_json(existing_path)
-            except Exception:
-                existing = None
-            if isinstance(existing, dict) and existing.get("sha256") == digest:
-                return False
+        data = self._control_bytes(path) if observed is None else observed
+        if data is None:
+            return False
+        if len(data) > CONTROL_RECORD_BYTES:
+            raise OperatorError("oversized control request")
+        digest = hashlib.sha256(data).hexdigest()
+        existing = self._control_record(self.control_worktree / relative)
+        if existing is not None and existing.get("sha256") == digest:
+            return False
         payload = {
             "schema_version": 1,
             "state": "invalid_request",
-            "request_file": path.name,
+            "request_file": relative.stem,
             "sha256": digest,
             "size_bytes": len(data),
-            "error": (
-                f"{type(error).__name__}: {error}"
-                if isinstance(error, Exception)
-                else str(error)
-            ),
+            "error": _INVALID_REQUEST_ID if error == _INVALID_REQUEST_ID else "request must be a valid JSON object",
             "observed_at_utc": utc_now().isoformat(),
             "agent_instance_id": self.instance_id,
         }
-        self.publish_json(relative, payload, f"Do Again invalid request {path.name}")
+        self.publish_json(relative, payload, f"Do Again invalid request {relative.stem}")
         return True
 
     def request_lock_path(self, request_id: str) -> Path:
@@ -675,10 +732,9 @@ class Agent:
 
     def local_ledger(self, request_id: str) -> dict[str, Any] | None:
         path = self.ledger_path(request_id)
-        if not path.is_file():
+        if control_stat(self.state_dir, path) is None:
             return None
-        value = read_json(path)
-        return value if isinstance(value, dict) else None
+        return read_journal(path, "execution ledger", limit=LEDGER_RECORD_BYTES)
 
     def write_ledger(self, request_id: str, value: dict[str, Any]) -> None:
         if (
@@ -692,7 +748,7 @@ class Agent:
                 "state": "pending",
                 "request_fingerprint": value.get("request_fingerprint"),
             }
-        atomic_json(self.ledger_path(request_id), value)
+        replace_bytes(self.ledger_path(request_id), _ledger_bytes(value))
 
     def matching_receipt_ledger(
         self,
@@ -708,7 +764,7 @@ class Agent:
             ledger is None
             or ledger.get("state") != "terminal"
             or receipt.get("request_id") != request_id
-            or ledger.get("receipt") != receipt
+            or request_fingerprint(ledger.get("receipt")) != request_fingerprint(receipt)
             or not self._request_matches_fingerprint(
                 request, str(ledger.get("request_fingerprint") or "")
             )
@@ -730,7 +786,8 @@ class Agent:
         if ledger is None:
             return
         if "receipt_notification" in ledger:
-            self.notify_receipt(receipt)
+            if self._pending_notification(ledger):
+                self.notify_receipt(receipt)
             return
         try:
             progress = read_json(self.state_dir / "operator_progress.json")
@@ -785,12 +842,14 @@ class Agent:
         if not isinstance(continuation, dict):
             return
         acknowledged = list(continuation.get("acknowledged_receipts", []))
-        missing = [value for value in acknowledged if not self.receipt_exists(value)]
-        if missing:
-            raise OperatorError(
-                "continuation acknowledges receipts that are not durably published: "
-                + ", ".join(missing)
-            )
+        if acknowledged:
+            head = self._pinned_head()
+            current = self._records_at(head, request_id, ("requests",))
+            if request_fingerprint(current.get("requests")) != fingerprint or request_fingerprint(request) != fingerprint:
+                raise OperatorError("continuation differs from the published request")
+            for rid in acknowledged:
+                self._receipt_pair(head, rid)
+            self._require_clean_head(head)
         atomic_json(
             self.state_dir / "operator_progress.json",
             {
@@ -874,6 +933,12 @@ class Agent:
             f"Do Again receipt {request_id}: {receipt['state']}",
         )
 
+    @staticmethod
+    def _pending_notification(ledger: dict) -> bool:
+        return ledger.get("receipt_notification") == {
+            "state": "pending", "request_fingerprint": ledger.get("request_fingerprint")
+        }
+
     def notify_receipt(self, receipt: dict[str, Any]) -> None:
         if self.receipt_callback is None:
             return
@@ -882,29 +947,23 @@ class Agent:
         if (
             ledger is None
             or ledger.get("state") != "terminal"
-            or ledger.get("receipt") != receipt
+            or request_fingerprint(ledger.get("receipt")) != request_fingerprint(receipt)
         ):
             return
-        notification = ledger.get("receipt_notification")
-        if (
-            not isinstance(notification, dict)
-            or notification.get("state") != "pending"
-            or notification.get("request_fingerprint") != ledger.get("request_fingerprint")
-        ):
+        if not self._pending_notification(ledger):
             return
+        request, saved = self._receipt_pair(self._pinned_head(), request_id)
+        if (request_fingerprint(saved) != request_fingerprint(receipt)
+                or self.matching_receipt_ledger(request, saved) != ledger):
+            raise OperatorError("notification requires the original published receipt")
+        notification = dict(ledger["receipt_notification"], state="accepted",
+                            accepted_at_utc=utc_now().isoformat(timespec="microseconds"))
+        accepted = dict(ledger, receipt_notification=notification)
+        _ledger_bytes(accepted)
         try:
             self.receipt_callback(receipt)
-            self.write_ledger(
-                request_id,
-                {
-                    **ledger,
-                    "receipt_notification": {
-                        **notification,
-                        "state": "accepted",
-                        "accepted_at_utc": utc_now().isoformat(),
-                    },
-                },
-            )
+            notification["accepted_at_utc"] = utc_now().isoformat()
+            self.write_ledger(request_id, accepted)
         except Exception as exc:
             atomic_json(
                 self.state_dir / "receipt_callback_error.json",
@@ -933,34 +992,29 @@ class Agent:
         )
 
     def process_path(self, path: Path, *, expected_fingerprint: str | None = None) -> bool:
-        try:
-            if self._isolated():
-                if path.parent != self.requests_dir:
-                    raise OperatorError("unexpected isolated request path")
-                raw = self._isolated_record(path)
-            else:
-                raw = read_json(path)
-        except Exception as exc:
-            if self._isolated():
-                raise
-            if expected_fingerprint is not None:
-                raise OperatorError("scoped request is unreadable") from exc
-            return self.publish_invalid_request(path, exc)
-        if expected_fingerprint is not None and (
-            path.is_symlink() or not isinstance(raw, dict) or request_fingerprint(raw) != expected_fingerprint
-        ):
+        if path.parent != self.requests_dir and path.absolute().parent == self._configured_requests:
+            path = self.requests_dir / path.name
+        if self._isolated():
+            if path.parent != self.requests_dir:
+                raise OperatorError("unexpected isolated request path")
+            raw = self._isolated_record(path)
+            fingerprint = request_fingerprint(raw)
+        else:
+            observed = self._request_bytes(path)
+            try:
+                raw = decode_record(observed)
+                fingerprint = request_fingerprint(raw)
+            except (ValueError, RecursionError, OperatorError):
+                if expected_fingerprint is not None:
+                    raise OperatorError("scoped request is unreadable") from None
+                return self.publish_invalid_request(path, "malformed request", observed=observed)
+            if not REQUEST_ID_RE.fullmatch(path.stem) or raw.get("request_id") != path.stem:
+                if expected_fingerprint is not None:
+                    raise OperatorError("scoped request identity mismatch")
+                return self.publish_invalid_request(path, _INVALID_REQUEST_ID, observed=observed)
+        if expected_fingerprint is not None and fingerprint != expected_fingerprint:
             raise OperatorError("scoped request fingerprint mismatch")
-        if not isinstance(raw, dict):
-            return self.publish_invalid_request(path, "request must be an object")
-
-        request_id = str(raw.get("request_id") or "")
-        if not request_id or path.stem != request_id:
-            return self.publish_invalid_request(
-                path,
-                "request_id is missing or does not match the request filename",
-            )
-
-        fingerprint = request_fingerprint(raw)
+        request_id = raw["request_id"]
         existing_receipt = self.receipt_payload(request_id)
         if existing_receipt is not None:
             existing_fingerprint = str(
@@ -994,7 +1048,7 @@ class Agent:
                 )
 
             ledger = self.local_ledger(request_id)
-            if ledger:
+            if ledger is not None:
                 ledger_fingerprint = str(
                     ledger.get("request_fingerprint") or ""
                 )
@@ -1008,12 +1062,15 @@ class Agent:
                 ledger_state = ledger.get("state")
                 stored_receipt = ledger.get("receipt")
                 if ledger_state == "terminal" and isinstance(stored_receipt, dict):
-                    if self.matching_receipt_ledger(raw, stored_receipt) is None:
+                    matched = self.matching_receipt_ledger(raw, stored_receipt)
+                    if matched is None:
                         return self.publish_conflict(
                             request=raw,
                             reason="request_id conflicts with stored terminal receipt content",
                             existing_fingerprint=str(stored_receipt.get("request_fingerprint") or "") or None,
                         )
+                    if matched != ledger or "receipt_notification" in ledger and not self._pending_notification(ledger):
+                        raise OperatorError("missing published receipt requires reconciliation")
                     if self.receipt_callback is not None and "receipt_notification" not in ledger:
                         self.write_ledger(request_id, ledger)
                     self.publish_receipt(stored_receipt)
@@ -1043,6 +1100,7 @@ class Agent:
                     self.publish_receipt(receipt)
                     self.notify_receipt(receipt)
                     return True
+                raise OperatorError("unrecognized execution ledger requires reconciliation")
 
             claimed = not self._cancellation_requested(raw) and self.acquire_remote_claim(raw)
             if self._cancellation_requested(raw):
@@ -1068,12 +1126,8 @@ class Agent:
             try:
                 validate_request(
                     raw,
-                    max_ttl_seconds=int(
-                        self.policy.get("max_request_ttl_seconds", 3600)
-                    ),
-                    max_future_skew_seconds=int(
-                        self.policy.get("max_future_skew_seconds", 300)
-                    ),
+                    max_ttl_seconds=int(self.policy.get("max_request_ttl_seconds", 3600)),
+                    max_future_skew_seconds=int(self.policy.get("max_future_skew_seconds", 300)),
                 )
                 self.record_operator_progress(
                     raw,
@@ -1147,32 +1201,43 @@ class Agent:
             self.release_request_lock(request_id)
 
     def request_paths(self) -> list[Path]:
-        if self._isolated():
-            for directory in (self.requests_dir, self.receipts_dir, self.invalid_dir,
-                              self.conflicts_dir, self.claims_dir, self.cancellations_dir):
-                self._control_stat(directory)
-        self.requests_dir.mkdir(parents=True, exist_ok=True)
-        self.receipts_dir.mkdir(parents=True, exist_ok=True)
-        self.invalid_dir.mkdir(parents=True, exist_ok=True)
-        self.conflicts_dir.mkdir(parents=True, exist_ok=True)
-        self.claims_dir.mkdir(parents=True, exist_ok=True)
-        self.cancellations_dir.mkdir(parents=True, exist_ok=True)
+        """Reuse only sort times. Execution always reopens the request and validates its identity."""
+        directories = (self.requests_dir, self.receipts_dir, self.invalid_dir,
+                       self.conflicts_dir, self.claims_dir, self.cancellations_dir)
+        for directory in directories:
+            info = self._control_stat(directory)
+            if info is not None and not stat.S_ISDIR(info.st_mode):
+                raise OperatorError("invalid control directory")
+        for directory in directories:
+            directory.mkdir(parents=True, exist_ok=True)
         values = []
+        isolated = self._isolated()
+        head = None if isolated else self.synced_control_head()
+        times = {}
         far_future = datetime.max.replace(tzinfo=timezone.utc)
         for path in self.requests_dir.glob("*.json"):
+            info = self._control_stat(path) if head else None
+            key = None
+            if info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                key = (head, file_stamp(info))
+                cached = self._request_times.get(path)
+                if cached and cached[0] == key:
+                    times[path] = cached
+                    values.append((cached[1], path.name, path))
+                    continue
+            data = None if isolated else self._request_bytes(path)
             try:
-                value = self._isolated_record(path) if self._isolated() else read_json(path)
-                issued_raw = (
-                    str(value.get("issued_at_utc") or "")
-                    if isinstance(value, dict)
-                    else ""
-                )
+                value = self._isolated_record(path) if isolated else decode_record(data)
+                issued_raw = value.get("issued_at_utc")
                 issued = parse_utc(issued_raw) if issued_raw else far_future
-            except Exception:
-                if self._isolated():
-                    raise
+            except (OperatorError, ValueError, RecursionError, OverflowError):
+                if isolated:
+                    raise OperatorError("unreadable isolated request") from None
                 issued = far_future
+            if key is not None:
+                times[path] = (key, issued)
             values.append((issued, path.name, path))
+        self._request_times = times
         values.sort()
         return [path for _, _, path in values]
 
@@ -1192,7 +1257,10 @@ class Agent:
             print(f"do-again initial status publish failed: {exc}", file=sys.stderr, flush=True)
         while not self.stop_requested:
             try:
-                self.sync()
+                if only_request is not None or self._isolated():
+                    self._pinned_head()
+                else:
+                    self._sync_control(fast_forward_only=True, recover_receipt=True)
                 if only_request is not None:
                     request_id, fingerprint = only_request
                     self.process_path(self.requests_dir / (request_id + ".json"),

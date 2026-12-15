@@ -10,8 +10,12 @@ from typing import Callable, Iterator
 from ..browser import runtime
 from ..browser.dispatch import check_destination, verified_chat_route
 from ..browser.errors import BrowserError
+from ..core.agent import Agent
+from ..core.control import (
+    clean_control_head, queue_stamps, read_record, record_stamp as _stamp,
+    verify_control_checkout,
+)
 from ..core.persistence import reserve_bytes
-from ..core.progress import read_record
 from ..core.schema import OperatorError, REQUEST_ID_RE, atomic_json, canonical_json, request_fingerprint
 from ..supervisor.admission import require_active
 
@@ -32,18 +36,52 @@ def transition(prior: dict | None, now: float, recovery_seconds: int) -> str:
     return "observe"
 
 
-def _stamp(path: Path) -> tuple:
-    if path.is_symlink():
-        raise BrowserError("indirect dispatch state")
+def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, config: dict) -> Callable[[], bool]:
+    """Bind this tick to the poller's last clean remote observation, outside durable wake identities."""
+    if (agent is None or agent.stop_requested or agent.repo != repo or agent.state_dir != state
+            or agent.control_worktree != control or control == repo or config["browser"] is not True
+            or agent.branch != config["control_branch"] or agent.remote != config["remote"]):
+        raise BrowserError("wake requires the configured control poller")
+    head = agent.synced_control_head()
+    if not head:
+        raise BrowserError("waiting for a successful control synchronization")
+
+    def identity() -> tuple:
+        try:
+            return _stamp(control)[:2], _stamp(control / ".git")
+        except (OSError, OperatorError) as exc:
+            raise BrowserError("indirect control checkout") from exc
+
+    source = identity()
+    if not all(source):
+        raise BrowserError("missing or unrelated control checkout")
     try:
-        info = path.stat()
-    except FileNotFoundError:
-        return ()
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        verify_control_checkout(repo, control, detached=False)
+    except OperatorError as exc:
+        raise BrowserError("missing or unrelated control checkout") from exc
+
+    def unchanged() -> bool:
+        if identity() != source:
+            return False
+        try:
+            clean_control_head(control, agent.branch, head)
+        except OperatorError as exc:
+            raise BrowserError("control checkout changed before wake") from exc
+        return agent.synced_control_head() == head and identity() == source and not agent.stop_requested
+
+    if not unchanged():
+        raise BrowserError("control checkout changed during wake preparation")
+    return unchanged
 
 
 def queue_revision(control: Path, state: Path) -> str | None:
-    root = control / "automation/do_again"
+    try:
+        return _revision(control, state)
+    except (OSError, OperatorError) as exc:
+        raise BrowserError("unavailable dispatch state") from exc
+
+
+def _revision(control: Path, state: Path) -> str | None:
     outbox = state / "browser_outbox"
     locks = state / "locks"
     holds = state / "browser_delivery_holds"
@@ -52,15 +90,7 @@ def queue_revision(control: Path, state: Path) -> str | None:
             or (_stamp(outbox) and any(outbox.glob("*.json")))
             or (_stamp(locks) and any(locks.glob("*.lock")))):
         return None
-    records = []
-    if root.is_symlink() or root.parent.is_symlink():
-        raise BrowserError("indirect queue")
-    for section in ("requests", "receipts", "cancellations"):
-        directory = root / section
-        stamp = _stamp(directory)
-        if stamp:
-            records.append((section, stamp))
-            records.extend((section, path.name, _stamp(path)) for path in sorted(directory.glob("*.json")))
+    records = queue_stamps(control)
     review = state / "progress_review.json"
     progress = _stamp(review)
     if progress:

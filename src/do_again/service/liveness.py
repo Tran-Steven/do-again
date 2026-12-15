@@ -5,12 +5,13 @@ import json
 import re
 import subprocess
 import time
-import tomllib
 from pathlib import Path
 from typing import Any
 
 from ..browser import cdp
 from ..browser import runtime as browser
+from ..core.agent import Agent
+from ..core.control import project_settings
 from ..core.progress import STOP_STATES, QueueSnapshot, queue_snapshot, read_record, reviewed_progress
 from ..core.persistence import reserve_bytes
 from ..core.schema import OperatorError, atomic_json, canonical_json, checked_ci, request_fingerprint, unique_object
@@ -18,13 +19,7 @@ from . import wakes
 
 
 def _settings(repo: Path) -> dict[str, Any]:
-    path = repo / "do-again.toml"
-    if not path.is_file():
-        return {"continuous": False}
-    content = tomllib.loads(path.read_text(encoding="utf-8"))
-    section = content.get("do_again", {})
-    if not isinstance(section, dict):
-        raise ValueError("invalid do-again configuration")
+    section = project_settings(repo)
     enabled = section.get("continuous", False)
     report = section.get("report_stalls", False)
     if not isinstance(enabled, bool) or not isinstance(report, bool):
@@ -38,6 +33,9 @@ def _settings(repo: Path) -> dict[str, Any]:
         raise ValueError("liveness intervals must be at least 60 seconds")
     return {
         "continuous": enabled,
+        "browser": section["browser"],
+        "control_branch": section["control_branch"],
+        "remote": section["remote"],
         "report_stalls": report,
         "issue_repo": issue_repo,
         "idle_seconds": idle_seconds,
@@ -303,7 +301,8 @@ def _handle_goal_lifecycle(
             return state, "wait"
         completed_at = queue.finished.get(goal_request_id)
         if completed_at is not None:
-            if (latest_receipt_id != goal_request_id and latest_receipt_time > completed_at) or (
+            if (latest_receipt_id != goal_request_id and latest_receipt_time > completed_at
+                    and goal.get("goal_id") and queue.latest_bound) or (
                 time.time() - completed_at >= config["recovery_seconds"]
             ):
                 # No requests outstanding and the supposed execution has
@@ -342,18 +341,19 @@ def _idle_history(fence: wakes.Fence, value: dict, goal: dict, now: float) -> tu
     key = value.get("progress_key")
     reservation = fence.reservation("idle", {"progress": key})
     prior = reservation.read()
-    candidate = reviewed and reviewed.key != key
+    candidate = reviewed and not reviewed.matches(key)
     if candidate or changed or prior is None:
         latest = max(fence.goal_history("idle"), key=lambda pair: pair[1]["reserved_at"], default=None)
         if latest is not None:
             reservation, prior = latest
             key = reservation.identity["event"]["progress"]
     threshold = max(value.get("idle_resume_at", 0), prior["reserved_at"] if prior else 0)
-    if (reviewed and reviewed.key != key and reviewed.finished_at > threshold
+    if (reviewed and not reviewed.matches(key) and reviewed.finished_at > threshold
             and reviewed.finished_at >= value.get("progress_checked_at", 0)):
         proposed = fence.reservation("idle", {"progress": reviewed.key})
-        if proposed.read() is None:
-            changed = changed or reviewed.key != value.get("progress_key")
+        if not any(fence.reservation("idle", {"progress": old}).read() is not None
+                   for old in reviewed.equivalent_keys):
+            changed = changed or not reviewed.matches(value.get("progress_key"))
             key, value["progress_checked_at"] = reviewed.key, reviewed.finished_at
             reservation, prior = proposed, None
     if changed:
@@ -402,11 +402,24 @@ def _observe(fence: wakes.Fence, value: dict, delivery: wakes.Reservation, prior
 
 
 def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
+    destination = request_fingerprint({"project": fence.binding["project"],
+                                       "chat": browser._chat_id(fence.binding["chat_url"])})
+    if value.get("full_conversation") == destination and now < value.get("recheck_context_at", 0):
+        value["state"] = "stalled_context_limit"
+        return None
+    value.pop("full_conversation", None)
+    value.pop("recheck_context_at", None)
     target = _target(fence, create=True)
     snapshot = browser._assistant_snapshot(target)
     if not isinstance(snapshot, dict) or type(snapshot.get("busy")) is not bool:
         value.update(state="blocked", browser_probe_error="Missing conversation activity evidence")
         return None
+    if "url" in snapshot:
+        try:
+            browser.check_destination(fence.binding["chat_url"], snapshot["url"])
+        except browser.BrowserError:
+            value.update(state="blocked", browser_probe_error="The observed chat differs from the bound conversation")
+            return None
     value.pop("browser_probe_error", None)
     if snapshot["busy"]:
         updated, action = _decision(value, receipt_id=value.get("receipt_id", ""), receipt_time=0,
@@ -418,7 +431,9 @@ def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
         return None
     value.pop("busy_since", None)
     if browser._context_limit_warning(target):
-        raise browser.BrowserError("context limit requires rollover before continuation")
+        value.update(state="stalled_context_limit", full_conversation=destination,
+                     recheck_context_at=now + config["recovery_seconds"])
+        return None
     return target
 
 
@@ -557,9 +572,9 @@ def _idle_tick(fence: wakes.Fence, queue: QueueSnapshot, value: dict, config: di
     target = _ready_target(fence, value, config, now)
     if target is None:
         return
-    latest = queue.receipts.get(value.get("receipt_id"), {})
+    latest = queue.latest_bound
     context = ""
-    if latest.get("binding") == "matched":
+    if latest:
         context = f"Latest bound receipt: {latest['request_id']} ({latest['state']}). "
     if queue.latest_blocker and value.get("blocker_repeats", 0) > 1:
         context += "The same inputs and failure recurred. Diagnose the blocker before changing anything. "
@@ -573,10 +588,11 @@ def _idle_tick(fence: wakes.Fence, queue: QueueSnapshot, value: dict, config: di
     ))
 
 
-def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
+def check_liveness(repo: Path, control: Path, state_dir: Path, *, agent: Agent | None = None) -> str:
     config = _settings(repo)
     if not config["continuous"]:
         return "disabled"
+    checkout_unchanged = wakes.checkout_guard(agent, repo, control, state_dir, config)
     path = state_dir / "liveness.json"
     value = _read_state(path)
     _legacy_ci_history(value, state_dir)
@@ -598,8 +614,11 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
                 value["state"] = "stalled_pending"
                 _report_stall(repo, config, value, reason="pending")
         else:
-            fence = wakes.Fence(repo, control, state_dir, revision, wakes.authority(repo),
-                                lambda: _settings(repo) == config)
+            binding = wakes.authority(repo)
+            if binding["branch"] != config["control_branch"]:
+                raise browser.BrowserError("wake destination and control branch differ")
+            fence = wakes.Fence(repo, control, state_dir, revision, binding,
+                                lambda: _settings(repo) == config and checkout_unchanged())
             if action == "ci":
                 _ci_tick(fence, queue.goal, value, config)
             else:

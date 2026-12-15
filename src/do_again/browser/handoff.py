@@ -7,15 +7,21 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from typing import Callable
 from urllib.parse import urlsplit
 
+from ..core.control import (
+    clean_control_head, control_git, decode_record, queue_stamps, read_record_bytes,
+    project_settings, verified_control_address,
+)
 from ..core.progress import STOP_STATES, cancellation_records, latest_goal, ordered_requests, receipt_status, receipt_time
-from ..core.schema import OperatorError, checked_ci, checked_review_notice, ordinary_summary, request_fingerprint, unique_object
+from ..core.schema import OperatorError, checked_ci, checked_review_notice, ordinary_summary, request_fingerprint
 from .dispatch import verified_chat_route
 from .errors import BrowserError, BrowserSubmissionUncertain
 
 CHATGPT_URL = "https://chatgpt.com/"
 PROMPT_LIMIT = 32768
+PollHead = Callable[[Path, str, str], str | None]
 
 
 def transition_identity(tx: dict) -> str:
@@ -126,9 +132,43 @@ def _goal_context(requests, receipts, cancelled, goal):
 
 
 def _git(repo, *args):
-    result = subprocess.run(["git", "--no-lazy-fetch", "--no-replace-objects", "-C", str(repo), *args],
-                            text=True, capture_output=True, timeout=10)
+    result = control_git(repo, *args, text=True, timeout=10)
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def rollover_head(repo: Path, control: Path, record: dict, poll_head: PollHead | None) -> str:
+    """Require the bound linked worktree and a clean, positively identified control tip."""
+    try:
+        config = project_settings(repo)
+        branch, remote = config["control_branch"], config["remote"]
+        current = _git(repo, "branch", "--show-current")
+        if (record.get("repo") != str(repo.resolve()) or record.get("control_branch") != branch
+                or current is None or branch == current
+                or _git(repo, "check-ref-format", "--branch", branch) != branch
+                or verified_control_address(repo, control, remote) != record.get("remote_url")):
+            raise BrowserError("rollover control does not match the bound project")
+        expected = (poll_head(control, branch, remote) if poll_head is not None else
+                    _git(control, "rev-parse", "--verify", f"refs/remotes/{remote}/{branch}^{{commit}}"))
+        if not expected:
+            raise BrowserError("rollover requires a synchronized control checkout")
+        return clean_control_head(control, branch, expected)
+    except (OSError, OperatorError, subprocess.TimeoutExpired, ValueError) as exc:
+        raise BrowserError("unavailable or changed rollover control checkout") from exc
+
+
+def control_revision(control: Path) -> str:
+    """Monitor the source files without rereading all private payloads on every check."""
+    try:
+        return request_fingerprint(queue_stamps(control))
+    except (OSError, OperatorError) as exc:
+        raise BrowserError("rollover history is unavailable") from exc
+
+
+def verify_source(repo: Path, control: Path, checkpoint: dict, revision: str) -> None:
+    if (_git(repo, "branch", "--show-current") != checkpoint.get("branch")
+            or _git(repo, "rev-parse", "HEAD") != checkpoint.get("head")
+            or control_revision(control) != revision):
+        raise BrowserError("project or control history changed during rollover")
 
 
 def _receipt_rows(directory, requests, issued, now):
@@ -137,15 +177,11 @@ def _receipt_rows(directory, requests, issued, now):
         rid = path.stem
         if rid not in requests:
             continue
-        if path.is_symlink() or not path.is_file():
-            raise BrowserError("rollover receipt is not an ordinary file")
         try:
-            raw = path.read_bytes()
-            payload = json.loads(raw, object_pairs_hook=unique_object)
-        except (OSError, ValueError, RecursionError) as exc:
+            raw = read_record_bytes(path)
+            payload = decode_record(raw)
+        except (OSError, ValueError, RecursionError, OperatorError) as exc:
             raise BrowserError("unreadable rollover receipt") from exc
-        if not isinstance(payload, dict):
-            raise BrowserError("invalid rollover receipt")
         status = receipt_status(rid, requests[rid], payload)
         if status == "conflict":
             raise BrowserError("rollover receipt does not match its request")
@@ -189,7 +225,7 @@ def checkpoint(repo: Path, control: Path, record: dict, token: str, objective: s
     excluded.sort()
     completed, receipts, identities = _receipt_rows(root / "receipts", requests, issued, now)
     markers = cancellation_records(control, requests, identities, now)
-    goal = latest_goal(requests, identities, markers)
+    goal = latest_goal(requests, identities, markers, issued={key: stamp for stamp, key, _ in rows})
     current = goal.get("request_id")
     progress = _progress(requests[current]["continuation"]) if current else {}
     if current and goal["goal_state"] in STOP_STATES:

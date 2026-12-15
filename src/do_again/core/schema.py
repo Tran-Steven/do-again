@@ -28,11 +28,11 @@ def parse_utc(value: str) -> datetime:
         text = text[:-1] + "+00:00"
     try:
         result = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise OperatorError(f"invalid UTC timestamp: {value!r}") from exc
-    if result.tzinfo is None:
-        raise OperatorError(f"timestamp must be timezone-aware: {value!r}")
-    return result.astimezone(timezone.utc)
+        if result.tzinfo is None:
+            raise OperatorError("timestamp must be timezone-aware")
+        return result.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise OperatorError("invalid UTC timestamp") from None
 
 
 def canonical_json(value: Any) -> bytes:
@@ -48,9 +48,12 @@ def read_json(path: Path) -> Any:
         return json.load(handle, object_pairs_hook=unique_object)
 
 
-def atomic_json(path: Path, value: Any) -> None:
+def atomic_json(path: Path, value: Any, *, max_bytes: int | None = None) -> None:
     text = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    replace_bytes(path, text.replace("\n", os.linesep).encode("utf-8"))
+    data = text.replace("\n", os.linesep).encode("utf-8")
+    if max_bytes is not None and (type(max_bytes) is not int or len(data) > max_bytes):
+        raise OperatorError("journal would exceed its byte limit")
+    replace_bytes(path, data)
 
 
 def checked_review_notice(item: Any) -> dict[str, str]:

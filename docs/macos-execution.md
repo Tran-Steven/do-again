@@ -8,6 +8,12 @@ Writes are confined to the allocated engineering worktree and request scratch/ca
 
 The root-owned SQLite journal stores operator intent and execution fingerprints. Started operations without terminal evidence remain ambiguous across restart; they cannot replay. An installation requires maintenance intent and the same accepted goal revision in the original operator journal. Originals, dirty primary checkouts, receipts, outboxes, browser sessions, and Sonary records are retained.
 
+## Authority and rollback
+
+The operator journal records `active`, `paused`, `maintenance` or `stopped`, the accepted goal revision and a monotonic epoch. An empty journal grants no permission. A missing, corrupt, indirect, unsupported or unregistered journal denies admission. Pause and effect initiation share a lock. Existing work can drain. Keep every interrupted record.
+
+The [original integration notes](https://github.com/Tran-Steven/do-again/blob/114de1cf48934eb73daf8d6e2abd3f019cd638b8/README.md#operator-authority-journal-integration-foundation) describe the first registry and Git primitives. For current source capabilities use the sections below. Only an authenticated installation and evidence tied to its sealed manifest can qualify that installation. Preserve the original confinement probe and start the subsequent Git exercise in fresh scratch space. Missing sealed Apple Git blocks that exercise.
+
 ## Prepare and install
 
 Use a clean, committed and CI-validated source checkout. Preparation requires no administrator access:

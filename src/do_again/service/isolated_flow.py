@@ -11,7 +11,8 @@ from .isolated_planner import (
     _receipt_digest, plan_isolated_request,
 )
 from .isolated_receipts import report_isolated_receipt
-from .isolated_worker import _journal, _load_verified_receipt, create_isolated_worker
+from ..core.control import read_journal
+from .isolated_worker import _load_verified_receipt, create_isolated_worker
 
 
 def _publication(agent, request_id: str, context: str) -> dict:
@@ -20,7 +21,7 @@ def _publication(agent, request_id: str, context: str) -> dict:
         path = agent.state_dir / "planning-intents" / (request_id + ".json")
         if path.is_symlink() or not path.is_file():
             raise OperatorError("planning publication journal is missing or unsafe")
-        record = _journal(path, "planning publication")
+        record = read_journal(path, "planning publication")
         if (record.get("request_id") != request_id or record.get("execution_context_sha256") != context
                 or not _dispatch_matches(record) or record.get("state") not in {"published", "reply_received"}
                 or not record.get("conversation_id") or not record.get("request_fingerprint")):
@@ -85,7 +86,7 @@ def run_isolated_once(*, repo: Path, control_worktree: Path,
     if acknowledged.exists() or acknowledged.is_symlink():
         if acknowledged.is_symlink() or not acknowledged.is_file():
             raise OperatorError("existing receipt acknowledgment is unsafe")
-        record = _journal(acknowledged, "existing receipt acknowledgment")
+        record = read_journal(acknowledged, "existing receipt acknowledgment")
         if (not isinstance(record, dict)
                 or record.get("request_id") != request_id
                 or record.get("conversation_id") != planned["conversation_id"]

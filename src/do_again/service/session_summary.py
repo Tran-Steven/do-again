@@ -25,7 +25,7 @@ _WATCHDOG = STOP_STATES | {
     "disabled", "working", "generating", "idle_grace", "recovering", "waiting_for_execution", "waiting_for_ci",
     "idle_delivery_uncertain", "ci_delivery_uncertain", "ci_handoff_observed", "idle_handoff_observed",
     "stalled", "stalled_ci_handoff", "stalled_pending", "stalled_idle_handoff", "stalled_generating",
-    "stalled_execution_handoff", "stalled_legacy_continuation_unverified",
+    "stalled_execution_handoff", "stalled_legacy_continuation_unverified", "stalled_context_limit",
 }
 _BROWSER = {"ready", "starting", "queued", "recovering", "browser_unresponsive", "auth_required",
             "submission_uncertain"}
@@ -76,7 +76,8 @@ def _title(request_id: str) -> str:
     return " ".join(words[:9]).strip() or request_id
 
 
-def _wake_counts(layout: RuntimeLayout, start: float, end: float) -> dict[str, int]:
+def _wake_evidence(layout: RuntimeLayout, start: float, end: float) -> tuple[dict[str, int], list[dict]]:
+    routes = Counter()
     counts = dict(idle=0, ci=0, uncertain=0, submitted_unverified=0, observed=0, verified_routes=0, invalid=0)
     project = str(layout.repo.resolve())
     for kind in ("ci", "idle"):
@@ -88,10 +89,15 @@ def _wake_counts(layout: RuntimeLayout, start: float, end: float) -> dict[str, i
                     counts[kind] += 1
                     counts[row["phase"]] += 1
                     if wakes.verified_dispatch(row, row.get("dispatch")):
+                        observed = row["dispatch"]["observed_route"]
+                        routes[observed["model"], observed["effort"], row["binding"]["route"] is not None] += 1
                         counts["verified_routes"] += 1
+                    elif "dispatch" in row:
+                        counts["invalid"] += 1
         except (OSError, ValueError, OverflowError, BrowserError, RecursionError):
             counts["invalid"] += 1
-    return counts
+    return counts, [dict(model=model, effort=effort, pinned=pinned, checks=checks)
+                    for (model, effort, pinned), checks in sorted(routes.items())]
 
 
 def _review_status(layout: RuntimeLayout, live: dict, queue, start: float, end: float) -> str:
@@ -105,16 +111,18 @@ def _review_status(layout: RuntimeLayout, live: dict, queue, start: float, end: 
         review = reviewed_progress(layout.control_worktree, layout.state_dir, queue.goal, revision, end)
     except (OSError, ValueError, OperatorError, OverflowError, RecursionError):
         return "unverified"
-    if (review is None or live.get("progress_key") != review.key
+    if (review is None or not review.matches(live.get("progress_key"))
             or live.get("progress_checked_at") != review.finished_at):
         return "unverified"
     return review.kind if review.finished_at >= start else "outside_window"
 
 
-def _delivery(layout: RuntimeLayout) -> dict:
+def delivery_snapshot(layout: RuntimeLayout) -> tuple[dict, list[str]]:
+    """The recap and upgrade checks must agree about unresolved delivery."""
     state = layout.state_dir
-    browser = _read(state / "browser_status.json")
-    status = _state(browser, _BROWSER)
+    path = state / "browser_status.json"
+    browser = _read(path)
+    status = "unknown" if not browser and (path.is_symlink() or path.exists()) else _state(browser, _BROWSER)
     reported = browser.get("pending_receipts", 0)
     if type(reported) is not int or reported < 0:
         status, reported = "unknown", 0
@@ -124,16 +132,16 @@ def _delivery(layout: RuntimeLayout) -> dict:
     blocked = uncertain.exists() or uncertain.is_symlink() or holds.is_symlink() or outbox.is_symlink()
     try:
         blocked = blocked or (holds.exists() and any(holds.iterdir()))
-        queued = (sum(p.name.endswith(".json") for p in outbox.iterdir())
-                  if not outbox.is_symlink() and outbox.exists() else 0)
+        queued = (sorted(p.stem for p in outbox.iterdir() if p.name.endswith(".json"))
+                  if not outbox.is_symlink() and outbox.exists() else [])
     except OSError:
-        blocked, queued = True, 0
-    pending = max(reported, queued)
+        blocked, queued = True, []
+    pending = max(reported, len(queued))
     if status in {"ready", "not_reported"} and (blocked or pending):
         status = "held" if blocked else "queued"
     return dict(browser_delivery_state=status, browser_pending_receipts=pending,
                 browser_delivery_held=blocked or status not in {"ready", "not_reported"}
-                or status == "not_reported" and layout.browser_enabled)
+                or status == "not_reported" and layout.browser_enabled), queued
 
 
 def _subject(text: str) -> str:
@@ -157,6 +165,7 @@ def build_summary(
         raise ValueError("session summary requires a positive item count")
     start, end = since.timestamp(), now.timestamp()
     queue = queue_snapshot(layout.control_worktree, end)
+    wake, routes = _wake_evidence(layout, start, end)
     completed, failed, cancelled, pending = [], [], [], []
     evidence = dict(matched=0, legacy=0, invalid=queue.invalid, incomplete=0)
     cancellation = dict(requested=0, invalid=sum(value == "invalid" for value in queue.cancellations.values()))
@@ -229,11 +238,12 @@ def build_summary(
         "recent_project_commits": commits,
         "receipt_evidence": evidence,
         "cancellation_evidence": cancellation,
-        "wake_evidence": _wake_counts(layout, start, end),
+        "wake_evidence": wake,
+        "chat_route_evidence": routes,
         "latest_review": _review_status(layout, live, queue, start, end),
         "watchdog_state": _state(live, _WATCHDOG),
         "watchdog_issue_number": issue if type(issue) is int and issue > 0 else None,
-        **_delivery(layout),
+        **delivery_snapshot(layout)[0],
         "local_incident_files": [name for name in incidents[-max_items:]
                                  if re.fullmatch(r"(?:browser-submission-unacknowledged|runtime-upgrade-[a-f0-9]{20})\.json", name)],
         "local_incident_count": len(incidents) + int(ledger.is_symlink()),
@@ -282,7 +292,10 @@ def render_summary(data: dict[str, Any]) -> str:
         f"- {evidence['matched']} receipts matched request fingerprints · {evidence['legacy']} legacy receipts",
         f"- {evidence['repeated_blockers']} repeated failures with matching inputs, goal and disposition",
         f"- {wake['idle']} idle and {wake['ci']} CI wake reservations · {wake['verified_routes']} with "
-        "bound Chat model and effort evidence",
+        "observed Chat model and effort evidence",
+        *(f"- Chat {route['model']} · {route['effort']} · {route['checks']} pre-dispatch checks · "
+          + ("matched the project pin" if route["pinned"] else "no project pin")
+          for route in data.get("chat_route_evidence", [])),
         f"- {wake['uncertain']} uncertain · {wake['submitted_unverified']} submitted without confirmation · "
         f"{wake['observed']} visible wake markers",
         f"- Latest operator review only — {review}",
@@ -351,6 +364,8 @@ def render_summary(data: dict[str, Any]) -> str:
             lines.append("- Reconcile request, cancellation and receipt records without running or retrying affected requests")
         if reconcile_delivery:
             lines.append("- Reconcile receipt delivery before resuming or upgrading")
+    elif watchdog == "stalled_context_limit":
+        lines.append("- Verify the successor conversation and context handoff before continuing")
     elif watchdog.startswith("stalled"):
         lines.append("- Inspect the watchdog incident and verify a fresh execution receipt")
     elif data["recent_pending"]:

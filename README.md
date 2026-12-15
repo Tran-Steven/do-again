@@ -9,6 +9,13 @@
 
 Do Again is a developer-alpha local execution bridge for AI coding workflows. An agent writes a scoped request to a dedicated Git control branch, a local policy-controlled runner executes it, and a durable receipt comes back through Git. Optional browser automation connects that loop to a dedicated ChatGPT conversation without embedding an inference API key in the project.
 
+| If you need to… | Start here |
+| --- | --- |
+| Check a delivery or a stalled goal | [Recovery rules](docs/delivery-qualification.md#recovery-evidence-on-december-14) |
+| Understand what can run on a Mac | [Maintenance and native qualification](docs/macos-execution.md) |
+| Reproduce the isolated read exercise | [Fixture and evidence boundaries](docs/isolated-read-fixture.md) |
+| Review unused branches or disk usage | [Branch inventory](docs/branch-cleanup.md) · [Storage inventory](docs/storage-cleanup.md) |
+
 ## Architecture
 
 ~~~text
@@ -82,7 +89,7 @@ An upgrade preflight inspects the execution ledger, pending deliveries, claims a
 
 ## Request and receipt safety
 
-Requests live under automation/do_again/requests/<request-id>.json and receipts under automation/do_again/receipts/<request-id>.json.
+Requests and receipts live under `automation/do_again/{requests,receipts}/<request-id>.json` on the control branch.
 
 Core invariants:
 
@@ -98,7 +105,7 @@ Core invariants:
 
 Requests may include continuation metadata with acknowledged_receipts, goal_state, optional goal_id, and summary. Acknowledged receipt IDs must already exist durably.
 
-The local ledger first records that a callback accepted a receipt for queuing. A visible user turn proves submission only. The [delivery protocol](docs/delivery-qualification.md) requires a stable answer to that exact reserved turn and matching terminal fields before removing a batch. Independent retrieval, an accepted goal transition and useful progress each need their own evidence.
+The local ledger first records that a callback accepted a receipt for queuing. The browser uses one Enter gesture. An uncertain outcome stops automatic retries. A visible user turn proves submission only. The [delivery protocol](docs/delivery-qualification.md) requires a stable answer to that exact reserved turn and matching terminal fields before removing a batch. Independent retrieval, an accepted goal transition and useful progress each need their own evidence.
 
 ### Binding a project to ordinary Chat
 
@@ -110,7 +117,7 @@ A project may restrict browser delivery with a tracked `do-again-chat-route.json
 
 The pin grants no permission to launch a browser or service. It checks the existing UI selection. It does not operate the picker. A pinned project requires positive evidence of the selected Chat control and the exact model and effort in visible controls outside message history. Unknown controls, automatic model labels, ambiguity and mismatches stop the send. The private project checkout must contain the pin. If the current Git revision contains a pin, its file must be present and byte-identical. Without a pin, guarded sends still require an unambiguous ordinary Chat selection and a visible model and effort. The source does not choose a fallback. Browser setup's standalone self-test has no project binding. UI observations cannot attest provider model internals or billing.
 
-Project messages require the intended conversation, an empty focused editor and the exact inserted text before Enter. Acceptance requires a new matching user turn in the same destination. Only a new-chat bootstrap or rollover can acquire a new conversation ID. A changed destination, a missing turn or a timeout after Enter requires reconciliation. Never resend an uncertain turn. The private journal records the prompt digest, target and selection evidence for the isolated planner, its receipt, the successor handoff and receipt batches. The bounded rollover packet uses the same request order as the watchdog and retains the latest receipts by finish time. A readiness token alone cannot prove the agent retrieved additional context.
+Project messages require the intended conversation, an empty focused editor and the exact inserted text before Enter. Acceptance requires a new matching user turn in the same destination. Only a new-chat bootstrap or rollover can acquire a new conversation ID. A changed destination, a missing turn or a timeout after Enter requires reconciliation. Never resend an uncertain turn. The private journal records the prompt digest, target and selection evidence for the isolated planner, its receipt, the successor handoff and receipt batches. The bounded rollover packet uses the same request order as the watchdog and retains the latest receipts by finish time. Local recaps count observed model and effort selections separately for pinned and unpinned wakes. A readiness token alone cannot prove the agent retrieved additional context.
 
 ### Interrupted isolated work
 
@@ -192,7 +199,7 @@ do-again browser login
 do-again browser stop
 ~~~
 
-Browser receipt delivery uses a durable outbox. Failed sends remain queued instead of losing the local receipt.
+The durable outbox retains a receipt until the exact reserved turn is acknowledged. An interrupted submission requires reconciliation.
 
 ## Transactional conversation rollover
 
@@ -202,29 +209,29 @@ Before Enter, the journal binds one target and prompt to the project. The origin
 
 ## Safe chat cleanup
 
-Do Again never deletes conversations.
+Do Again can archive its own inactive conversations. It never deletes them. A project binding, receipt, checkpoint or history entry can suggest a candidate. For an older chat outside the ownership registry, verification also needs the original project bootstrap or handoff and its matching reply.
 
-Automatic archival requires strong ownership provenance:
-
-- the chat was created by Do Again and is recorded in the project's durable owned-chat registry; or
-- a historical chat is independently verified by its project bootstrap content and corroborating local request/receipt evidence, a durable project rollover/checkpoint reference, or a URL from Do Again's dedicated Chrome-profile history. Both initial readiness and acknowledged rollover-handoff conversations are supported.
-
-Every currently bound project chat is globally excluded from archival.
+Start with discovery and a dry run. Replace `CHAT_ID` with one conversation ID.
 
 ~~~bash
 do-again chats discover
-do-again chats verify --candidate <conversation-id>
-do-again chats cleanup
-do-again chats cleanup --apply
+do-again chats verify --candidate CHAT_ID
+do-again chats cleanup --candidate CHAT_ID
 do-again chats status
-do-again chats run
 ~~~
 
-`chats discover` automatically surfaces predecessors from the saved project binding, rollover transaction, durable checkpoints, and read-only history of Do Again's dedicated Chrome profile without treating any URL alone as proof of ownership. Use `chats verify --candidate <conversation-id>` to confirm a historical candidate against its actual authenticated chat content before it becomes eligible. Cleanup is dry-run by default. Archival retries are idempotent. Unowned or active chats are blocked before archive UI interaction.
+After checking the selection, queue and process just that chat.
+
+~~~bash
+do-again chats cleanup --candidate CHAT_ID --apply
+do-again chats run --candidate CHAT_ID
+~~~
+
+Omitting `--candidate` expands cleanup to the eligible set or runs the whole pending queue. Bound chats and unresolved transitions stay protected. After an uncertain click, inspect the queue and the actual conversation before acting again. See [archive recovery](docs/delivery-qualification.md#archive-recovery).
 
 ## Service lifecycle
 
-Each project has a private runtime, control worktree, state directory, policy and service label. Keep these files intact during recovery. The [read-only storage inventory](docs/storage-cleanup.md) can inspect an explicit local project directory. Its results never authorize deletion.
+Each project has a private runtime, control worktree, state directory, policy and service label. Rollout ignores only children confirmed to have exited as zombies. A live or unknown child, a started ledger or an uncertain delivery blocks cutover. Keep these files intact during recovery. The [read-only storage inventory](docs/storage-cleanup.md) can inspect an explicit local project directory. Its results never authorize deletion.
 
 ## Continuous development and stall reporting
 
@@ -250,103 +257,30 @@ Do Again is built around explicit operation, binary, and path policy; dedicated 
 
 It should not be configured as unrestricted shell access.
 
-## Validation and resilience
+## Development and checks
 
-Full unit and regression suite:
-
-~~~bash
-PYTHONPATH=src python -m unittest discover -s tests -v
-~~~
-
-Disposable browser smoke:
+Use a disposable checkout and a private test home. Tests use temporary projects and synthetic conversations. A browser smoke test opens a disposable profile against a local fixture. These commands do not install a service.
 
 ~~~bash
-python tools/browser_smoke.py
-~~~
-
-Isolated local-agent soak benchmark:
-
-~~~bash
-PYTHONPATH=src python tools/agent_soak.py --requests 250
-~~~
-
-The soak benchmark measures local Agent.process_path processing only. It excludes Git remote, browser, ChatGPT, and network latency.
-
-A representative 250-request hardening run measured:
-
-~~~text
-requests:          250
-executions:        250
-duplicate replays: 250
-restart replays:   250
-exact once:        true
-
-median: 5.624 ms
-p95:   11.314 ms
-max:   19.860 ms
-~~~
-
-These are empirical local-machine measurements, not an end-to-end SLA.
-
-## Development
-
-~~~bash
-git clone https://github.com/Tran-Steven/do-again.git
-cd do-again
 python -m pip install .
-PYTHONPATH=src python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 python tools/browser_smoke.py
-PYTHONPATH=src python tools/agent_soak.py --requests 250
-do-again doctor
 ~~~
 
-CI covers Python 3.11, 3.12, and 3.13 across Linux, macOS, and Windows, plus browser-smoke, npm-package, and artifact-install validation.
+The full suite runs on Linux, macOS and Windows under Python 3.11–3.13. For a focused run use `python -m unittest discover -s tests -p 'test_handoff_recovery.py'`. Keep the package markers in each test folder so discovery reaches the nested files.
+
+| Code | Coverage |
+| --- | --- |
+| [Browser](src/do_again/browser) | [Turns, binding, archives and recovery](tests/chat) |
+| [Commands](src/do_again/commands) and [CLI](src/do_again/cli.py) | [CLI, platform and inventory checks](tests/commands) |
+| [Requests, receipts and ledgers](src/do_again/core) | [Git control and replay](tests/git_control) |
+| [Service](src/do_again/service) | [Liveness, restart and recaps](tests/service_state) · [Isolated planning and execution](tests/isolated) |
+| [Supervisor](src/do_again/supervisor) | [Native and canary fixtures](tests/native) |
+
+The [offline cycle test](tests/test_isolated_cycle.py) and its command in `cli.py` retain the paths watched by [container acceptance](.github/workflows/isolated-cycle-acceptance.yml). [Artifact verification](tools/verify_artifacts.py) checks the wheel, source archive, npm distribution and sealed source export. It runs the Chat group again against both Python installations.
+
+The [local soak](tools/agent_soak.py) measures request handling only. A [historical 250-request run](https://github.com/Tran-Steven/do-again/blob/114de1cf48934eb73daf8d6e2abd3f019cd638b8/README.md#validation-and-resilience) recorded a 5.624 ms median and 11.314 ms p95. Remote Git, browser, model and network time were excluded.
 
 ## License
 
 MIT
-
-Rollout ignores only children positively identified as exited zombies. Live children and children with unavailable process state still block cutover. Process filtering does not override started-ledger or uncertain-delivery blockers.
-
-Browser submission uses one Enter gesture. Missing composer acceptance and all exceptions after that gesture are uncertain and prohibit a fallback click or automatic resend. Pre-dispatch composer failures remain distinguishable. A durable pre-dispatch intent journal and separate acknowledgment are still required before M3 acceptance.
-### Operator authority journal (integration foundation)
-
-`AuthorityRegistry` stores explicit `active`, `paused`, `maintenance`, and
-`stopped` intent, an accepted goal revision, and a monotonically increasing
-authority epoch in a separate SQLite journal. Missing, corrupt, unsupported,
-symlinked, or unregistered authority denies admission. Initialization grants
-no project authority. Admission and pause use the same transaction lock:
-operator pause waits for an effect's initiation boundary, then prevents new
-admissions while admitted execution may drain. Project identity comes from
-the trusted repository connection, never a request payload.
-
-This module is an integration foundation, not a deployed security boundary.
-Privileged entrypoints still need integration, and native confinement must
-protect the journal before arbitrary scripts can run under its authority.
-Do not deploy or claim M2 acceptance from these registry tests alone.
-
-### Scoped local Git transactions (v1 integration foundation)
-
-The dedicated-identity broker's local Git transaction primitives copy only Git
-object, index and reference data into request scratch space. Repository hooks,
-configuration includes, filters, alternates and replacement references are not
-imported. A transaction binds an exact starting commit and a supervisor-reserved
-`do-again/` branch; commits rebuild the index and accept explicit relative paths.
-Candidate metadata is validated and copied to a fresh sealed directory before
-any future authoritative promotion. Git must execute through the native
-confinement boundary, never as the root supervisor.
-
-The macOS bundle preparer seals an Apple-signed Git executable alongside Python.
-Installation qualification now requires a real confined edit-to-commit transaction
-in synthetic scratch space, including exact-path and unchanged-authority checks.
-A missing native Git binary blocks qualification without host-tool fallback.
-
-These primitives are not yet exposed by the installed broker. Guarded metadata
-promotion, durable effect admission, repository publication, approved dependency
-retrieval and immutable worker integration remain release blockers. Their fixture
-tests do not qualify native execution or the autonomous development loop. Both
-projects remain in maintenance until installed end-to-end evidence passes.
-
-Native qualification retains escape-test evidence in its original scratch
-space and allocates fresh roots for the following Git transaction. Forbidden
-aliases remain rejected; proof sequencing does not relax confinement.

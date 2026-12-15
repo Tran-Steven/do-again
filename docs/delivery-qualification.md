@@ -1,6 +1,6 @@
-# Delivery and wake qualification · December 13, 2026
+# Delivery and wake qualification
 
-This record covers source based on [#123](https://github.com/Tran-Steven/do-again/pull/123) at `c209d143`. The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
+The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
 ## Recovery evidence on December 14
 
@@ -19,11 +19,17 @@ The current source combines the [receipt work](https://github.com/Tran-Steven/do
 
 The [browser state store](../src/do_again/browser/storage.py) serializes competing workers on a persistent empty `.<name>.guard` file. An open descriptor holds the operating system lock. The file stays in place after release so waiting processes keep using the same identity. Leave it in place during recovery. A live legacy owner still blocks acquisition. A new ownerless directory has a ten-second grace period. A single recognized interrupted owner write is preserved inside a uniquely named `.retired` directory. Unexpected contents, invalid ownership and changed tokens stop recovery.
 
-Release retires the verified owner directory by rename, checks the owner again and removes only that owner's record. Transient access denials retry for up to one second during release. A terminal release error withholds verification success. Preserve any earlier submission uncertainty and reconcile its original journal before another send. The [two-worker tests](../tests/test_browser_hardening.py) require one simulated Enter, matching reply observations and an empty queue even when both delivery and outbox retirement initially fail. A [separate process test](../tests/test_browser_lock.py) covers contention and abrupt exit. These disconnected tests leave live browser and service behavior unqualified.
+Release retires the verified owner directory by rename, checks the owner again and removes only that owner's record. Transient access denials retry for up to one second during release. A terminal release error withholds verification success. Preserve any earlier submission uncertainty and reconcile its original journal before another send. The [two-worker tests](../tests/chat/test_browser_hardening.py) require one simulated Enter, matching reply observations and an empty queue even when both delivery and outbox retirement initially fail. A [separate process test](../tests/chat/test_browser_lock.py) covers contention and abrupt exit. These disconnected tests leave live browser and service behavior unqualified.
+
+### Archive recovery
+
+[Discovery](../src/do_again/browser/archive.py) indexes local receipt candidates in one pass. A substring or historical URL cannot authorize an archive. Verification of a historical conversation requires its original bootstrap or handoff and matching acknowledgment. A selected cleanup never widens to other owned conversations. An empty explicit selection means none.
+
+Before a click, recheck the binding, ownership, queue and target tab. A busy, missing or changed rollover predecessor stays protected. A failure before dispatch can retry. A persisted archive intent with no reliable outcome stays unresolved. Require fresh confirmation before marking the registry and queue archived. Never repeat the successor prompt to fix a failed archive.
 
 ### Claim, cancellation and retry
 
-The CLI and worker share [Git control record checks](../src/do_again/core/control.py). A claim, cancellation or retry starts from a verified commit. Each writes one path through a private index, pushes the exact child and verifies the remote result. A lost response is a reason to inspect the original ID. Competing changes can require reconciliation. Ordinary background synchronization and status or receipt publication retain their existing local commit recovery behavior. Keep unrelated work out of the dedicated control checkout.
+The CLI and worker share [Git control record checks](../src/do_again/core/control.py). A claim, cancellation or retry starts from a verified commit. Each writes one path through a private index, pushes the exact child and verifies the remote result. A lost response is a reason to inspect the original ID. Competing changes can require reconciliation. Automatic synchronization and publication must leave unrelated local commits alone. Only an exact pending terminal receipt backed by its ledger may recover its prior single-file child. Explicit synchronization of a clean descendant is separate. Divergence stops either path.
 
 The worker checks for cancellation before the claim, again after synchronization and immediately before execution. A matching marker blocks execution. Missing identity, changed contents or an unreadable marker leave the outcome unresolved. A started ledger takes precedence over a later stop marker. Inspect it for possible execution. A cancellation cannot undo work that already ran.
 
@@ -31,9 +37,17 @@ In recaps, reported terminal cancellations have a separate total. Pending includ
 
 A retry binds the exact parent ID, request fingerprint and receipt digest. A later stop for the same goal prevents creating a child even after unrelated goals arrive. The first child preserves the objective and requests a new execution. Its predecessor's CI wait cannot authorize another wake. Repeated commands for that parent find the child ID without publishing another request. A failed child needs its own explicit retry decision. A prior legacy retry or ambiguous result needs inspection.
 
+### Polling an unchanged queue
+
+The worker, monitor and CLI check the control index as well as Git status. An ignored JSON file, hidden index entry or linked record can hide an unresolved request. Reconcile it before continuing. An old Git lock is eligible for one recovery attempt only when its path, owner, empty contents and identity agree and the process and open-file checks are conclusive. These checks cannot rule out a concurrent writer starting after the last observation.
+
+An ordinary worker keeps only the issue time for sorting while the synchronized commit and file metadata agree. It reads the request again before acting. The [polling fixture](../tests/git_control/test_agent_sync.py) checks that two unchanged sorts read one request body and that either a new head or a replacement requires another read. [Recovery](../tests/git_control/test_agent_notifications.py) checks an accepted receipt with one ledger read. Pending delivery still rechecks the ledger and the published receipt before calling back.
+
 ### What the next conversation receives
 
-The private checkpoint retains the full ordered history. The successor prompt fits in 32,768 UTF-8 bytes including its instructions. It carries counts, a shrinking window of recent records, the current goal and matching receipt, and a next action restricted to that goal. A cancelled goal stays stopped. The current goal can include up to two validated, unresolved diagnostic references. They never supply the objective. A rejected or cancelled revision cannot restore an older notice for the same case.
+Setup, wake checks and rollover read the same project settings. Each layout uses one bounded file read. The daemon requires a successful control poll before preparing a successor. It checks the linked worktree, configured remote, clean control tip and poller again at reservation and binding. A missing checkout cannot stand in for an empty queue. Direct compatibility calls without the daemon require a matching local tracking commit. This proves local agreement only. Saved proof remains readable offline. Verification, cancellation and retry also require the linked project and matching Git destinations. A change between planning and publication blocks the write.
+
+The private checkpoint retains the full ordered history. Before dispatch and rebinding, compare the recorded project and control revisions with the current branch, head and file metadata for the request, cancellation and receipt sets. Changes require reconciliation. This catches ordinary local drift and does not attest remote freshness. The successor prompt fits in 32,768 UTF-8 bytes including its instructions. It carries counts, a shrinking window of recent records, the current goal and matching receipt, and a next action restricted to that goal. A cancelled goal stays stopped. The current goal can include up to two validated, unresolved diagnostic references. They never supply the objective. A rejected or cancelled revision cannot restore an older notice for the same case.
 
 The planner reads up to five approved files from a single committed source snapshot. It checks sizes before reading the blobs and rechecks the source before dispatch and publication. For the same task and conversation, a prior verified advancement to this exact sandbox head contributes its receipt and patch digests, tested source and structured counts. Receipt messages omit raw process errors. They require the reply to echo the request ID and receipt digest. The local journal stores observed UI evidence, prompt length and hashes. Keep it private.
 
@@ -45,6 +59,8 @@ A zero exit alone cannot produce a verified isolated result. The admitted runner
 
 ## Wake decisions
 
+A tied stop takes precedence over an active continuation. A receipt for another goal or an orphan cannot end a wait early. Omitted and empty input objects share the same decision budget, including earlier reservations. A full conversation stays on hold until its binding changes. [Local recaps](../src/do_again/service/session_summary.py) count visible model and effort checks separately for pinned and unpinned routes. These observations do not establish model usage, cost or a useful decision.
+
 At the baseline, `check_liveness` selected a simulated CI send twice. Terminal CI, the same result again, an unrelated pending request and its failed receipt gave counts **1, 1, 1, 2**. The pending transition replaced the only fingerprint. No physical execution was measured.
 
 In `5fc1d89`, `service/wakes.py` reserves each event exclusively in private `wake-history`. The CI identity binds the project, accepted broker goal revision, goal ID, repository, run, authorized attempt and head. The conclusion, requesting payload, branch, bound conversation, current authority and route accompany the reservation. A changed conclusion or destination cannot grant a fresh send. A pause epoch alone cannot renew a budget. The fixed sequence stays **1, 1, 1, 1**. Older uncertain CI records remain held.
@@ -52,6 +68,8 @@ In `5fc1d89`, `service/wakes.py` reserves each event exclusively in private `wak
 The queue fence is shared with outbox writers. The daemon probes GitHub outside it and rechecks the local queue revision, active goal, settings and bounded broker status inside it before reservation and at the dispatch hook. A reservation survives loss of the mutable status mirror. There is no distributed transaction with GitHub or a web browser. A change after the last observation can leave an uncertain handoff.
 
 In `d0e4d81`, `core/progress.py` tracks repeated blockers by goal, operation inputs and decision. Only a new operator-accepted goal revision or a checked consequence can renew idle recovery. The optional private `progress_review.json` binds a decision to a goal and revision, request and receipt hashes, local terminal ledger, input identity and observed result. A correction requires an actual changed Git head. A reviewed test can narrow a finite set of alternatives even with a negative result. Timeouts, unchanged alternatives and new request IDs cannot do so. The review belongs to an independent operator or checker. The agent supplies no such judgment. See `test_repeated_negative_evidence_needs_a_consequential_review` for the synthetic contract.
+
+An incomplete receipt cannot end a wait. A request time alone cannot trigger a wake. Conflicting source and observed revisions cannot earn progress credit.
 
 ## Receipt proof
 
@@ -75,11 +93,11 @@ At `545e7b9`, 165 integrated tests passed on Apple silicon with Python 3.13.15. 
 
 ```sh
 PYTHONPATH=src:tests python3 -B -m unittest \
-  test_journal_bytes test_isolated_flow test_isolated_pre_dispatch_retry \
-  test_ci_delivery_recovery test_ci_wait_metadata test_liveness test_liveness_durable_order \
-  test_request_fingerprints test_operator_progress test_dispatch_evidence test_one_gesture_delivery \
-  test_durable_browser_unknown test_daemon test_agent_notifications test_handoff_recovery \
-  test_agent_claims test_canary_broker test_read_canary
+  git_control.test_journal_bytes isolated.test_isolated_flow isolated.test_isolated_pre_dispatch_retry \
+  service_state.test_ci_delivery_recovery service_state.test_ci_wait_metadata service_state.test_liveness service_state.test_liveness_durable_order \
+  git_control.test_request_fingerprints service_state.test_operator_progress chat.test_dispatch_evidence chat.test_one_gesture_delivery \
+  chat.test_durable_browser_unknown service_state.test_daemon git_control.test_agent_notifications chat.test_handoff_recovery \
+  git_control.test_agent_claims native.test_canary_broker native.test_read_canary
 ```
 
 - `bbba0e0` shares durable writes in `core/persistence.py`. General JSON uses UTF-8, browser JSON escapes Unicode and both retain platform line endings. Planning reservations keep ASCII escapes and LF. Publication flushes a private file, then replaces or exclusively links it, then syncs the directory where supported. Darwin tests observed those operations and interrupted writes. Power-loss behavior remains unqualified.
@@ -88,6 +106,14 @@ PYTHONPATH=src:tests python3 -B -m unittest \
 - `545e7b9` checks distribution membership and bytes. The Mac verified all 61 tracked runtime files in the npm archive and the source stage used by the sealed installer, plus isolated imports, executable launcher and two npm tests. This stage excludes runtime signing, installation and service enrollment. The wheel and sdist checks belong to hosted CI. The packaged `src/do_again/default_policy.json` owns policy. `templates/policy.json` remains a byte-checked compatibility copy because external template use is unresolved. Both were mode 100644 at blob `1039631d6cf9cc7612ef853f8634659ee00f497d`. No source was retired.
 
 For rollback keep maintenance closed. Compare the original tree at `c209d143` in an isolated checkout, restore the original package from that revision and retain the private ledgers, reservations, outbox, claims and control branch. Never run an older marker-only reader against unresolved work. Reconcile exact fingerprints, uncertainty and the installed journal before considering any later activation.
+
+### Installation and cutover safeguards
+
+Setup verifies the control checkout, one matching fetch and push destination, and an exact starting commit. Creating a missing branch requires a confirmed absence at publication. A failed lookup or an unexpected deletion cannot authorize a repair push. Wake checks require a current synchronized checkout and the poller that observed it. A stale checkout may hide a pause.
+
+Enrollment reserves the isolated destination before writing configuration. Reuse requires the bound checkout and endpoint. Installation and startup verify the packaged files. Keep interrupted staging folders and mismatched copies for inspection. Ordinary requests and receipts have a 1 MiB limit. A local ledger has 2 MiB to include its receipt and notification. An oversized terminal write preserves the previous execution record and blocks ambiguous replay.
+
+The legacy upgrade check and the session recap share a delivery snapshot. Holds, invalid records, uncertain sends and unmatched receipts remain unresolved even with an empty outbox. An offline upgrade may preserve queued requests only while stopped. Applied upgrades serialize cutover, verify the original and staged packages and check for new work after stopping. A failed stop leaves the original in place. A restart with an uncertain outcome retains both packages and the transaction journal. Reconcile the service state, package hashes and journal before another attempt. These source changes do not update a sealed installation or authorize live operation.
 
 ## Optional context during a handoff
 

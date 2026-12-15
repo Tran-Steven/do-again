@@ -154,24 +154,27 @@ class CanaryAgent(Agent):
         return head
 
     def _check_publication(self, base: str, relative: Path, value: dict) -> None:
-        if (relative != self.claim_relative(self.scope[0])
-                or (value.get("request_id"), value.get("request_fingerprint")) != self.scope
-                or value.get("agent_instance_id") != self.instance_id or self._pinned_head() != base):
-            raise OperatorError("canary can only publish its exact claim")
+        if ((value.get("request_id"), value.get("request_fingerprint")) != self.scope
+                or self._pinned_head() != base):
+            raise OperatorError("canary publication differs from its approved request")
+        if relative == self.receipt_relative(self.scope[0]):
+            self._checked_terminal(value)
+        elif relative != self.claim_relative(self.scope[0]) or value.get("agent_instance_id") != self.instance_id:
+            raise OperatorError("canary can only publish its exact claim and terminal receipt")
         self._require_clean_head(base)
 
-    def _observe_publication(self, base: str, commit: str) -> str:
+    def _observe_publication(self, base: str, commit: str, relative: Path) -> str:
         self.executor.check_authority()
         self._require_remote_tip(commit)
-        claim = self.claim_relative(self.scope[0]).as_posix()
-        if (self.require_git("rev-list", "--parents", "-1", commit).split() != [commit, base]
+        if (relative not in (self.claim_relative(self.scope[0]), self.receipt_relative(self.scope[0]))
+                or self.require_git("rev-list", "--parents", "-1", commit).split() != [commit, base]
                 or self.require_git("diff", "--no-renames", "--name-status", base, commit).splitlines()
-                != ["A\t" + claim]):
-            raise OperatorError("canary claim history diverged")
+                != ["A\t" + relative.as_posix()]):
+            raise OperatorError("canary publication history diverged")
         self._check_control_branch()
         self._fast_forward(base, commit)
         if self._pinned_head() != commit:
-            raise OperatorError("canary claim tip changed")
+            raise OperatorError("canary publication tip changed")
         return commit
 
     def publish_status(self, state: str, **extra) -> None:
@@ -191,9 +194,11 @@ class CanaryAgent(Agent):
 
     def terminal(self) -> dict:
         self.sync()
+        return self._checked_terminal(self._committed(self.control_worktree / self.receipt_relative(self.scope[0])))
+
+    def _checked_terminal(self, receipt: dict) -> dict:
         rid, fingerprint = self.scope
         claim = self._committed(self.control_worktree / self.claim_relative(rid))
-        receipt = self._committed(self.control_worktree / self.receipt_relative(rid))
         started = json.loads(ordinary_file(self.history / "started.json"))
         ledger = json.loads(ordinary_file(self.ledger_path(rid)))
         payload = receipt.get("result")

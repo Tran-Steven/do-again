@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import signal
@@ -118,6 +119,79 @@ def verify_receipt_turn(fixture, route: dict) -> None:
     cdp.evaluate(fixture, "document.querySelector('#messages').lastElementChild.previousElementSibling.lastChild.textContent += ' suffix'")
     if stable_turn(fixture, fixture.url, reservations[0], prompt, expected) is not None:
         raise RuntimeError("altered receipt suffix was accepted")
+
+
+def verify_mixed_history(fixture, route: dict) -> None:
+    from do_again.browser import cdp, runtime
+
+    cdp.evaluate(fixture, r"""(() => {
+document.body.insertAdjacentHTML('beforeend',
+    '<div data-message-id="old"><h4>You said:</h4><p>older question</p></div>' +
+    '<div data-message-author-role="assistant"><div role="alert">maximum length for this conversation</div>' +
+    '<button aria-pressed="true">Work</button><button aria-label="Stop">Stop</button></div>' +
+    '<div data-message-id="current" data-message-author-role="user">latest question</div>');
+})()""")
+    current = runtime._composer_state(fixture, "latest question")
+    if (not current["accepted"] or current["last_user_id"] != "current" or current["busy"]
+            or runtime.observe_route(current, route) != route or runtime._context_limit_warning(fixture)
+            or "latest" in runtime._assistant_snapshot(fixture)):
+        raise RuntimeError("message markup changed the observed controls, warning or turn order")
+
+
+def verify_historical_chat(fixture) -> None:
+    from do_again.browser import cdp, handoff, runtime
+
+    args = (Path("sample"), "https://github.com/example/sample.git", "operator-control")
+    header = runtime._bootstrap_header(*args)
+    prompt = handoff.prompt(runtime._bootstrap_prompt(*args, readiness_marker=None), {"handoff_token": "abc"})
+
+    def insert(first, second):
+        cdp.evaluate(fixture, "document.querySelector('#messages').replaceChildren(); addMessage('user', "
+                     + json.dumps(first) + "); addMessage('assistant', " + json.dumps(second) + ")")
+
+    insert(prompt, "DO_AGAIN_HANDOFF_READY wrong")
+    if runtime._bootstrap_acknowledged(fixture, header):
+        raise RuntimeError("historical handoff accepted a different token")
+    insert(prompt, "DO_AGAIN_HANDOFF_READY abc")
+    if (not runtime._bootstrap_acknowledged(fixture, header)
+            or runtime._bootstrap_acknowledged(fixture, header + "-other")):
+        raise RuntimeError("historical handoff was not bound to its exact project header")
+    insert(runtime._bootstrap_prompt(*args), "DO_AGAIN_PROJECT_READY")
+    if not runtime._bootstrap_acknowledged(fixture, header):
+        raise RuntimeError("historical bootstrap pair not recognized")
+
+
+def verify_archive_menu(fixture) -> None:
+    from do_again.browser import cdp, runtime
+    from do_again.browser.errors import BrowserError
+
+    cdp.evaluate(fixture, r"""(() => {
+document.body.insertAdjacentHTML('beforeend',
+    '<header><button id="options" aria-expanded="false" aria-controls="actions">More options</button></header>' +
+    '<aside><button id="unrelated">Archive</button></aside>' +
+    '<div id="actions" role="menu" hidden><button role="menuitem">Archive chat</button></div>' +
+    '<div role="status" id="result"></div>');
+const options = document.querySelector('#options');
+const menu = document.querySelector('#actions');
+const result = document.querySelector('#result');
+document.querySelector('#unrelated').onclick = () => { result.dataset.wrong = 'true'; };
+options.onclick = () => { options.setAttribute('aria-expanded', 'true'); menu.hidden = false; };
+menu.querySelector('button').onclick = () => { result.textContent = 'Chat archived'; };
+})()""")
+    try:
+        runtime._archive_chat_via_ui(fixture, recheck=lambda: cdp.evaluate(fixture, "history.replaceState(null, '', '/other')"))
+    except BrowserError:
+        pass
+    else:
+        raise RuntimeError("archive accepted navigation between the menu and action")
+    if cdp.evaluate(fixture, "document.querySelector('#result').textContent"):
+        raise RuntimeError("archive clicked after a redirect")
+    cdp.evaluate(fixture, "history.replaceState(null, '', " + json.dumps(fixture.url)
+                 + "); document.querySelector('#options').setAttribute('aria-expanded','false');"
+                 + " document.querySelector('#actions').hidden=true")
+    if (runtime._archive_chat_via_ui(fixture, recheck=lambda: None) != "archive_confirmed"
+            or cdp.evaluate(fixture, "document.querySelector('#result').dataset.wrong")):
+        raise RuntimeError("archive lost its menu binding")
 
 
 def kill_browser(pid: int) -> None:
@@ -237,6 +311,10 @@ def run_smoke() -> int:
                     raise RuntimeError(f"{variant} accepted a reply to a later user")
                 if _context_limit_warning(fixture):
                     raise RuntimeError(f"{variant} quoted limit text caused a false rollover")
+                verify_historical_chat(fixture)
+                verify_mixed_history(fixture, route)
+                if variant == "modern":
+                    verify_archive_menu(fixture)
                 cdp.evaluate(fixture, "const alert = document.createElement('div'); alert.setAttribute('role','alert'); alert.textContent='maximum length for this conversation'; document.body.append(alert)")
                 if not _context_limit_warning(fixture):
                     raise RuntimeError(f"{variant} limit alert was not detected")

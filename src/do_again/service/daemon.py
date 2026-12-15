@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from secrets import token_hex
 import re
 import signal
@@ -21,6 +20,7 @@ from ..browser import (
     stop_if_unused,
 )
 from ..core.agent import Agent
+from ..core.control import CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, read_journal
 from ..core.persistence import reserve_bytes, sync_directory
 from ..core.schema import OperatorError, atomic_json, canonical_json, request_fingerprint, utc_now
 from ..browser import cdp
@@ -32,6 +32,9 @@ from .runtime import runtime_layout
 from .liveness import check_liveness
 from . import receipt_proof
 from ..supervisor import admission
+
+
+DELIVERY_HISTORY_BYTES = 64 * CONTROL_RECORD_BYTES
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -78,22 +81,22 @@ def _receipt_fingerprint(receipt: dict[str, Any]) -> str:
     return request_fingerprint(receipt)
 
 
-def _delivered_receipts(state_dir: Path) -> dict[str, str]:
-    path = state_dir / "browser_deliveries.json"
-    if path.is_symlink():
-        raise BrowserError("indirect delivery ledger")
-    if not path.exists():
-        return {}
-    value = _read_outbox(path)
+def _delivery_history(state_dir: Path) -> dict:
+    value = _optional_record(state_dir / "browser_deliveries.json", limit=DELIVERY_HISTORY_BYTES)
+    if value is None:
+        return {"receipts": {}}
     receipts = value.get("receipts")
-    if value.get("schema_version") != 1 or not isinstance(receipts, dict) or any(
-        not isinstance(key, str)
-        or not isinstance(fingerprint, str)
-        or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
-        for key, fingerprint in receipts.items()
-    ):
+    if (type(value.get("schema_version")) is not int or value["schema_version"] != 1
+            or not isinstance(receipts, dict) or any(
+                not isinstance(key, str) or not isinstance(fingerprint, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                for key, fingerprint in receipts.items())):
         raise BrowserError("invalid durable browser delivery record")
-    return receipts
+    return value
+
+
+def _delivered_receipts(state_dir: Path) -> dict[str, str]:
+    return _delivery_history(state_dir)["receipts"]
 
 
 def _valid_receipt_id(request_id: str) -> bool:
@@ -106,15 +109,15 @@ def _stored_reply(repo: Path, receipts: list[dict], state: dict, stored: dict) -
             or stored.get("receipts") != source.get("receipt_fingerprints")
             or stored.get("request_fingerprints") != source.get("request_fingerprints")
             or stored.get("journal_sha256") != request_fingerprint(state)
-            or stored.get("journal") != state):
+            or request_fingerprint(stored.get("journal")) != stored.get("journal_sha256")):
         raise BrowserSubmissionUncertain("delivery fingerprint lacks a matching committed confirmation")
     headers = {"receipts", "request_fingerprints", "journal", "journal_sha256"}
     record = {k: v for k, v in stored.items() if k not in headers}
     receipt_proof.validate_confirmation(repo, receipts, source, mode, record)
 
 
-def _confirmed_callback(repo: Path | None, state_dir: Path, rid: str, delivered: dict) -> None:
-    history = _read_outbox(state_dir / "browser_deliveries.json").get("confirmations")
+def _confirmed_callback(repo: Path | None, state_dir: Path, rid: str, snapshot: dict) -> None:
+    history = snapshot.get("confirmations")
     if repo is None or not isinstance(history, dict):
         raise BrowserSubmissionUncertain("missing prior confirmation")
     matches = [(seal, entry) for seal, entry in history.items()
@@ -131,11 +134,9 @@ def _confirmed_callback(repo: Path | None, state_dir: Path, rid: str, delivered:
         raise BrowserSubmissionUncertain("invalid confirmed receipt list")
     receipts = []
     for item in ids:
-        row = _read_outbox(state_dir / "ledger" / (item + ".json")).get("receipt")
-        if (not isinstance(row, dict) or row.get("request_id") != item
-                or _receipt_fingerprint(row) != delivered.get(item)):
+        row = _terminal_receipt(state_dir, item)
+        if _receipt_fingerprint(row) != snapshot["receipts"].get(item):
             raise BrowserSubmissionUncertain("confirmed terminal ledger changed")
-        _match_terminal(state_dir, row)
         receipts.append(row)
     _stored_reply(repo, receipts, state, entry)
     if state.get("ack_probe", state)["reservation_sha256"] != seal:
@@ -151,13 +152,13 @@ def _queue_receipt(state_dir: Path, receipt: dict[str, Any], *, repo: Path | Non
         hold = state_dir / "browser_delivery_holds" / (request_id + ".json")
         if hold.exists() or hold.is_symlink() or hold.parent.is_symlink():
             raise BrowserSubmissionUncertain("delivery confirmation requires independent reconciliation")
-        accepted = _delivered_receipts(state_dir)
-        delivered = accepted.get(request_id)
+        snapshot = _delivery_history(state_dir)
+        delivered = snapshot["receipts"].get(request_id)
         if delivered is not None:
             if delivered != fingerprint:
                 raise BrowserError("browser receipt conflicts with its delivered content")
             try:
-                _confirmed_callback(repo, state_dir, request_id, accepted)
+                _confirmed_callback(repo, state_dir, request_id, snapshot)
             except (BrowserError, KeyError, ValueError, TypeError, OSError, AttributeError):
                 record = dict(schema_version=1, request_id=request_id, receipt_fingerprint=fingerprint,
                               state="uncertain_prior_delivery")
@@ -171,7 +172,7 @@ def _queue_receipt(state_dir: Path, receipt: dict[str, Any], *, repo: Path | Non
             if _receipt_fingerprint(_read_outbox(path)) != fingerprint:
                 raise BrowserError("browser receipt conflicts with its queued content")
             return path
-        atomic_json(path, receipt)
+        atomic_json(path, receipt, max_bytes=CONTROL_RECORD_BYTES)
         return path
 
 
@@ -182,36 +183,51 @@ def _pending_outbox(state_dir: Path) -> list[Path]:
     return sorted(outbox.glob("*.json"), key=lambda path: (path.stat().st_mtime_ns, path.name))
 
 
-def _read_outbox(path: Path) -> dict[str, Any]:
-    if path.is_symlink() or path.parent.is_symlink():
-        raise BrowserError("indirect outbox path")
+def _read_outbox(path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise BrowserError(f"invalid browser outbox item {path}: {exc}") from exc
-    if not isinstance(value, dict):
-        raise BrowserError(f"browser outbox item must be an object: {path}")
-    return value
+        return read_journal(path, "browser delivery evidence", limit=limit)
+    except OperatorError as exc:
+        raise BrowserError("invalid browser delivery evidence") from exc
 
 
-def _match_terminal(state_dir: Path, receipt: dict) -> None:
-    rid = receipt["request_id"]
+def _optional_record(path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> dict | None:
+    if path.parent.is_symlink():
+        raise BrowserError("indirect browser evidence")
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BrowserError("inaccessible browser delivery evidence") from exc
+    return _read_outbox(path, limit=limit)
+
+
+def _terminal_receipt(state_dir: Path, rid: str) -> dict:
     path = state_dir / "ledger" / f"{rid}.json"
-    if not path.is_file():
+    ledger = _optional_record(path, limit=LEDGER_RECORD_BYTES)
+    if ledger is None or ledger.get("state") != "terminal":
         raise BrowserSubmissionUncertain("queued receipt has no terminal ledger")
-    ledger = _read_outbox(path)
+    receipt = ledger.get("receipt")
+    if not isinstance(receipt, dict) or receipt.get("request_id") != rid:
+        raise BrowserSubmissionUncertain("terminal ledger contains a different receipt")
     request = receipt.get("request_fingerprint")
     detail = receipt.get("result")
     if (not isinstance(request, str) or not re.fullmatch("[0-9a-f]{64}", request)
-            or ledger.get("state") != "terminal" or ledger.get("receipt") != receipt
             or ledger.get("request_fingerprint") != request
             or (isinstance(detail, dict) and detail.get("request_fingerprint", request) != request)):
         raise BrowserSubmissionUncertain("queued receipt or request fingerprint differs from the terminal ledger")
+    return receipt
 
 
-def _drain_browser_outbox(repo: Path, state_dir: Path) -> int:
+def _match_terminal(state_dir: Path, receipt: dict) -> None:
+    terminal = _terminal_receipt(state_dir, receipt["request_id"])
+    if _receipt_fingerprint(terminal) != _receipt_fingerprint(receipt):
+        raise BrowserSubmissionUncertain("queued receipt differs from the terminal ledger")
+
+
+def _drain_browser_outbox(repo: Path, state_dir: Path, *, agent: Agent | None = None) -> int:
     with _file_lock(state_dir / "browser_delivery.lock", timeout=600.0):
-        return _drain_browser_outbox_locked(repo, state_dir)
+        return _drain_browser_outbox_locked(repo, state_dir, agent=agent)
 
 
 def _uncertain_delivery_path(state_dir: Path) -> Path:
@@ -219,13 +235,10 @@ def _uncertain_delivery_path(state_dir: Path) -> Path:
 
 
 def _read_uncertain_delivery(state_dir: Path) -> dict[str, Any]:
-    if _uncertain_delivery_path(state_dir).is_symlink():
-        raise BrowserError("indirect delivery reservation")
-    try:
-        value = json.loads(_uncertain_delivery_path(state_dir).read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    value = _optional_record(_uncertain_delivery_path(state_dir))
+    if value is None:
         return {}
-    if not isinstance(value, dict) or not isinstance(value.get("request_ids"), list):
+    if not isinstance(value.get("request_ids"), list):
         raise BrowserError("invalid durable browser submission uncertainty record")
     return value
 
@@ -250,7 +263,8 @@ def _acknowledge_uncertain_batch(
     with _file_lock(state_dir / "browser_outbox.lock", timeout=30.0):
         state = _read_uncertain_delivery(state_dir)
         expected = state.get("receipt_fingerprints") or {}
-        delivered = _delivered_receipts(state_dir)
+        snapshot = _delivery_history(state_dir)
+        delivered = snapshot["receipts"]
         if (not paths or state.get("request_ids") != [p.stem for p in paths]
                 or set(expected) != set(state["request_ids"])
                 or any(path != _browser_outbox_dir(state_dir) / (path.stem + ".json") for path in paths)):
@@ -270,17 +284,15 @@ def _acknowledge_uncertain_batch(
             fingerprints[path.stem] = fingerprint
         receipts = []
         for path in paths:
-            terminal = _read_outbox(state_dir / "ledger" / (path.stem + ".json")).get("receipt")
-            if (not isinstance(terminal, dict) or terminal.get("request_id") != path.stem
-                    or _receipt_fingerprint(terminal) != fingerprints[path.stem]):
+            terminal = _terminal_receipt(state_dir, path.stem)
+            if _receipt_fingerprint(terminal) != fingerprints[path.stem]:
                 raise BrowserSubmissionUncertain("terminal ledger changed during delivery cleanup")
-            _match_terminal(state_dir, terminal)
             receipts.append(terminal)
         source, mode = _confirmation_source(repo, receipts, state)
         if source is None:
             raise BrowserSubmissionUncertain("no matching probe reservation")
         ledger = state_dir / "browser_deliveries.json"
-        history = _read_outbox(ledger).get("confirmations", {}) if ledger.exists() else {}
+        history = snapshot.get("confirmations", {})
         seal = source["reservation_sha256"]
         if not isinstance(history, dict):
             raise BrowserSubmissionUncertain("invalid confirmation history")
@@ -299,7 +311,7 @@ def _acknowledge_uncertain_batch(
             atomic_json(ledger, {
                 "schema_version": 1, "receipts": delivered, "confirmations": history,
                 "last_dispatch": state["dispatch"], "last_confirmation": confirmation.record,
-            })
+            }, max_bytes=DELIVERY_HISTORY_BYTES)
         else:
             _stored_reply(repo, receipts, state, history.get(seal))
         for path in paths:
@@ -310,10 +322,11 @@ def _acknowledge_uncertain_batch(
     _record_browser_state(state_dir, "queued" if _pending_outbox(state_dir) else "ready")
 
 
-def _check_unreserved_outbox(state_dir: Path) -> None:
+def _check_unreserved_outbox(state_dir: Path) -> list[Path]:
     with _file_lock(state_dir / "browser_outbox.lock", timeout=30.0):
         delivered = _delivered_receipts(state_dir)
-        for path in _pending_outbox(state_dir):
+        pending = _pending_outbox(state_dir)
+        for path in pending:
             hold = state_dir / "browser_delivery_holds" / path.name
             if hold.exists() or hold.is_symlink() or hold.parent.is_symlink():
                 raise BrowserSubmissionUncertain("cannot replay unresolved delivery")
@@ -323,14 +336,16 @@ def _check_unreserved_outbox(state_dir: Path) -> None:
             if _receipt_fingerprint(_read_outbox(path)) != fingerprint:
                 raise BrowserError("browser receipt conflicts with its delivered content")
             raise BrowserSubmissionUncertain("delivered item remains queued without its recovery journal")
+        return pending[:20]
 
 
 def _pre_dispatch(state_dir: Path, paths: list[Path], receipts: list[dict],
                   write, *, original: dict | None = None) -> None:
     with _file_lock(state_dir / "browser_outbox.lock", timeout=5.0):
-        if _read_uncertain_delivery(state_dir) != (original or {}):
+        if request_fingerprint(_read_uncertain_delivery(state_dir)) != request_fingerprint(original or {}):
             raise BrowserSubmissionUncertain("receipt reservation changed before dispatch")
-        if [_read_outbox(path) for path in paths] != receipts:
+        if len(paths) != len(receipts) or any(_receipt_fingerprint(_read_outbox(path)) != _receipt_fingerprint(receipt)
+                                            for path, receipt in zip(paths, receipts, strict=True)):
             raise BrowserSubmissionUncertain("receipt contents changed before dispatch")
         for receipt in receipts:
             _match_terminal(state_dir, receipt)
@@ -348,7 +363,8 @@ def _start_probe(repo: Path, state_dir: Path, state: dict, paths: list[Path],
     proof = {"control_branch": branch}
     pending = dict(state, ack_probe_token=token, ack_probe_phase="uncertain")
     path = _uncertain_delivery_path(state_dir)
-    _pre_dispatch(state_dir, paths, receipts, lambda: atomic_json(path, pending), original=state)
+    _pre_dispatch(state_dir, paths, receipts, lambda: atomic_json(path, pending, max_bytes=CONTROL_RECORD_BYTES),
+                  original=state)
 
     def persist_probe() -> None:
         def write() -> None:
@@ -357,7 +373,7 @@ def _start_probe(repo: Path, state_dir: Path, state: dict, paths: list[Path],
             if proof.get("observed_route") != state["dispatch"]["observed_route"]:
                 raise BrowserSubmissionUncertain("probe route differs from the original")
             row = receipt_proof.reservation(repo, receipts, token, "probe", state["chat_url"], proof, time.time())
-            atomic_json(path, dict(pending, ack_probe=row))
+            atomic_json(path, dict(pending, ack_probe=row), max_bytes=CONTROL_RECORD_BYTES)
 
         _pre_dispatch(state_dir, paths, receipts, write, original=pending)
 
@@ -427,12 +443,11 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
     raise BrowserSubmissionUncertain("Awaiting a stable acknowledgment to the reserved receipt turn")
 
 
-def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
+def _drain_browser_outbox_locked(repo: Path, state_dir: Path, *, agent: Agent | None = None) -> int:
     uncertain = _read_uncertain_delivery(state_dir)
     if uncertain:
         return _reconcile_uncertain_delivery(repo, state_dir, uncertain)
-    _check_unreserved_outbox(state_dir)
-    paths = _pending_outbox(state_dir)[:20]
+    paths = _check_unreserved_outbox(state_dir)
     if not paths:
         _record_browser_state(state_dir, "ready")
         return 0
@@ -447,6 +462,13 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
     dispatch = {}
     journal = _uncertain_delivery_path(state_dir)
 
+    def poll_head(control: Path, branch: str, remote: str) -> str | None:
+        if (agent is None or agent.stop_requested or agent.repo != repo or agent.state_dir != state_dir
+                or agent.control_worktree != control or agent.branch != branch or agent.remote != remote):
+            return None
+        admission.require_active(repo, timeout=3.0)
+        return agent.synced_control_head()
+
     def record_dispatch(chat_url: str) -> None:
         def write() -> None:
             admission.require_active(repo, timeout=3.0)
@@ -460,7 +482,7 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
     ensure_browser_running(verify_auth=True)
     try:
         outcome = notify_receipts(repo, receipts, before_dispatch=record_dispatch,
-                                  reservation_id=token, evidence=dispatch)
+                                  reservation_id=token, evidence=dispatch, poll_head=poll_head)
     except BrowserError as exc:
         if not journal.exists() and (
             isinstance(exc, BrowserAuthRequired)
@@ -484,6 +506,7 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
 
 def _browser_monitor(
     *,
+    agent: Agent,
     repo: Path,
     state_dir: Path,
     stop_event: threading.Event,
@@ -491,9 +514,9 @@ def _browser_monitor(
 ) -> None:
     while not stop_event.is_set():
         try:
-            delivered = _drain_browser_outbox(repo, state_dir)
+            delivered = _drain_browser_outbox(repo, state_dir, agent=agent)
             if not delivered and not _pending_outbox(state_dir):
-                check_liveness(repo, runtime_layout(repo).control_worktree, state_dir)
+                check_liveness(repo, agent.control_worktree, state_dir, agent=agent)
             delay = 3.0 if delivered else 30.0
         except BrowserSubmissionUncertain as exc:
             _record_browser_state(state_dir, "submission_uncertain", error=str(exc))
@@ -540,6 +563,11 @@ def main(argv: list[str] | None = None) -> int:
     if canary.reserved(state_dir) or (isinstance(layout.state_dir, Path) and canary.reserved(layout.state_dir)):
         return 2
     browser_enabled = layout.browser_enabled
+    if browser_enabled and not args.once and (
+        Path(args.control_worktree).resolve() != layout.control_worktree
+        or state_dir != layout.state_dir or args.branch != layout.branch or args.remote != layout.remote
+    ):
+        raise OperatorError("browser monitor requires the configured control checkout, state, branch and remote")
 
     browser_monitor_stop = threading.Event()
     browser_work = threading.Event()
@@ -588,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
         browser_thread = threading.Thread(
             target=_browser_monitor,
             kwargs={
+                "agent": agent,
                 "repo": repo,
                 "state_dir": state_dir,
                 "stop_event": browser_monitor_stop,
@@ -613,11 +642,12 @@ def main(argv: list[str] | None = None) -> int:
         result = agent.run(once=args.once)
         if browser_enabled and args.once and _pending_outbox(state_dir):
             try:
-                _drain_browser_outbox(repo, state_dir)
+                _drain_browser_outbox(repo, state_dir, agent=agent)
             except Exception:
                 pass
         return result
     finally:
+        agent.stop_requested = True
         browser_monitor_stop.set()
         browser_work.set()
         if browser_thread is not None:

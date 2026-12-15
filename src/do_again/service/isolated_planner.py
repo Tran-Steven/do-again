@@ -20,7 +20,8 @@ from ..browser.errors import BrowserError, BrowserSubmissionUncertain
 from ..core.persistence import reserve_bytes, sync_directory
 from ..core.schema import OperatorError, atomic_json, parse_utc, request_fingerprint, unique_object, utc_now
 from .isolated_cycle import _git, _path, TEST_COMMANDS
-from .isolated_worker import _journal, _load_verified_receipt, create_isolated_worker
+from ..core.control import read_journal
+from .isolated_worker import _load_verified_receipt, create_isolated_worker
 
 
 def _digest(value: object) -> str:
@@ -90,7 +91,7 @@ def _dispatch_once(repo: Path, bound: str, prompt: str, path: Path, entry: dict,
     target, _ = runtime.wait_for_authenticated(port, chat_url=bound, target=target, timeout=30.0)
     runtime.check_destination(bound, target.url)
     if retry is not None:
-        if _digest(_journal(path, "pre-dispatch retry")) != _digest(retry):
+        if _digest(read_journal(path, "pre-dispatch retry")) != _digest(retry):
             raise OperatorError("pre-dispatch evidence changed during browser preparation")
         atomic_json(path, entry)
     else:
@@ -101,7 +102,7 @@ def _dispatch_once(repo: Path, bound: str, prompt: str, path: Path, entry: dict,
         runtime.check_project_target(repo, bound, route)
         if before_send is not None:
             before_send()
-        if (entry["state"] != "reserved" or _journal(path, "dispatch reservation") != entry
+        if (entry["state"] != "reserved" or read_journal(path, "dispatch reservation") != entry
                 or not _dispatch_matches(dict(entry, dispatch=dispatch), answered=False)):
             raise BrowserSubmissionUncertain("missing or changed Chat dispatch reservation")
         entry.update(dispatch=dispatch.copy(), state="dispatch_started", dispatched_at_utc=utc_now().isoformat())
@@ -113,11 +114,11 @@ def _dispatch_once(repo: Path, bound: str, prompt: str, path: Path, entry: dict,
             expected_chat_url=bound, required_route=route, evidence=dispatch, verify_reservation=True)
     except BrowserError as exc:
         if (entry["state"] == "reserved" and not dispatch and not isinstance(exc, BrowserSubmissionUncertain)
-                and _journal(path, "dispatch reservation") == entry):
+                and read_journal(path, "dispatch reservation") == entry):
             entry.update(state="pre_dispatch_failed", pre_dispatch_error=type(exc).__name__)
             atomic_json(path, entry)
         raise
-    if entry["state"] != "dispatch_started" or _journal(path, "dispatch reservation") != entry:
+    if entry["state"] != "dispatch_started" or read_journal(path, "dispatch reservation") != entry:
         raise OperatorError("response lacks the dispatch boundary")
     runtime.check_destination(bound, result.get("chat_url") or "")
     runtime.check_project_target(repo, bound, route)
@@ -154,7 +155,7 @@ def _require_prior_ack(agent, previous: dict) -> None:
     path = agent.state_dir / "receipt-reports" / (request_id + ".json")
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         raise OperatorError("previous isolated receipt awaits acknowledgment")
-    entry = _journal(path, "prior receipt acknowledgment")
+    entry = read_journal(path, "prior receipt acknowledgment")
     receipt = agent.receipt_payload(request_id)
     if not _ack_matches_plan(entry, previous, receipt):
         raise OperatorError("previous isolated receipt is unacknowledged or changed")
@@ -293,7 +294,7 @@ def _history(agent, call_id: str, context: str, *, resume: bool):
         raise OperatorError("unsafe planning directory")
     published, retry, existing = [], None, None
     for file in sorted(directory.glob("isolated-*.json")):
-        previous = _journal(file, "prior planning intent")
+        previous = read_journal(file, "prior planning intent")
         if (not re.fullmatch(r"isolated-[a-f0-9]{24}", file.stem)
                 or previous.get("request_id") != file.stem):
             raise OperatorError("invalid prior planning identity")
@@ -342,7 +343,7 @@ def _prior_result(agent, published, head, goal, conversation):
         path = directory / (rid + ".json")
         if not path.exists() and not path.is_symlink():
             continue
-        advance = _journal(path, "prior isolated advancement")
+        advance = read_journal(path, "prior isolated advancement")
         if advance.get("sandbox_commit") != head:
             continue
         receipt = _load_verified_receipt(agent, rid, refresh=False)

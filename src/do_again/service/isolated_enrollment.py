@@ -6,12 +6,16 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import time
 
 from ..browser import runtime
-from ..core.schema import OperatorError, atomic_json, utc_now
+from ..core.control import origin_digest, read_journal, verify_control_checkout
+from ..core.persistence import exclusive_guard, reserve_bytes
+from ..core.schema import OperatorError, atomic_json, canonical_json, utc_now
 from .isolated_auto import run_isolated_auto
 from .isolated_cycle import FIXED_TEST_SUITES, IMAGE_RE, _git
 from .isolated_cycle import _path
+from .runtime import _branch_creation_args
 
 
 def _read_committed_source(repo: Path, paths: list[str]) -> tuple[str, list[dict]]:
@@ -99,19 +103,11 @@ def _require_private_root(root: Path) -> None:
 
 
 def _read_object(path: Path) -> dict:
-    if path.is_symlink() or not path.is_file():
-        raise OperatorError("isolated metadata is missing or aliased")
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise OperatorError("isolated metadata cannot be read") from exc
-    if not isinstance(value, dict):
-        raise OperatorError("isolated metadata must be a JSON object")
-    return value
+    return read_journal(path, "isolated metadata")
 
 
 def _remote_git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    environment = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    environment = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     try:
         result = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null",
@@ -137,10 +133,28 @@ def _check_image(image: str) -> None:
         raise OperatorError("pinned offline test image is not installed")
 
 
+def _config_digest(config: dict) -> str:
+    return hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _require_origin(repo: Path, digest: str | None) -> None:
+    if not digest or origin_digest(repo, "origin") != digest:
+        raise OperatorError("isolated enrollment lacks a matching approved origin")
+
+
+def require_enrollment_binding(layout: dict, config: dict) -> None:
+    """Gate active use separately from offline inspection and stopping a service."""
+    repo, control = layout["source_repo"], layout["control_worktree"]
+    expected = config.get("origin_sha256")
+    _require_origin(repo, expected)
+    verify_control_checkout(repo, control, detached=True)
+    _require_origin(control, expected)
+
+
 def enrolled_config(source_repo: Path) -> tuple[dict, dict]:
     layout = _private_layout(source_repo)
     config = _read_object(layout["config_path"])
-    if (config.get("schema_version") != 1
+    if (type(config.get("schema_version")) is not int or config["schema_version"] != 1
             or config.get("source_repo") != str(layout["source_repo"])
             or config.get("state_dir") != str(layout["state_dir"])
             or config.get("control_worktree") != str(layout["control_worktree"])
@@ -149,16 +163,19 @@ def enrolled_config(source_repo: Path) -> tuple[dict, dict]:
         raise OperatorError("isolated enrollment belongs to a different checkout or control path")
     if (not isinstance(config.get("files"), list)
             or not 1 <= len(config["files"]) <= 5
-            or not isinstance(config.get("goal"), str)
-            or not isinstance(config.get("cycles"), int)
+            or not all(isinstance(name, str) and name for name in config["files"])
+            or len(set(config["files"])) != len(config["files"])
+            or not isinstance(config.get("goal"), str) or not 1 <= len(config["goal"].strip()) <= 2000
+            or type(config.get("cycles")) is not int
             or not 1 <= config["cycles"] <= 10
-            or config.get("test_suite") not in set(FIXED_TEST_SUITES)):
+            or not isinstance(config.get("test_suite"), str) or config["test_suite"] not in FIXED_TEST_SUITES):
         raise OperatorError("isolated enrollment has invalid bounded policy")
     journal = _read_object(layout["journal_path"])
-    digest = hashlib.sha256(
-        json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    if (journal.get("state") != "configured"
+    digest = _config_digest(config)
+    if (type(journal.get("schema_version")) is not int or journal["schema_version"] != 1
+            or journal.get("state") != "configured"
+            or journal.get("source_repo") != config["source_repo"]
+            or journal.get("origin_sha256") != config.get("origin_sha256")
             or journal.get("branch") != config["branch"]
             or journal.get("original_head") != config.get("original_head")
             or journal.get("config_sha256") != digest):
@@ -189,6 +206,7 @@ def enroll_isolated_project(*, source_repo: Path, image: str, goal: str,
         "control_worktree": str(layout["control_worktree"]),
         "state_dir": str(layout["state_dir"]),
         "remote": "origin",
+        "origin_sha256": origin_digest(repo, "origin"),
         "branch": layout["branch"],
         "image": image,
         "goal": goal.strip(),
@@ -200,73 +218,95 @@ def enroll_isolated_project(*, source_repo: Path, image: str, goal: str,
         "automatic_merge": False,
         "application_submissions": False,
     }
-    if layout["config_path"].exists() or layout["config_path"].is_symlink():
-        previous_layout, previous = enrolled_config(repo)
-        if previous != config:
-            raise OperatorError("existing isolated enrollment differs; no overwrite")
-        return {"state": "already_configured", "branch": config["branch"],
-                "source_repo": str(repo), "ready": True}
-    remote = _remote_git(repo, "remote", "get-url", "origin").stdout.decode().strip()
-    if not remote:
-        raise OperatorError("origin remote is not configured")
-    _remote_git(repo, "ls-remote", "origin", "HEAD")
-    branch = layout["branch"]
-    remote_ref = "refs/heads/" + branch
     _require_private_root(layout["root"])
+    try:
+        with exclusive_guard(layout["root"] / "enrollment.lock", time.monotonic()) as acquired:
+            if not acquired:
+                raise OperatorError("another isolated enrollment is in progress")
+            return _enroll_reserved(layout, config)
+    except OSError as exc:
+        raise OperatorError("could not secure isolated enrollment state") from exc
+
+
+def _enroll_reserved(layout: dict, config: dict) -> dict:
+    repo, head, branch = layout["source_repo"], config["original_head"], config["branch"]
+    journal_path, config_path = layout["journal_path"], layout["config_path"]
+    journal = _read_object(journal_path) if os.path.lexists(journal_path) else None
+    saved = os.path.lexists(config_path)
+    digest = _config_digest(config)
+    if saved:
+        if not journal or _config_digest(_read_object(config_path)) != digest:
+            raise OperatorError("existing isolated enrollment differs; no overwrite")
+        if journal.get("state") == "configured":
+            previous_layout, previous = enrolled_config(repo)
+            require_enrollment_binding(previous_layout, previous)
+            return {"state": "already_configured", "branch": branch, "source_repo": str(repo), "ready": True}
+
+    identity = dict(schema_version=1, state="reserved", source_repo=str(repo), original_head=head,
+                    branch=branch, config_sha256=digest, origin_sha256=config["origin_sha256"])
+    if journal is None:
+        journal = dict(identity, recorded_at_utc=utc_now().isoformat())
+        reserve_bytes(journal_path, canonical_json(journal) + b"\n")
+    elif (type(journal.get("schema_version")) is not int or not journal.get("recorded_at_utc")
+          or any(journal.get(k) != v for k, v in identity.items())):
+        raise OperatorError("prior isolated setup attempt is incomplete or inconsistent")
+
     _require_private_root(layout["state_dir"])
-    intended = {
-        "schema_version": 1,
-        "state": "reserved",
-        "source_repo": str(repo),
-        "original_head": head,
-        "branch": branch,
-        "config_sha256": hashlib.sha256(
-            json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest(),
-        "recorded_at_utc": utc_now().isoformat(),
-    }
-    journal_path = layout["journal_path"]
-    if journal_path.exists() or journal_path.is_symlink():
-        existing = _read_object(journal_path)
-        if (existing.get("state") != "reserved"
-                or any(existing.get(k) != intended.get(k)
-                       for k in ("source_repo", "original_head", "branch", "config_sha256"))):
-            raise OperatorError("prior isolated setup attempt is incomplete or inconsistent")
-    else:
-        atomic_json(journal_path, intended)
-    if _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != head:
-        raise OperatorError("source HEAD changed before isolated branch creation")
-    result = _remote_git(repo, "ls-remote", "--heads", "origin", branch).stdout.decode().strip()
-    if result:
-        remote_head = result.split("\t", 1)[0]
-        if remote_head != head:
-            raise OperatorError("dedicated control branch exists with unexpected history")
-    else:
-        _remote_git(repo, "push", "origin", head + ":" + remote_ref)
-    control = layout["control_worktree"]
-    if control.is_symlink():
-        raise OperatorError("isolated control worktree cannot be an alias")
-    if control.exists():
-        if _git(control, "status", "--porcelain").stdout.strip():
-            raise OperatorError("existing isolated control worktree is dirty")
-    else:
-        _remote_git(repo, "fetch", "--quiet", "origin", branch)
-        _git(repo, "worktree", "add", "--detach", str(control), "FETCH_HEAD")
-    if _git(control, "rev-parse", "HEAD").stdout.decode().strip() != head:
-        raise OperatorError("isolated control worktree starts from an unexpected commit")
-    atomic_json(layout["config_path"], config)
-    intended["state"] = "configured"
-    intended["configured_at_utc"] = utc_now().isoformat()
-    atomic_json(journal_path, intended)
+    _prepare_control(layout, config, journal, saved)
+    if canonical_json(_read_object(journal_path)) != canonical_json(journal):
+        raise OperatorError("isolated enrollment reservation changed")
+    if not saved:
+        reserve_bytes(config_path, canonical_json(config) + b"\n")
+    if _config_digest(_read_object(config_path)) != digest:
+        raise OperatorError("isolated enrollment configuration changed")
+    atomic_json(journal_path, dict(journal, state="configured", configured_at_utc=utc_now().isoformat()))
     return {
         "state": "configured", "branch": branch,
-        "source_repo": str(repo), "control_worktree": str(control),
+        "source_repo": str(repo), "control_worktree": str(layout["control_worktree"]),
         "ready": True, "legacy_controller_modified": False,
     }
 
 
+def _prepare_control(layout: dict, config: dict, journal: dict, saved: bool) -> None:
+    repo, control = layout["source_repo"], layout["control_worktree"]
+    head, remote_ref = config["original_head"], "refs/heads/" + config["branch"]
+    if os.path.lexists(control):
+        require_enrollment_binding(layout, config)
+        if (_git(control, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none").stdout
+                or _git(control, "rev-parse", "HEAD").stdout.decode().strip() != head):
+            raise OperatorError("existing isolated control worktree is dirty or at another commit")
+    _require_origin(repo, config["origin_sha256"])
+    probe = ("ls-remote", "--heads", "origin", remote_ref)
+    expected = f"{head}\t{remote_ref}"
+    result = _remote_git(repo, *probe).stdout.decode().strip()
+    if result and result != expected:
+        raise OperatorError("dedicated control branch exists with unexpected history")
+    if not result:
+        if saved or os.path.lexists(control):
+            raise OperatorError("cannot recreate a missing isolated control branch")
+        if canonical_json(_read_object(layout["journal_path"])) != canonical_json(journal):
+            raise OperatorError("isolated enrollment reservation changed")
+        if _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != head:
+            raise OperatorError("source HEAD changed before isolated branch creation")
+        _require_origin(repo, config["origin_sha256"])
+        _remote_git(repo, *_branch_creation_args("origin", remote_ref, head))
+    if not os.path.lexists(control):
+        _require_origin(repo, config["origin_sha256"])
+        _remote_git(repo, "fetch", "--quiet", "--no-tags", "origin", remote_ref)
+        if _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.decode().strip() != head:
+            raise OperatorError("isolated control branch changed during enrollment")
+        _git(repo, "worktree", "add", "--detach", str(control), f"{head}^{{commit}}")
+    require_enrollment_binding(layout, config)
+    if _remote_git(repo, *probe).stdout.decode().strip() != expected:
+        raise OperatorError("isolated control branch changed during enrollment")
+    if (_git(control, "rev-parse", "HEAD").stdout.decode().strip() != head
+            or _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != head):
+        raise OperatorError("unexpected isolated control or source commit")
+
+
 def run_enrolled_isolated(source_repo: Path) -> dict:
     layout, config = enrolled_config(source_repo)
+    require_enrollment_binding(layout, config)
     repo = layout["source_repo"]
     if runtime._chat_id(str(runtime.project_record(repo).get("chat_url") or "")) != config["conversation_id"]:
         raise OperatorError("bound project ChatGPT conversation changed after isolated enrollment")
