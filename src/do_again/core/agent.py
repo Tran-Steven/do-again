@@ -22,9 +22,10 @@ from typing import Any, Callable
 from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
 from .control import (
-    CONTROL_RECORD_BYTES, CONTROL_STATUS, cancellation_status, clean_control_head, control_git,
-    control_records_at, control_stat, push_control, single_path_commit,
+    CONTROL_RECORD_BYTES, CONTROL_STATUS, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head, control_git,
+    control_records_at, control_stat, push_control, read_journal, single_path_commit,
 )
+from .persistence import replace_bytes
 from .progress import receipt_status
 from .schema import (
     OperatorError,
@@ -37,6 +38,18 @@ from .schema import (
     utc_now,
     validate_request,
 )
+
+
+def _ledger_bytes(value: dict) -> bytes:
+    """Preflight the exact on-disk journal encoding before a write or callback."""
+    try:
+        text = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+        raw = text.replace("\n", os.linesep).encode("utf-8")
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise OperatorError("invalid execution ledger") from exc
+    if len(raw) > LEDGER_RECORD_BYTES:
+        raise OperatorError("execution ledger would exceed its byte limit")
+    return raw
 
 
 class Agent:
@@ -719,10 +732,9 @@ class Agent:
 
     def local_ledger(self, request_id: str) -> dict[str, Any] | None:
         path = self.ledger_path(request_id)
-        if not path.is_file():
+        if control_stat(self.state_dir, path) is None:
             return None
-        value = read_json(path)
-        return value if isinstance(value, dict) else None
+        return read_journal(path, "execution ledger", limit=LEDGER_RECORD_BYTES)
 
     def write_ledger(self, request_id: str, value: dict[str, Any]) -> None:
         if (
@@ -736,7 +748,7 @@ class Agent:
                 "state": "pending",
                 "request_fingerprint": value.get("request_fingerprint"),
             }
-        atomic_json(self.ledger_path(request_id), value)
+        replace_bytes(self.ledger_path(request_id), _ledger_bytes(value))
 
     def matching_receipt_ledger(
         self,
@@ -943,19 +955,14 @@ class Agent:
         if (request_fingerprint(saved) != request_fingerprint(receipt)
                 or self.matching_receipt_ledger(request, saved) != ledger):
             raise OperatorError("notification requires the original published receipt")
+        notification = dict(ledger["receipt_notification"], state="accepted",
+                            accepted_at_utc=utc_now().isoformat(timespec="microseconds"))
+        accepted = dict(ledger, receipt_notification=notification)
+        _ledger_bytes(accepted)
         try:
             self.receipt_callback(receipt)
-            self.write_ledger(
-                request_id,
-                {
-                    **ledger,
-                    "receipt_notification": {
-                        **ledger["receipt_notification"],
-                        "state": "accepted",
-                        "accepted_at_utc": utc_now().isoformat(),
-                    },
-                },
-            )
+            notification["accepted_at_utc"] = utc_now().isoformat()
+            self.write_ledger(request_id, accepted)
         except Exception as exc:
             atomic_json(
                 self.state_dir / "receipt_callback_error.json",
@@ -1045,7 +1052,7 @@ class Agent:
                 )
 
             ledger = self.local_ledger(request_id)
-            if ledger:
+            if ledger is not None:
                 ledger_fingerprint = str(
                     ledger.get("request_fingerprint") or ""
                 )
@@ -1097,6 +1104,7 @@ class Agent:
                     self.publish_receipt(receipt)
                     self.notify_receipt(receipt)
                     return True
+                raise OperatorError("unrecognized execution ledger requires reconciliation")
 
             claimed = not self._cancellation_requested(raw) and self.acquire_remote_claim(raw)
             if self._cancellation_requested(raw):

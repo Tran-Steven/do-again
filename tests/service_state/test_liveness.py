@@ -224,6 +224,26 @@ class LivenessIntegrationTests(unittest.TestCase):
                 "kind": "uncertainty_reduced", "decision_sha256": "b"*64,
                 "before": ["a"*64, "b"*64], "after": ["b"*64]}
 
+    def test_review_accepts_a_wrapped_full_size_receipt_without_raising_the_receipt_limit(self):
+        from do_again.core.control import CONTROL_RECORD_BYTES
+        from do_again.core.schema import OperatorError, atomic_json
+
+        rid, now = "negative-large", time.time()
+        receipt = self.receipts / f"{rid}.json"
+        ledger = self.state / "ledger" / f"{rid}.json"
+        self._negative(rid, now - 1, observed={"detail": ""})
+        detail = "x" * (CONTROL_RECORD_BYTES - receipt.stat().st_size)
+        review = self._negative(rid, now - 1, observed={"detail": detail})
+        atomic_json(self.state / "progress_review.json", review)
+        self.assertEqual(receipt.stat().st_size, CONTROL_RECORD_BYTES)
+        self.assertGreater(ledger.stat().st_size, CONTROL_RECORD_BYTES)
+        args = self.control, self.state, {"goal_id": "same-goal"}, "v1", now
+        self.assertEqual(liveness.reviewed_progress(*args).kind, "uncertainty_reduced")
+        with receipt.open("ab") as stream:
+            stream.write(b" ")
+        with self.assertRaises(OperatorError):
+            liveness.reviewed_progress(*args)
+
     def test_equivalent_empty_inputs_cannot_renew_a_preexisting_uncertain_wake(self):
         from do_again.core.schema import atomic_json, request_fingerprint
         from do_again.core.progress import inputs_digest

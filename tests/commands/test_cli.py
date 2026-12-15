@@ -784,6 +784,24 @@ class CliOnboardingTests(unittest.TestCase):
         ref = f"operator-control:automation/do_again/requests/{rid}.json"
         return git(remote, "rev-parse", ref).stdout.strip(), json.loads(git(remote, "show", ref).stdout)
 
+    def test_verification_and_retry_agree_on_wrapped_execution_ledger_size(self):
+        self._cancel_fixture()
+        receipt = self._retry_receipt()
+        path = self.layout.state_dir / "ledger" / (self.rid + ".json")
+        atomic_json(path, dict(state="terminal", receipt=receipt, request_fingerprint=request_fingerprint(self.request)))
+        with path.open("ab") as stream:
+            stream.write(b" " * (commands.LEDGER_RECORD_BYTES - path.stat().st_size))
+        records = dict(requests=self.request, receipts=receipt)
+        with patch.object(commands, "_verification_records", return_value=("a" * 40, records)):
+            self.assertEqual(commands._verification_receipt(self.layout, self.request, 3)[1], receipt)
+            commands._retry_guard(self.layout, self.request, receipt)
+            with path.open("ab") as stream:
+                stream.write(b" ")
+            with self.assertRaises(OperatorError):
+                commands._verification_receipt(self.layout, self.request, 3)
+            with self.assertRaises(OperatorError):
+                commands._retry_guard(self.layout, self.request, receipt)
+
     def test_retry_uses_fresh_id_and_links_original(self):
         self._cancel_fixture(args={"note": "synthetic-private-argument", "options": [1, False]})
         self._control_record("receipts", self._retry_receipt())

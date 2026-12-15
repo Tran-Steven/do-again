@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from do_again.core.agent import Agent
+from do_again.core.control import LEDGER_RECORD_BYTES
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 from do_again.service import daemon
 from receipt_fixture import ReceiptSurface
@@ -196,6 +197,51 @@ class AgentNotificationTests(unittest.TestCase):
         self.callback.assert_called_once_with(receipt)
         self.executor.execute.assert_not_called()
         self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
+
+    def test_oversized_result_keeps_the_started_record_and_cannot_reexecute(self):
+        self.executor.execute.return_value = {"result": {"output": "x" * LEDGER_RECORD_BYTES}}
+        rid = self.request["request_id"]
+        with self.assertRaisesRegex(OperatorError, "byte limit"):
+            self.agent.process_path(self.path)
+        self.assertEqual(self.agent.local_ledger(rid)["state"], "started")
+        self.callback.assert_not_called()
+        self.assertTrue(self.new_agent().process_path(self.path))
+        self.assertEqual(self.remote_receipt(rid)["state"], "blocked_ambiguous_replay")
+        self.executor.execute.assert_called_once()
+
+    def test_malformed_or_oversized_local_evidence_cannot_be_treated_as_absent(self):
+        path = self.agent.ledger_path(self.request["request_id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for raw in (b"{}", b"[]", b'{"state":"terminal"}', b'{"state":"unknown"}',
+                    b'{"state":"started","extra":NaN}', b"{}" + b" " * (LEDGER_RECORD_BYTES - 1)):
+            path.write_bytes(raw)
+            with patch.object(self.agent, "acquire_remote_claim") as claim, self.assertRaises(OperatorError):
+                self.agent.process_path(self.path)
+            claim.assert_not_called()
+            self.assertEqual(path.read_bytes(), raw)
+        self.executor.execute.assert_not_called()
+
+    def test_callback_cannot_start_if_its_acceptance_would_overflow_the_ledger(self):
+        receipt = self.terminal_receipt()
+        rid = receipt["request_id"]
+        self.agent.publish_receipt(receipt)
+        path = self.agent.ledger_path(rid)
+        pending = dict(self.read_ledger(), details="")
+        atomic_json(path, pending)
+        pending["details"] = "x" * (LEDGER_RECORD_BYTES - path.stat().st_size)
+        self.agent.write_ledger(rid, pending)
+        self.assertEqual(path.stat().st_size, LEDGER_RECORD_BYTES)
+        self.assertEqual(daemon._terminal_receipt(self.state, rid), receipt)
+        with self.assertRaisesRegex(OperatorError, "byte limit"):
+            self.agent.notify_receipt(receipt)
+        self.callback.assert_not_called()
+        self.assertEqual(self.agent.local_ledger(rid), pending)
+        with path.open("ab") as stream:
+            stream.write(b" ")
+        with self.assertRaises(OperatorError):
+            self.agent.local_ledger(rid)
+        with self.assertRaises(daemon.BrowserError):
+            daemon._terminal_receipt(self.state, rid)
 
     def test_failed_push_keeps_notification_pending_until_restart_sync(self):
         receipt = self.terminal_receipt()

@@ -19,7 +19,7 @@ from ..browser.runtime import _assistant_snapshot, _find_chatgpt_target, send_me
 from ..core import read_canary
 from ..core.persistence import reserve_bytes, sync_directory
 from ..core.control import (
-    CANCELLATION_BYTES, CONTROL_RECORD_BYTES, CONTROL_STATUS, cancellation_status, clean_control_head,
+    CANCELLATION_BYTES, CONTROL_RECORD_BYTES, CONTROL_STATUS, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head,
     control_git, control_records_at, control_stat, push_control, read_record, single_path_commit, valid_cancellation,
 )
 from ..core.progress import STOP_STATES, queue_snapshot, receipt_status
@@ -187,7 +187,7 @@ def _verification_receipt(layout, request: dict, timeout: float) -> tuple[str, d
         seen = seen or "requests" in records
         if "receipts" in records:
             receipt = records["receipts"]
-            ledger = read_record(layout.state_dir / "ledger" / f"{rid}.json")
+            ledger = read_record(layout.state_dir / "ledger" / f"{rid}.json", limit=LEDGER_RECORD_BYTES)
             result = receipt.get("result") if isinstance(receipt, dict) else None
             if (not isinstance(receipt, dict) or receipt_status(rid, request, receipt) != "matched"
                     or receipt.get("operation") != "status" or ledger.get("state") != "terminal"
@@ -370,7 +370,7 @@ def _retry_guard(layout, request: dict, receipt: dict) -> None:
     path = layout.state_dir / "ledger" / f"{rid}.json"
     if control_stat(layout.state_dir, path) is None:
         return
-    ledger = read_record(path)
+    ledger = read_record(path, limit=LEDGER_RECORD_BYTES)
     if (ledger.get("state") != "terminal" or ledger.get("request_fingerprint") != request_fingerprint(request)
             or not isinstance(ledger.get("receipt"), dict)
             or request_fingerprint(ledger["receipt"]) != request_fingerprint(receipt)):

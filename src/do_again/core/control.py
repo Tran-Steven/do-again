@@ -17,6 +17,7 @@ from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint
 
 CANCELLATION_BYTES = 65536
 CONTROL_RECORD_BYTES = 1_048_576
+LEDGER_RECORD_BYTES = 2 * CONTROL_RECORD_BYTES
 CONTROL_STATUS = ("status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none")
 
 

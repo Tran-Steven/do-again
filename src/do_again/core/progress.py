@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .control import cancellation_status, control_stat, read_record
+from .control import LEDGER_RECORD_BYTES, cancellation_status, control_stat, read_record
 from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint
 
 
@@ -257,7 +257,7 @@ def reviewed_progress(control: Path, state: Path, goal: dict, revision: str, now
     root = control / "automation/do_again"
     request = read_record(root / "requests" / (rid + ".json"))
     receipt = read_record(root / "receipts" / (rid + ".json"))
-    ledger = read_record(state / "ledger" / (rid + ".json"))
+    ledger = read_record(state / "ledger" / (rid + ".json"), limit=LEDGER_RECORD_BYTES)
     fingerprint = request_fingerprint(request)
     result = receipt.get("result")
     finished = parse_utc(receipt.get("finished_at_utc")).timestamp()

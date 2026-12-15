@@ -20,7 +20,7 @@ from ..browser import (
     stop_if_unused,
 )
 from ..core.agent import Agent
-from ..core.control import CONTROL_RECORD_BYTES, read_journal
+from ..core.control import CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, read_journal
 from ..core.persistence import reserve_bytes, sync_directory
 from ..core.schema import OperatorError, atomic_json, canonical_json, request_fingerprint, utc_now
 from ..browser import cdp
@@ -204,7 +204,7 @@ def _optional_record(path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> dict |
 
 def _terminal_receipt(state_dir: Path, rid: str) -> dict:
     path = state_dir / "ledger" / f"{rid}.json"
-    ledger = _optional_record(path, limit=2 * CONTROL_RECORD_BYTES)
+    ledger = _optional_record(path, limit=LEDGER_RECORD_BYTES)
     if ledger is None or ledger.get("state") != "terminal":
         raise BrowserSubmissionUncertain("queued receipt has no terminal ledger")
     receipt = ledger.get("receipt")
