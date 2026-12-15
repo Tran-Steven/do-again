@@ -72,7 +72,7 @@ class Agent:
         self.control_worktree = control_worktree.resolve()
         self.branch = branch
         self.remote = remote
-        self._sync_lock = threading.Lock()
+        self._sync_lock = threading.RLock()
         self._synced_head: str | None = None
         self._request_times: dict[Path, tuple[tuple, datetime]] = {}
         self.receipt_callback = receipt_callback
@@ -415,18 +415,13 @@ class Agent:
             self.executor.check_authority()
         self._require_clean_head(base)
 
-    def _publish_control(self, base: str, commit: str, relative: Path, raw: bytes) -> str:
-        with self._sync_lock:
-            self._synced_head = None
-            push_control(self.control_worktree, self.remote, self.branch, base, commit,
-                         record=(relative, raw), git=self.git, timeout=90)
-            tip = self._remote_tip()
-            if tip == commit:
-                self._synced_head = self._fast_forward(base, commit)
-                return commit
-            if tip == base:
-                self._require_clean_head(base)
-                return base
+    def _observe_publication(self, base: str, commit: str, relative: Path) -> str:
+        tip = self._remote_tip()
+        if tip == commit:
+            return self._fast_forward(base, commit)
+        if tip == base:
+            self._require_clean_head(base)
+            return base
         return self._pinned_head()
 
     def _publish_pinned(self, base: str, relative: Path, value: dict, message: str) -> bool:
@@ -455,9 +450,14 @@ class Agent:
         self._check_publication(base, relative, value)
         if target.parent == self.claims_dir and not self._claimable(target.stem, value["request_fingerprint"]):
             return False
-        observed = self._publish_control(base, commit, relative, raw)
-        if observed == commit:
-            return True
+        with self._sync_lock:
+            self._synced_head = None
+            push_control(self.control_worktree, self.remote, self.branch, base, commit,
+                         record=(relative, raw), git=self.git, timeout=90)
+            observed = self._observe_publication(base, commit, relative)
+            if observed == commit:
+                self._synced_head = commit
+                return True
         if target.parent == self.receipts_dir and observed != base:
             _, saved = self._receipt_pair(observed, target.stem)
             if request_fingerprint(saved) == request_fingerprint(value):

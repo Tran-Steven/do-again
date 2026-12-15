@@ -14,7 +14,7 @@ from receipt_fixture import ReceiptSurface
 from do_again.browser import runtime as browser
 from do_again.core import read_canary
 from do_again.core.agent import Agent
-from do_again.core.schema import atomic_json, request_fingerprint
+from do_again.core.schema import OperatorError, atomic_json, request_fingerprint
 from do_again.service import canary_agent, daemon
 
 
@@ -125,6 +125,15 @@ class ReadCanaryTests(unittest.TestCase):
         self.issue.assert_called_once()
         self.ui.enter.assert_called_once()
         self.ui.notify.assert_not_called()
+
+    def test_shared_publisher_cannot_skip_the_canary_post_push_check(self):
+        with patch.object(canary_agent.CanaryAgent, "_observe_publication",
+                          side_effect=OperatorError("fixture publication unverified")) as verify:
+            self.invoke(2)
+        verify.assert_called_once()
+        self.assertEqual(self.remote_record("claims")["request_id"], self.rid)
+        self.issue.assert_not_called()
+        self.ui.enter.assert_not_called()
 
     def test_changed_terminal_ledger_blocks_publication_until_exact_recovery(self):
         ledger = self.state / "ledger" / (self.rid + ".json")
