@@ -141,7 +141,7 @@ Setup verifies the control checkout, one matching fetch and push destination, an
 
 Enrollment reserves the isolated destination before writing configuration. Reuse requires the bound checkout and endpoint. Installation and startup verify the packaged files. Keep interrupted staging folders and mismatched copies for inspection. Ordinary requests and receipts have a 1 MiB limit. A local ledger has 2 MiB to include its receipt and notification. An oversized terminal write preserves the previous execution record and blocks ambiguous replay.
 
-The legacy upgrade check and the session recap share a delivery snapshot. Holds, invalid records, uncertain sends and unmatched receipts remain unresolved even with an empty outbox. An offline upgrade may preserve queued requests only while stopped. Applied upgrades serialize cutover, verify the original and staged packages and check for new work after stopping. A failed stop leaves the original in place. A restart with an uncertain outcome retains both packages and the transaction journal. Reconcile the service state, package hashes and journal before another attempt. These source changes do not update a sealed installation or authorize live operation.
+The legacy upgrade check and the session recap share a delivery snapshot. Holds, invalid records, uncertain sends and unmatched receipts remain unresolved even with an empty outbox. The [copied runtime inspection](macos-execution.md#inspecting-a-copied-runtime) now checks unresolved claims, interrupted upgrade journals and active monitor locks. Preserve existing packages and recovery records. The upgrade command cannot change the installation.
 
 ## Optional context during a handoff
 

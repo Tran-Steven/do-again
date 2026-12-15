@@ -81,8 +81,8 @@ still required. These source changes do not upgrade a legacy installed daemon.
 
 `status`, `stop` and `uninstall` remain available for existing installations.
 A loaded launch agent can be waiting to restart even with no running process.
-Only positive stop evidence permits releasing the browser lease or an offline
-upgrade. A broken policy or edited configuration cannot prevent a stop by the
+Only positive stop evidence permits releasing the browser lease or treating
+an offline inspection as stopped. A broken policy or edited configuration cannot prevent a stop by the
 repository's existing service identity. If optional project details are missing,
 the CLI skips the browser release and recap.
 
@@ -98,8 +98,32 @@ Legacy `install`, `start`, `restart`, foreground `run` and runtime preparation
 remain closed. The [last source with the disabled installer bodies](https://github.com/Tran-Steven/do-again/tree/aab780cf38dd56828fbc9345dbfc47b5d926cf00)
 is for isolated historical inspection. The intended replacement is the
 immutable project-bound service under the supervisor described above. That
-migration and installed qualification remain pending. The isolated worker and
-upgrade staging paths still verify the package before reuse.
+migration and installed qualification remain pending. The isolated worker
+still verifies its package before reuse.
+
+### Inspecting a copied runtime
+
+`do-again upgrade` reports the existing runtime digest, unresolved execution
+and delivery records, and relevant process state. `--offline` can disregard
+queued, unclaimed requests only with a confirmed stop. A claim without a
+verified terminal receipt, a live or unreadable monitor lock, or an
+interrupted upgrade still blocks the inspection. `--apply` returns a deferred
+result and exits 2 after a successful inspection. No copied installation is
+staged, swapped, restarted or rolled back.
+
+Keep `runtime_upgrade.json`, incidents, stage, live, failed and backup packages
+in place. A prior completed transaction needs the matching project and
+current runtime digest. If either has changed, reconcile the recorded service
+state, hashes and package identities before planning any intervention.
+
+[Revision 4595ec1](https://github.com/Tran-Steven/do-again/tree/4595ec1829f8c99b45f2f93ede072d9dcacbe01e)
+retains the disabled swap code and 41 historical rollout tests for offline
+inspection. The [current suite](../tests/service_state/test_rollout.py)
+retains 26 existing cases. Eight replacements cover admission denial, dry
+inspection, stopped queues, claims, process visibility, exact browser flags,
+lock contention and recovery journals. The retired cases exercised package
+mutation and rollback by bypassing the production gate. They provide no
+installed migration evidence.
 
 ### Retired executor and regression scope
 

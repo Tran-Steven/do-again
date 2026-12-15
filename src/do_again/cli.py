@@ -817,18 +817,18 @@ def main() -> int:
     summary_parser.add_argument("--json", action="store_true", help="Machine-readable local report")
     upgrade_parser = sub.add_parser(
         "upgrade",
-        help="Safely stage and roll out this project's copied service runtime",
+        help="Inspect the copied service runtime and unresolved execution evidence",
     )
     upgrade_parser.add_argument("path", nargs="?", default=".")
     upgrade_parser.add_argument(
         "--apply",
         action="store_true",
-        help="Apply only when the project is provably quiescent; otherwise defer without restart",
+        help="Report upgrade blockers. Legacy runtime changes remain disabled",
     )
     upgrade_parser.add_argument(
         "--offline",
         action="store_true",
-        help="Stage only a stopped project's runtime, preserving unstarted queued requests without starting service",
+        help="Assess a stopped service while preserving unclaimed requests",
     )
     history_parser = sub.add_parser(
         "history", help="Show recent durable Do Again request history"

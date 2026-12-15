@@ -371,8 +371,14 @@ class BrokerExecutionTests(unittest.TestCase):
 
     def test_legacy_upgrade_defers_before_staging_when_admission_is_closed(self):
         from do_again.service import rollout
-        with patch.object(rollout,'find_repo',return_value=self.repo), patch.object(rollout,'runtime_layout'), patch.object(rollout,'assess_upgrade',return_value={'blockers':[]}), patch('do_again.supervisor.admission.reject_legacy_runtime',side_effect=OperatorError('closed')), patch.object(rollout,'_stage_source') as stage:
-            result=rollout.staged_upgrade(self.repo,apply=True)
-            self.assertFalse(result['applied']);self.assertTrue(result['deferred'])
-            self.assertEqual(result['effective_blockers'][0]['kind'],'production_admission')
-            stage.assert_not_called()
+        stop, restart = Mock(), Mock()
+        with (patch.object(rollout, "find_repo", return_value=self.repo),
+              patch.object(rollout, "assess_upgrade", return_value={"blockers": []}),
+              patch.object(runtime, "reject_legacy_runtime", side_effect=OperatorError("closed")) as gate):
+            result = rollout.staged_upgrade(self.repo, apply=True, stop=stop, restart=restart)
+        gate.assert_called_once_with(self.repo)
+        self.assertFalse(result["applied"])
+        self.assertTrue(result["deferred"])
+        self.assertEqual(result["effective_blockers"][0]["kind"], "production_admission")
+        stop.assert_not_called()
+        restart.assert_not_called()

@@ -27,11 +27,13 @@ def _try_exclusive(fd: int) -> bool:
 
 
 @contextmanager
-def exclusive_guard(path: Path, deadline: float):
+def exclusive_guard(path: Path, deadline: float, *, create: bool = True):
     """Serialize owners on a stable empty file. Closing the descriptor releases the lock."""
     if path.is_symlink() or path.parent.is_symlink():
         raise OSError("indirect lock guard")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    if create:
+        flags |= os.O_CREAT
     fd = os.open(path, flags, 0o600)
     try:
         opened = os.fstat(fd)
