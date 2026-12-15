@@ -62,6 +62,24 @@ class AgentSyncTests(unittest.TestCase):
     def commands(self, spy):
         return [call.args[0] for call in spy.call_args_list]
 
+    def test_isolated_observation_cannot_publish_a_local_only_commit(self):
+        from do_again.core.schema import OperatorError
+        self.agent.policy["allowed_operations"] = ["isolated_patch"]
+        git(self.seed, "commit", "--allow-empty", "-m", "remote progress")
+        git(self.seed, "push", "relay", "operator-control")
+        self.agent.sync()
+        remote_head = git(self.seed, "rev-parse", "HEAD")
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), remote_head)
+        git(self.control, "commit", "--allow-empty", "-m", "unconfirmed local request")
+        local_head = git(self.control, "rev-parse", "HEAD")
+        with patch.object(self.agent, "git", wraps=self.agent.git) as spy:
+            with self.assertRaisesRegex(OperatorError, "local-only"):
+                self.agent.sync()
+        self.assertNotIn("push", self.commands(spy))
+        self.assertNotIn("rebase", self.commands(spy))
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), local_head)
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control"), remote_head)
+
     def test_idle_sync_skips_fetch_and_push(self):
         with patch.object(self.agent, "git", wraps=self.agent.git) as spy:
             self.agent.sync()

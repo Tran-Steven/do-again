@@ -4,9 +4,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import signal
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -18,6 +20,7 @@ from typing import Any, Callable
 
 from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
+from .persistence import reserve_bytes
 from .schema import (
     OperatorError,
     REQUEST_ID_RE,
@@ -25,6 +28,7 @@ from .schema import (
     read_json,
     parse_utc,
     request_fingerprint,
+    unique_object,
     utc_now,
     validate_request,
 )
@@ -186,8 +190,13 @@ class Agent:
         if matches[0] == local_head:
             return
         self.require_git("fetch", "--quiet", self.remote, self.branch)
-        self.require_git("rebase", "FETCH_HEAD")
         fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
+        if self._isolated():
+            if self.git("merge-base", "--is-ancestor", local_head, fetched_head).returncode:
+                raise OperatorError("isolated control contains local-only commits; reconcile before publishing")
+            self.require_git("merge", "--ff-only", "--no-edit", fetched_head)
+            return
+        self.require_git("rebase", fetched_head)
         if self.require_git("rev-parse", "HEAD").strip() == fetched_head:
             return
         push = self.git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
@@ -201,7 +210,8 @@ class Agent:
             try:
                 self.sync()
                 target = self.control_worktree / relative
-                atomic_json(target, value)
+                if not self._write_control(target, value):
+                    return
                 self.require_git("add", str(relative))
                 commit = self.git("commit", "-m", message, timeout=60)
                 if commit.returncode != 0:
@@ -247,11 +257,99 @@ class Agent:
     def receipt_relative(self, request_id: str) -> Path:
         return Path(f"automation/do_again/receipts/{request_id}.json")
 
+    def _isolated(self) -> bool:
+        return self.policy.get("allowed_operations") == ["isolated_patch"]
+
+    def _control_stat(self, path: Path) -> os.stat_result | None:
+        root = self.control_worktree
+        if path == root or not path.is_relative_to(root) or ".." in path.parts:
+            raise OperatorError("unsafe isolated control path")
+        current = root
+        try:
+            for name in (".", *path.relative_to(root).parts):
+                current /= name
+                info = current.lstat()
+                if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or (current != path and not stat.S_ISDIR(info.st_mode))):
+                    raise OperatorError("indirect isolated control path")
+            return info
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise OperatorError("unreadable isolated control path") from exc
+
+    def _isolated_record(self, path: Path) -> dict | None:
+        if (path.parent not in {self.requests_dir, self.receipts_dir, self.claims_dir}
+                or path.suffix != ".json" or not REQUEST_ID_RE.fullmatch(path.stem)):
+            raise OperatorError("invalid isolated control identity")
+        before = self._control_stat(path)
+        if before is None:
+            if path.parent == self.requests_dir:
+                raise OperatorError("missing isolated request")
+            return None
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or not 0 < before.st_size <= 1_048_576):
+            raise OperatorError("unsafe isolated control evidence")
+        def invalid_constant(_):
+            raise OperatorError("non-finite isolated control value")
+
+        try:
+            with path.open("rb") as handle:
+                opened = os.fstat(handle.fileno())
+                raw = handle.read(before.st_size + 1)
+            after = self._control_stat(path)
+            if (after is None or not os.path.samestat(before, opened) or not os.path.samestat(opened, after)
+                    or before.st_mtime_ns != after.st_mtime_ns or len(raw) != before.st_size):
+                raise OperatorError("changed isolated control evidence")
+            value = json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise OperatorError("unreadable isolated control evidence") from exc
+        if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+                or value["schema_version"] != 1 or value.get("request_id") != path.stem):
+            raise OperatorError("invalid isolated control identity")
+        if path.parent != self.claims_dir and value.get("operation") != "isolated_patch":
+            raise OperatorError("invalid isolated operation")
+        if path.parent == self.requests_dir:
+            args = value.get("args")
+            if not isinstance(args, dict) or set(args) != {"manifest"} or not isinstance(args["manifest"], dict):
+                raise OperatorError("invalid isolated request")
+            return value
+        fingerprint = value.get("request_fingerprint")
+        if not isinstance(fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint):
+            raise OperatorError("invalid isolated evidence fingerprint")
+        if path.parent == self.claims_dir:
+            if (not isinstance(value.get("agent_instance_id"), str) or not value["agent_instance_id"]
+                    or type(value.get("pid")) is not int or value["pid"] <= 0
+                    or not isinstance(value.get("host"), str) or not value["host"]):
+                raise OperatorError("invalid isolated claim")
+            parse_utc(value.get("claimed_at_utc"))
+        elif value.get("state") not in ("succeeded", "failed", "blocked", "error", "blocked_ambiguous_replay", "cancelled"):
+            raise OperatorError("invalid isolated receipt")
+        return value
+
+    def _write_control(self, target: Path, value: dict) -> bool:
+        if self._isolated():
+            existing = self._control_stat(target)
+            if target.parent in {self.requests_dir, self.receipts_dir, self.claims_dir}:
+                if existing is not None:
+                    if request_fingerprint(self._isolated_record(target)) == request_fingerprint(value):
+                        return False
+                    raise OperatorError("isolated control evidence already exists with different contents")
+                raw = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+                reserve_bytes(target, raw.replace("\n", os.linesep).encode("utf-8"))
+                return True
+        atomic_json(target, value)
+        return True
+
     def receipt_exists(self, request_id: str) -> bool:
+        if self._isolated():
+            return self.receipt_payload(request_id) is not None
         return (self.control_worktree / self.receipt_relative(request_id)).is_file()
 
     def receipt_payload(self, request_id: str) -> dict[str, Any] | None:
         path = self.control_worktree / self.receipt_relative(request_id)
+        if self._isolated():
+            return self._isolated_record(path)
         if not path.is_file():
             return None
         try:
@@ -265,6 +363,8 @@ class Agent:
 
     def claim_payload(self, request_id: str) -> dict[str, Any] | None:
         path = self.control_worktree / self.claim_relative(request_id)
+        if self._isolated():
+            return self._isolated_record(path)
         if not path.is_file():
             return None
         try:
@@ -297,6 +397,12 @@ class Agent:
 
         for attempt in range(5):
             self.sync()
+            if self._isolated():
+                current = self._isolated_record(self.requests_dir / f"{request_id}.json")
+                if request_fingerprint(current) != fingerprint:
+                    raise OperatorError("isolated request changed before claim")
+                if self.receipt_exists(request_id):
+                    return False
             existing = self.claim_payload(request_id)
             if existing is not None:
                 existing_fingerprint = str(
@@ -321,7 +427,8 @@ class Agent:
                 "claimed_at_utc": utc_now().isoformat(),
             }
             target = self.control_worktree / relative
-            atomic_json(target, payload)
+            if not self._write_control(target, payload):
+                return True
             self.require_git("add", str(relative))
             commit = self.git(
                 "commit",
@@ -802,8 +909,15 @@ class Agent:
 
     def process_path(self, path: Path, *, expected_fingerprint: str | None = None) -> bool:
         try:
-            raw = read_json(path)
+            if self._isolated():
+                if path.parent != self.requests_dir:
+                    raise OperatorError("unexpected isolated request path")
+                raw = self._isolated_record(path)
+            else:
+                raw = read_json(path)
         except Exception as exc:
+            if self._isolated():
+                raise
             if expected_fingerprint is not None:
                 raise OperatorError("scoped request is unreadable") from exc
             return self.publish_invalid_request(path, exc)
@@ -1010,6 +1124,10 @@ class Agent:
             self.release_request_lock(request_id)
 
     def request_paths(self) -> list[Path]:
+        if self._isolated():
+            for directory in (self.requests_dir, self.receipts_dir, self.invalid_dir,
+                              self.conflicts_dir, self.claims_dir, self.cancellations_dir):
+                self._control_stat(directory)
         self.requests_dir.mkdir(parents=True, exist_ok=True)
         self.receipts_dir.mkdir(parents=True, exist_ok=True)
         self.invalid_dir.mkdir(parents=True, exist_ok=True)
@@ -1020,7 +1138,7 @@ class Agent:
         far_future = datetime.max.replace(tzinfo=timezone.utc)
         for path in self.requests_dir.glob("*.json"):
             try:
-                value = read_json(path)
+                value = self._isolated_record(path) if self._isolated() else read_json(path)
                 issued_raw = (
                     str(value.get("issued_at_utc") or "")
                     if isinstance(value, dict)
@@ -1028,6 +1146,8 @@ class Agent:
                 )
                 issued = parse_utc(issued_raw) if issued_raw else far_future
             except Exception:
+                if self._isolated():
+                    raise
                 issued = far_future
             values.append((issued, path.name, path))
         values.sort()
