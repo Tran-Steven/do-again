@@ -225,6 +225,23 @@ def _deliver(root, target, prompt, request, guard, observe_only, fence):
     return saved
 
 
+def verify_handoff(root: Path, *, key, route, destination, prompt_sha256, acknowledgment):
+    """Require the original reservation, accepted user turn and exact observed acknowledgment."""
+    _private_root(root, observe_only=True)
+    path = _receipt(root, key)
+    saved = _accepted_receipt(path)
+    proof = _record(path.with_suffix(".reply"))
+    if not saved or not proof:
+        raise BrowserSubmissionUncertain("missing handoff history")
+    expected = dict(saved["request"], key=key, route=route, prompt_sha256=prompt_sha256)
+    _accepted(saved, expected)
+    check_destination(destination, saved["chat_url"])
+    if (not valid_turn_id(proof.get("assistant_id")) or proof["assistant_id"] == saved["user_id"]
+            or proof.get("receipt_sha256") != request_fingerprint(saved)
+            or proof.get("reply_sha256") != hashlib.sha256(acknowledgment.encode()).hexdigest()):
+        raise BrowserSubmissionUncertain("the saved acknowledgment does not prove this handoff")
+
+
 def recover_reply(root: Path, target, prompt: str, *, key: str, route: dict, guard: Callable[[], bool]):
     """Reopen a prior turn after navigation, using only its original destination and dispatch proof."""
     _private_root(root, observe_only=True)

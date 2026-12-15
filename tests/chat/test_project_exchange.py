@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 from dataclasses import replace
 import json
 import time
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from do_again.browser import exchange, runtime
+from do_again.core.schema import OperatorError
 from do_again.browser.errors import BrowserError, BrowserSubmissionUncertain
 from receipt_fixture import PIN, ReceiptSurface
 
@@ -80,11 +82,29 @@ class ProjectExchangeTests(unittest.TestCase):
         recovered = read(self.root, self.ui.target, self.prompt, **options)
         self.assertEqual(recovered.user_id, "question-5")
         self.assertEqual(recovered.assistant_id, "reply-5")
+        identity = dict(key=self.options["key"], destination=self.ui.url, route=PIN,
+                        prompt_sha256=hashlib.sha256(self.prompt.encode()).hexdigest())
+        exchange.verify_handoff(self.root, **identity, acknowledgment=recovered.text)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            exchange.verify_handoff(self.root, **identity, acknowledgment=recovered.text + " changed")
         with self.assertRaises(BrowserSubmissionUncertain):
             read(self.root, self.ui.target, self.prompt + " edited", **options)
         with self.assertRaises(BrowserError):
             read(self.root, replace(self.ui.target, url=self.ui.url+"-other"), self.prompt, **options)
         self.ui.enter.assert_called_once()
+
+    def test_generic_registration_cannot_create_state_for_an_embedded_project(self):
+        repo = self.root.parent / "application"
+        repo.mkdir()
+        config = repo / "do-again.toml"
+        for body in ("embedded_chat = 1", "embedded_chat = true", "embedded_chat = true\nbrowser = true"):
+            config.write_text("[do_again]\n" + body + "\n")
+            with self.assertRaises(OperatorError):
+                runtime.project_settings(repo)
+        config.write_text("[do_again]\nbrowser = false\nembedded_chat = true\n")
+        with patch.object(runtime, "browser_paths", side_effect=AssertionError("unexpected generic setup")):
+            with self.assertRaisesRegex(BrowserError, "embedded"):
+                runtime.register_project(repo, chat_url=self.ui.url)
 
     def test_reconciliation_alone_never_creates_a_dispatch(self):
         with self.assertRaises(BrowserSubmissionUncertain):

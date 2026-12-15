@@ -17,6 +17,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
+from ..core.control import project_settings
 from ..core.schema import request_fingerprint
 from ..platforms.process import pid_alive
 from . import archive, cdp, handoff
@@ -231,6 +232,8 @@ def _shared_operation(function):
 def _project_operation(function):
     @wraps(function)
     def wrapped(repo, *args, **kwargs):
+        if project_settings(repo).get("embedded_chat"):
+            raise BrowserError("use the assigned embedded controller for this project")
         path = browser_paths().root / "locks" / f"{_project_key(repo)}.lock"
         with _file_lock(path, timeout=600.0):
             return function(repo, *args, **kwargs)
@@ -1863,6 +1866,8 @@ def deactivate_project(repo: Path) -> dict[str, Any]:
     with _startup_lock():
         path = browser_paths().root / "leases" / f"{_project_key(repo)}.json"
         value = _read_json(path)
+        if not value and not path.exists():
+            return {}
         value["active"] = False
         value["daemon_pid"] = None
         value["deactivated_utc"] = _utc_now()

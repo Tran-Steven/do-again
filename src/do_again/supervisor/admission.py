@@ -47,7 +47,7 @@ def check_assignment(grant, project, status):
     from ..browser.dispatch import verified_chat_route
     check_active_status(status, embedded=True)
     keys = {"version", "project", "source_sha", "controller_sha256", "uid", "goal_revision", "epoch",
-            "authority", "route", "not_before", "expires", "limit", "conversation_sha256"}
+            "authority", "route", "not_before", "expires", "limit", "conversation_sha256", "session_sha256"}
     if (not isinstance(grant, dict) or set(grant) != keys
             or any(type(grant[k]) is not int for k in ("version", "uid", "epoch", "not_before", "expires", "limit"))
             or grant["version"] != 1 or grant["project"] != project or grant["epoch"] <= 0
@@ -56,7 +56,7 @@ def check_assignment(grant, project, status):
             or not isinstance(grant["goal_revision"], str) or not grant["goal_revision"].strip()
             or not isinstance(grant["source_sha"], str) or not re.fullmatch("[a-f0-9]{40}", grant["source_sha"])
             or any(not isinstance(grant[k], str) or not re.fullmatch("[a-f0-9]{64}", grant[k])
-                   for k in ("project", "controller_sha256", "conversation_sha256"))
+                   for k in ("project", "controller_sha256", "conversation_sha256", "session_sha256"))
             or not isinstance(grant["authority"], dict) or set(grant["authority"]) != {"repo_head", "repo_branch"}
             or not isinstance(grant["authority"]["repo_head"], str)
             or not re.fullmatch("[a-f0-9]{40}", grant["authority"]["repo_head"])

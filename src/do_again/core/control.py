@@ -229,6 +229,9 @@ def project_settings(repo: Path) -> dict:
                 or ".." in value or key == "control_branch" and value.strip() in {"main", "master", "trunk"}):
             raise OperatorError(error)
         settings[key] = value.strip()
+    embedded = settings.get("embedded_chat", False)
+    if type(embedded) is not bool or embedded and settings.get("browser") is not False:
+        raise OperatorError("embedded_chat requires an explicit disabled generic browser")
     if type(settings.setdefault("browser", False)) is not bool:
         raise OperatorError("browser must be true or false in [do_again]")
     return settings

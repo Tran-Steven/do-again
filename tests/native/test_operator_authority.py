@@ -117,7 +117,7 @@ class EmbeddedAdmissionTests(unittest.TestCase):
         self.registry.set_intent(repo, "maintenance", goal_revision="accepted")
         now = int(time.time())
         self.grant = dict(version=1, project=key, source_sha="a"*40, uid=431, controller_sha256="2"*64,
-                          goal_revision="accepted", epoch=2, not_before=now-30, expires=now+600, limit=2,
+                          goal_revision="accepted", epoch=2, not_before=now-30, expires=now+600, limit=2, session_sha256="3"*64,
                           route=dict(surface="Chat", model="GPT-6.2", effort="High"), conversation_sha256="9"*64,
                           authority=dict(repo_head="b"*40, repo_branch=None))
         self.project = dict(repo=str(repo), key=key, uid=431, gid=431, account="_doagain_tt",
