@@ -124,8 +124,14 @@ def require_embedded(repo: Path, grant: dict, *, through=None) -> tuple:
 class DeliveryFence:
     repo: Path
     assignment: str
+    deadline: int | None = None
+
+    def bounded(self, deadline: int):
+        return DeliveryFence(self.repo, self.assignment, min(deadline, self.deadline) if self.deadline is not None else deadline)
 
     def check_capacity(self):
+        if self.deadline is not None and time.time() >= self.deadline:
+            raise OperatorError("project delivery deadline reached")
         status = broker_request(self.repo, {"operation": "status"}, timeout=3)
         check_active_status(status, embedded=True)
         if (status["chat_assignment"] != self.assignment or type(status.get("chat_remaining")) is not int
@@ -133,7 +139,7 @@ class DeliveryFence:
             raise OperatorError("delivery allowance is unavailable")
 
     def __call__(self, request, proof):
-        return reserve_embedded(self.repo, self.assignment, request, proof)
+        return reserve_embedded(self.repo, self.assignment, request, proof, until=self.deadline)
 
 
 @dataclass(frozen=True)
@@ -154,16 +160,21 @@ class DispatchWindow:
 
 
 @contextmanager
-def reserve_embedded(repo: Path, assignment: str, request: dict, proof: dict):
+def reserve_embedded(repo: Path, assignment: str, request: dict, proof: dict, *, until=None):
     """Cross the operator pause boundary exactly once for an already journaled local turn."""
     packet = dict(operation="reserve_chat", assignment=assignment, turn=request_fingerprint(request["key"]),
                   evidence=request_fingerprint([request, proof]))
-    deadline, start = time.monotonic() + 4, time.time()
-    with project_channel(repo, packet, timeout=4, watch=True) as (result, connected):
+    start = time.time()
+    if until is not None and (type(until) is not int or until <= start):
+        raise OperatorError("project delivery deadline reached")
+    span = 4 if until is None else min(4, until - start)
+    deadline = time.monotonic() + span
+    with project_channel(repo, packet, timeout=span, watch=True) as (result, connected):
         if (not isinstance(result, dict) or set(result) != {"permit", "expires"}
                 or result["permit"] != request_fingerprint(packet) or type(result["expires"]) is not int):
             raise OperatorError("embedded admission is unconfirmed or expired")
-        active = DispatchWindow(deadline, start, result["expires"], connected)
+        expires = result["expires"] if until is None else min(until, result["expires"])
+        active = DispatchWindow(deadline, start, expires, connected)
         if not active():
             raise OperatorError("embedded admission expired")
         yield active

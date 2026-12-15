@@ -379,6 +379,28 @@ class ProjectExchangeTests(unittest.TestCase):
         self.assertEqual(self.ui.draft, "")
         self.assertFalse((self.root / "pending.json").exists())
 
+    def test_shorter_review_deadline_expires_during_native_reservation(self):
+        from do_again.supervisor import admission
+        review = self.review()
+        fence = admission.DeliveryFence(self.root.parent, "7"*64, review.deadline + 300)
+        status = dict(operator_intent="active", enforcement_verified=True, production_ready=True,
+                      chat_assignment=fence.assignment, chat_remaining=1)
+        clock = self.enterContext(patch.object(admission, "time"))
+        clock.monotonic.return_value = 100
+        clock.time.return_value = review.deadline - 1
+        self.enterContext(patch.object(admission, "broker_request", return_value=status))
+
+        @contextmanager
+        def channel(repo, packet, *, timeout, watch):
+            self.assertEqual(timeout, 1)
+            clock.time.return_value = review.deadline
+            yield (dict(permit=exchange.request_fingerprint(packet), expires=fence.deadline), lambda: True)
+
+        with patch.object(admission, "project_channel", channel), self.assertRaisesRegex(OperatorError, "expired"):
+            review.advance(self.root, self.ui.target, guard=self.guard, render=self.render, interpret=Mock(), fence=fence)
+        self.assertTrue((self.root / "pending.json").is_file())
+        self.ui.enter.assert_not_called()
+
     def test_expired_native_fence_cannot_initiate_a_send_or_replay_after_restart(self):
         @contextmanager
         def fence(request, proof):

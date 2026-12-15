@@ -445,6 +445,8 @@ class Review:
                 check_destination(self.destination, target.url)
                 if tail and _record(root / "pending.json") is None and not review_tail(target, tail):
                     raise BrowserSubmissionUncertain("the reviewed Chat history is no longer current")
+                if fence is not None and hasattr(fence, "bounded"):
+                    fence = fence.bounded(self.deadline)
                 deliver(root, target, prompt, predecessor=previous, fence=fence, **options)
             except BrowserSubmissionUncertain:
                 pending = _record(root / "pending.json")
