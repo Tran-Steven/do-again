@@ -16,7 +16,7 @@ from pathlib import Path
 from .authority import AuthorityRegistry
 from .macos_execution import (
     EXECUTION_ROOT, INSTALL_ROOT, SOCKET_ROOT, ExecutionBlocked, ExecutionLedger,
-    capture, launch_spec, load_configuration, peer_uid, project_from_dict, receive_packet,
+    capture, launch_spec, load_configuration, peer_uid, project_from_dict, project_routes, receive_packet,
 )
 from ..core.schema import canonical_json, request_fingerprint
 
@@ -305,7 +305,10 @@ class ProjectBroker:
 
 
 def serve_project(config: dict, project: dict, broker: ProjectBroker) -> None:
-    path = SOCKET_ROOT / f'{broker.project.key[:24]}.sock'
+    key = project.get("key")
+    if key != broker.project.key or project_from_dict(project) != broker.project:
+        raise ExecutionBlocked("broker identity changed before socket binding")
+    path = SOCKET_ROOT / f'{key[:24]}.sock'
     if path.exists() or path.is_symlink():
         if path.is_symlink() or not stat.S_ISSOCK(path.lstat().st_mode) or path.lstat().st_uid != config['operator_uid']:
             raise ExecutionBlocked('unexpected socket path; refusing replacement')
@@ -382,6 +385,18 @@ def serve_operator(config: dict, brokers: dict) -> None:
                 except OSError:pass
 
 
+def load_brokers(config: dict) -> dict[str, ProjectBroker]:
+    routes = project_routes(config)
+    brokers = {}
+    for row in config["projects"]:
+        broker = ProjectBroker(config, row)
+        key = row["key"]
+        if broker.project != routes[key] or broker.project.key != key:
+            raise ExecutionBlocked("project identity changed before broker startup")
+        brokers[key] = broker
+    return brokers
+
+
 def main() -> None:
     os.umask(0o077)
     config = load_configuration(INSTALL_ROOT / 'current/config.json')
@@ -390,7 +405,7 @@ def main() -> None:
         raise ExecutionBlocked('unexpected supervisor socket directory')
     SOCKET_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
     os.chmod(SOCKET_ROOT, 0o755)
-    brokers={project['key']:ProjectBroker(config,project) for project in config['projects']}
+    brokers = load_brokers(config)
     threads = [threading.Thread(target=serve_project, args=(config,project,brokers[project['key']]))
                for project in config['projects']]
     threads.append(threading.Thread(target=serve_operator,args=(config,brokers)))

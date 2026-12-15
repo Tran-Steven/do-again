@@ -9,6 +9,7 @@ import re
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .authority import AuthorityDenied, AuthorityRegistry, project_identity
-from ..core.schema import OperatorError, canonical_json
+from ..core.schema import OperatorError, canonical_json, unique_object
 
 INSTALL_ROOT = Path('/Library/Application Support/DoAgainSupervisor')
 EXECUTION_ROOT = Path('/private/var/do-again-execution')
@@ -88,15 +89,17 @@ def load_configuration(path: Path) -> dict[str, Any]:
     if sys.platform != 'darwin' or os.geteuid() != 0:
         raise ExecutionBlocked('root macOS helper is required; no fallback')
     private_root_file(path)
-    config = json.loads(path.read_text())
-    if config.get('schema_version') != 1 or config.get('operator_uid', 0) <= 0:
+    try:
+        config = json.loads(path.read_text(), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as exc:
+        raise ExecutionBlocked('invalid sealed supervisor configuration') from exc
+    if (not isinstance(config, dict) or type(config.get('schema_version')) is not int
+            or config['schema_version'] != 1 or type(config.get('operator_uid')) is not int or config['operator_uid'] <= 0):
         raise ExecutionBlocked('invalid sealed supervisor configuration')
-    projects = config.get('projects', [])
-    if not projects or len({p['uid'] for p in projects}) != len(projects):
-        raise ExecutionBlocked('each project requires its own execution identity')
+    projects = project_routes(config)
     approvals = config.get('dependency_artifacts', {})
     from .dependencies import approved_artifact
-    if not isinstance(approvals, dict) or set(approvals) - {p['key'] for p in projects}:
+    if not isinstance(approvals, dict) or set(approvals) - projects.keys():
         raise ExecutionBlocked('dependency approval includes an excluded project')
     for key, entries in approvals.items():
         if not isinstance(entries, list) or len(entries) > 64:
@@ -107,9 +110,7 @@ def load_configuration(path: Path) -> dict[str, Any]:
     operator = pwd.getpwuid(config['operator_uid'])
     if operator.pw_gid != config['operator_gid'] or operator.pw_dir != config['operator_home']:
         raise ExecutionBlocked('operator identity changed')
-    for item in projects:
-        project = project_from_dict(item)
-        project.validate(config['operator_uid'])
+    for project in projects.values():
         account = pwd.getpwuid(project.uid)
         if (account.pw_name, account.pw_gid, account.pw_dir, account.pw_shell) != (project.account, project.gid, '/var/empty', '/usr/bin/false'):
             raise ExecutionBlocked('dedicated account identity changed')
@@ -119,9 +120,51 @@ def load_configuration(path: Path) -> dict[str, Any]:
 
 
 def project_from_dict(item: dict[str, Any]) -> ProjectExecution:
-    return ProjectExecution(Path(item['repo']), int(item['uid']), int(item['gid']),
-                            item['account'], Path(item['worktree']),
-                            tuple(Path(p) for p in item['executables']))
+    if (not isinstance(item, dict) or type(item.get('uid')) is not int or type(item.get('gid')) is not int
+            or not isinstance(item.get('account'), str) or not isinstance(item.get('executables'), list)):
+        raise ExecutionBlocked('invalid project identity')
+    try:
+        project = ProjectExecution(Path(item['repo']), item['uid'], item['gid'], item['account'],
+                                   Path(item['worktree']), tuple(Path(p) for p in item['executables']))
+        canonical = str(project.repo.resolve()), str(project.worktree.resolve()), project.key
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+        raise ExecutionBlocked('invalid project path') from exc
+    if canonical != (item['repo'], item['worktree'], item.get('key')):
+        raise ExecutionBlocked('project paths or key do not match the canonical identity')
+    return project
+
+
+def project_routes(config: dict) -> dict[str, ProjectExecution]:
+    """Resolve every operator and socket destination before constructing the first broker."""
+    projects = config.get('projects')
+    if not isinstance(projects, list) or not projects:
+        raise ExecutionBlocked('missing project routes')
+    routes, sockets, users, accounts, directories = {}, set(), set(), set(), set()
+    for item in projects:
+        project = project_from_dict(item)
+        project.validate(config['operator_uid'])
+        key = item['key']
+        if key in routes or key[:24] in sockets:
+            raise ExecutionBlocked('duplicate project or broker socket identity')
+        if project.uid in users or project.account in accounts:
+            raise ExecutionBlocked('each project requires its own execution identity')
+        try:
+            info = project.repo.lstat()
+        except FileNotFoundError as exc:
+            if config.get("production_ready") is not False:
+                raise ExecutionBlocked("missing project directory") from exc
+        except OSError as exc:
+            raise ExecutionBlocked('cannot check project directory identity') from exc
+        else:
+            identity = info.st_dev, info.st_ino
+            if not stat.S_ISDIR(info.st_mode) or identity in directories:
+                raise ExecutionBlocked('invalid or aliased project directory')
+            directories.add(identity)
+        routes[key] = project
+        sockets.add(key[:24])
+        users.add(project.uid)
+        accounts.add(project.account)
+    return routes
 
 
 def profile(project: ProjectExecution, scratch: Path, cache: Path) -> str:
