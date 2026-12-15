@@ -7,9 +7,14 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import tomllib
+from typing import Callable
 from urllib.parse import urlsplit
 
-from ..core.control import decode_record, queue_stamps, read_record_bytes
+from ..core.control import (
+    CONTROL_STATUS, clean_control_head, control_git, decode_record, queue_stamps, read_record_bytes,
+    verified_control_address,
+)
 from ..core.progress import STOP_STATES, cancellation_records, latest_goal, ordered_requests, receipt_status, receipt_time
 from ..core.schema import OperatorError, checked_ci, checked_review_notice, ordinary_summary, request_fingerprint
 from .dispatch import verified_chat_route
@@ -17,6 +22,7 @@ from .errors import BrowserError, BrowserSubmissionUncertain
 
 CHATGPT_URL = "https://chatgpt.com/"
 PROMPT_LIMIT = 32768
+PollHead = Callable[[Path, str, str], str | None]
 
 
 def transition_identity(tx: dict) -> str:
@@ -127,9 +133,33 @@ def _goal_context(requests, receipts, cancelled, goal):
 
 
 def _git(repo, *args):
-    result = subprocess.run(["git", "--no-lazy-fetch", "--no-replace-objects", "-C", str(repo), *args],
-                            text=True, capture_output=True, timeout=10)
+    result = control_git(repo, *args, text=True, timeout=10)
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def rollover_head(repo: Path, control: Path, record: dict, poll_head: PollHead | None) -> str:
+    """Require the bound linked worktree and a clean, positively identified control tip."""
+    try:
+        path = repo / "do-again.toml"
+        config = tomllib.loads(path.read_text(encoding="utf-8")).get("do_again", {}) if path.is_file() else {}
+        if not isinstance(config, dict):
+            raise BrowserError("invalid rollover configuration")
+        branch = str(config.get("control_branch", "operator-control")).strip()
+        remote = str(config.get("remote", "origin")).strip()
+        current = _git(repo, "branch", "--show-current")
+        if (record.get("repo") != str(repo.resolve()) or record.get("control_branch") != branch
+                or current is None or branch in ("main", "master", "trunk", current)
+                or _git(repo, "check-ref-format", "--branch", branch) != branch
+                or verified_control_address(repo, control, remote) != record.get("remote_url")):
+            raise BrowserError("rollover control does not match the bound project")
+        expected = (poll_head(control, branch, remote) if poll_head is not None else
+                    _git(control, "rev-parse", "--verify", f"refs/remotes/{remote}/{branch}^{{commit}}"))
+        if not expected:
+            raise BrowserError("rollover requires a synchronized control checkout")
+        status = _git(control, "--no-optional-locks", *CONTROL_STATUS)
+        return clean_control_head(status or "", branch, expected)
+    except (OSError, OperatorError, subprocess.TimeoutExpired, ValueError) as exc:
+        raise BrowserError("unavailable or changed rollover control checkout") from exc
 
 
 def control_revision(control: Path) -> str:

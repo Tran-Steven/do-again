@@ -1495,7 +1495,7 @@ def _rollover_needed(target: cdp.Target) -> bool:
     return _conversation_pressure_chars(target) >= threshold
 
 
-def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=None, revision=None):
+def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=None, revision=None, poll_head=None):
     previous = str(record.get("chat_url") or "")
     route = project_route(repo)
     reason = "rollover" if checkpoint is not None else "bootstrap"
@@ -1542,7 +1542,10 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
             if _sha256_file(_checkpoint_path(repo, token)) != tx["checkpoint_sha256"]:
                 raise BrowserError("rollover checkpoint changed during chat transition")
             if verify_source:
-                handoff.verify_source(repo, _control_worktree_for_repo(repo), checkpoint, revision)
+                control = _control_worktree_for_repo(repo)
+                if handoff.rollover_head(repo, control, current, poll_head) != checkpoint["control_head"]:
+                    raise BrowserError("control history changed during rollover")
+                handoff.verify_source(repo, control, checkpoint, revision)
         return current
 
     check_binding()
@@ -1686,6 +1689,7 @@ def _rollover_project_chat(
     *,
     port: int,
     old_target: cdp.Target | None = None,
+    poll_head: handoff.PollHead | None = None,
 ) -> tuple[cdp.Target, dict[str, Any]]:
     _check_transitions(repo)
     remote = str(record.get("remote_url") or "")
@@ -1696,14 +1700,18 @@ def _rollover_project_chat(
     if old_target is not None:
         check_destination(previous, old_target.url)
     token = secrets.token_hex(16)
-    revision = handoff.control_revision(_control_worktree_for_repo(repo))
+    control = _control_worktree_for_repo(repo)
+    head = handoff.rollover_head(repo, control, record, poll_head)
+    revision = handoff.control_revision(control)
     checkpoint = _build_rollover_checkpoint(repo, record, token=token)
+    checkpoint["control_head"] = head
     checkpoint["durable_checkpoint_path"] = str(_checkpoint_path(repo, token))
     _atomic_json(_checkpoint_path(repo, token), checkpoint)
     prefix = _bootstrap_prompt(repo, remote, branch, readiness_marker=None)
     prompt = handoff.prompt(prefix, checkpoint)
     target, updated, tx = _send_transition(repo, record, port, prompt, "DO_AGAIN_HANDOFF_READY " + token,
-                                           _rollover_transaction_path(repo), checkpoint=checkpoint, revision=revision)
+                                           _rollover_transaction_path(repo), checkpoint=checkpoint, revision=revision,
+                                           poll_head=poll_head)
     _retire_predecessor(repo, tx, port, old_target, target)
     return target, updated
 
@@ -1876,9 +1884,10 @@ def notify_receipts(
     before_dispatch: Callable[[str], None] | None = None,
     evidence: dict | None = None,
     reservation_id: str | None = None,
+    poll_head: handoff.PollHead | None = None,
 ) -> dict[str, Any]:
     return _notify(repo, receipts, single=False, before_dispatch=before_dispatch,
-                   evidence=evidence, reservation_id=reservation_id)
+                   evidence=evidence, reservation_id=reservation_id, poll_head=poll_head)
 
 
 @_project_operation
@@ -1888,7 +1897,8 @@ def notify_receipt(repo: Path, receipt: dict[str, Any]) -> dict[str, Any]:
 
 def _notify(repo: Path, receipts: list[dict], *, single: bool,
             before_dispatch: Callable[[str], None] | None = None,
-            evidence: dict | None = None, reservation_id: str | None = None) -> dict:
+            evidence: dict | None = None, reservation_id: str | None = None,
+            poll_head: handoff.PollHead | None = None) -> dict:
     if not receipts:
         return {"response": "nothing_to_deliver", "chat_url": ""}
     route = project_route(repo)
@@ -1938,7 +1948,7 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
         _check_predecessor(target, chat_url)
         if _page_contains(target, marker):
             return {"response": "marker_visible", "chat_url": target.url}
-        target, record = _rollover_project_chat(repo, record, port=port, old_target=target)
+        target, record = _rollover_project_chat(repo, record, port=port, old_target=target, poll_head=poll_head)
     target, _ = wait_for_authenticated(port, chat_url=record["chat_url"], timeout=30.0, target=target)
     try:
         return submit()
@@ -1950,5 +1960,6 @@ def _notify(repo: Path, receipts: list[dict], *, single: bool,
         _check_predecessor(target, chat_url)
         if _page_contains(target, marker):
             return {"response": "marker_visible", "chat_url": target.url}
-        target, record = _rollover_project_chat(repo, project_record(repo), port=port, old_target=target)
+        target, record = _rollover_project_chat(repo, project_record(repo), port=port, old_target=target,
+                                                poll_head=poll_head)
         return submit()

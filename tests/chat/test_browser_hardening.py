@@ -20,6 +20,7 @@ from receipt_fixture import ReceiptSurface, terminal, transition_sender
 
 class BrowserHardeningTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(browser.handoff, "rollover_head", return_value="a"*40))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

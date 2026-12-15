@@ -225,9 +225,9 @@ def _match_terminal(state_dir: Path, receipt: dict) -> None:
         raise BrowserSubmissionUncertain("queued receipt differs from the terminal ledger")
 
 
-def _drain_browser_outbox(repo: Path, state_dir: Path) -> int:
+def _drain_browser_outbox(repo: Path, state_dir: Path, *, agent: Agent | None = None) -> int:
     with _file_lock(state_dir / "browser_delivery.lock", timeout=600.0):
-        return _drain_browser_outbox_locked(repo, state_dir)
+        return _drain_browser_outbox_locked(repo, state_dir, agent=agent)
 
 
 def _uncertain_delivery_path(state_dir: Path) -> Path:
@@ -443,7 +443,7 @@ def _reconcile_uncertain_delivery(repo: Path, state_dir: Path, state: dict[str, 
     raise BrowserSubmissionUncertain("Awaiting a stable acknowledgment to the reserved receipt turn")
 
 
-def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
+def _drain_browser_outbox_locked(repo: Path, state_dir: Path, *, agent: Agent | None = None) -> int:
     uncertain = _read_uncertain_delivery(state_dir)
     if uncertain:
         return _reconcile_uncertain_delivery(repo, state_dir, uncertain)
@@ -462,6 +462,13 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
     dispatch = {}
     journal = _uncertain_delivery_path(state_dir)
 
+    def poll_head(control: Path, branch: str, remote: str) -> str | None:
+        if (agent is None or agent.stop_requested or agent.repo != repo or agent.state_dir != state_dir
+                or agent.control_worktree != control or agent.branch != branch or agent.remote != remote):
+            return None
+        admission.require_active(repo, timeout=3.0)
+        return agent.synced_control_head()
+
     def record_dispatch(chat_url: str) -> None:
         def write() -> None:
             admission.require_active(repo, timeout=3.0)
@@ -475,7 +482,7 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
     ensure_browser_running(verify_auth=True)
     try:
         outcome = notify_receipts(repo, receipts, before_dispatch=record_dispatch,
-                                  reservation_id=token, evidence=dispatch)
+                                  reservation_id=token, evidence=dispatch, poll_head=poll_head)
     except BrowserError as exc:
         if not journal.exists() and (
             isinstance(exc, BrowserAuthRequired)
@@ -507,7 +514,7 @@ def _browser_monitor(
 ) -> None:
     while not stop_event.is_set():
         try:
-            delivered = _drain_browser_outbox(repo, state_dir)
+            delivered = _drain_browser_outbox(repo, state_dir, agent=agent)
             if not delivered and not _pending_outbox(state_dir):
                 check_liveness(repo, agent.control_worktree, state_dir, agent=agent)
             delay = 3.0 if delivered else 30.0
@@ -635,7 +642,7 @@ def main(argv: list[str] | None = None) -> int:
         result = agent.run(once=args.once)
         if browser_enabled and args.once and _pending_outbox(state_dir):
             try:
-                _drain_browser_outbox(repo, state_dir)
+                _drain_browser_outbox(repo, state_dir, agent=agent)
             except Exception:
                 pass
         return result

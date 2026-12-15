@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from do_again.browser import cdp
 from do_again.browser import runtime as browser
@@ -21,8 +22,91 @@ class SimulatedCrash(BaseException):
     pass
 
 
+class RolloverControlTests(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=True,
+                              text=True).stdout.strip()
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "home")}))
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        self.control = browser._control_worktree_for_repo(self.repo)
+        self.control.parent.mkdir(parents=True)
+        self.git("init", "-b", "main")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "--allow-empty", "-qm", "source")
+        self.head = self.git("rev-parse", "HEAD")
+        remote = str(root / "remote.git")
+        self.git("remote", "add", "origin", remote)
+        self.git("update-ref", "refs/remotes/origin/operator-control", self.head)
+        self.git("worktree", "add", "--detach", str(self.control), self.head)
+        self.old = cdp.Target("old", "https://chatgpt.com/c/old", "", "offline")
+        self.record = browser.register_project(self.repo, remote_url=remote,
+                                               control_branch="operator-control", chat_url=self.old.url)
+        new = cdp.Target("new", browser.CHATGPT_URL, "", "offline")
+        self.create = self.enterContext(patch.object(cdp, "create_target", return_value=new))
+        self.enterContext(patch.object(browser, "wait_for_authenticated", return_value=(new, {})))
+        self.enterContext(patch.object(cdp, "close_target"))
+        self.enterContext(patch.object(browser.secrets, "token_hex", return_value="fixed-token"))
+        self.send = self.enterContext(patch.object(browser, "send_message",
+                                      side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixed-token")))
+
+    def test_live_outbox_requires_a_successful_poll_even_with_a_local_tracking_ref(self):
+        state = self.control.parent / "state"
+        queued = daemon._queue_receipt(state, terminal("receipt-handoff", state))
+        agent = Mock(repo=self.repo, control_worktree=self.control, branch="operator-control",
+                     state_dir=state, remote="origin", stop_requested=False)
+        agent.synced_control_head.return_value = None
+        with (
+            patch.object(daemon.admission, "require_active"), patch.object(daemon, "activate_project"),
+            patch.object(daemon, "ensure_browser_running"),
+            patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
+            patch.object(browser, "_find_chatgpt_target", return_value=self.old),
+            patch.object(browser, "_rollover_needed", return_value=True),
+            patch.object(browser, "_page_contains", return_value=False),
+            patch.object(browser, "_composer_state", return_value=dict(url=self.old.url, busy=False, empty=True)),
+        ):
+            with self.assertRaisesRegex(browser.BrowserError, "synchronized control"):
+                daemon._drain_browser_outbox_locked(self.repo, state, agent=agent)
+            agent.synced_control_head.return_value = self.head
+            self.control.rename(self.control.with_name("removed"))
+            with self.assertRaisesRegex(browser.BrowserError, "rollover control"):
+                daemon._drain_browser_outbox_locked(self.repo, state, agent=agent)
+        self.assertTrue(queued.exists())
+        self.assertFalse(daemon._uncertain_delivery_path(state).exists())
+        self.create.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_wrong_branch_over_the_same_empty_queue_stops_before_reservation(self):
+        submit = self.send.side_effect
+
+        def change(*args, **kwargs):
+            self.git("-C", str(self.control), "switch", "-c", "other")
+            return submit(*args, **kwargs)
+
+        self.send.side_effect = change
+        with self.assertRaisesRegex(browser.BrowserError, "rollover control"):
+            browser._rollover_project_chat(self.repo, self.record, port=9224)
+        transaction = browser._read_json(browser._rollover_transaction_path(self.repo))
+        self.assertEqual(transaction["state"], "failed")
+        self.assertNotIn("dispatch_reserved", transaction)
+        self.assertEqual(browser.project_record(self.repo), self.record)
+
+    def test_synced_empty_control_can_roll_over_and_saved_proof_remains_offline(self):
+        poll = Mock(return_value=self.head)
+        _, updated = browser._rollover_project_chat(self.repo, self.record, port=9224, poll_head=poll)
+        self.assertEqual(browser._read_json(Path(updated["last_checkpoint_path"]))["control_head"], self.head)
+        poll.assert_called_with(self.control, "operator-control", "origin")
+        self.control.rename(self.control.with_name("removed"))
+        self.assertIsNone(browser.project_route(self.repo))
+        self.send.assert_called_once()
+
+
 class HandoffRecoveryTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(browser.handoff, "rollover_head", return_value="a"*40))
         self.enterContext(patch.object(daemon.admission, "require_active"))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

@@ -411,6 +411,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     chat_url="https://chatgpt.com/c/old",
                 )
                 with (
+                    patch("do_again.browser.handoff.rollover_head", return_value="a"*40),
                     patch("do_again.browser.runtime.cdp.create_target", return_value=new_target),
                     patch("do_again.browser.runtime.secrets.token_hex", return_value="fixedtoken"),
                     patch("do_again.browser.runtime.cdp.evaluate", return_value=[]),
