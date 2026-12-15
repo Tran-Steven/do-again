@@ -182,13 +182,16 @@ class ProjectBroker:
                     raise ExecutionBlocked('assigned worktree authority changed before launch')
                 if packet['expected_head'] != actual['repo_head']:
                     raise ExecutionBlocked('assigned worktree head changed before launch')
-                recovered = self.ledger.reserve(self.project.key, request_id, fingerprint)
+                recovered = self.ledger.lookup(self.project.key, request_id, fingerprint)
                 if recovered is not None:
                     return recovered
                 from .macos_execution import MacOSProcesses
                 processes = MacOSProcesses()
                 if processes.owned(self.project.uid):
                     raise ExecutionBlocked('unclassified dedicated processes already exist')
+                recovered = self.ledger.reserve(self.project.key, request_id, fingerprint)
+                if recovered is not None:
+                    return recovered
                 import subprocess
                 # Started marker is durable before this effect. Operator pause uses
                 # the same file fence and cannot slip between final check and spawn.

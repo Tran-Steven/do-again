@@ -153,13 +153,21 @@ class BrokerAdmissionTests(unittest.TestCase):
                   patch('do_again.supervisor.macos_server.worktree_authority', return_value={"repo_head": "a" * 40}),
                   patch('do_again.supervisor.macos_server.launch_spec', return_value={}),
                   patch.object(boundary,'MacOSProcesses') as processes,
-                  patch('subprocess.Popen'), patch('do_again.supervisor.macos_server.capture', side_effect=capture)):
+                  patch('subprocess.Popen') as spawn, patch('do_again.supervisor.macos_server.capture', side_effect=capture)):
+                processes.return_value.owned.return_value = {123: "busy"}
+                with self.assertRaisesRegex(boundary.ExecutionBlocked, "unclassified"):
+                    broker.dispatch(packet, 501)
+                self.assertEqual(broker.ledger.pending(broker.project.key), [])
+                spawn.assert_not_called()
                 processes.return_value.owned.return_value={}
                 thread=threading.Thread(target=execute);thread.start()
                 self.assertTrue(started.wait(2))
                 self.assertEqual(broker.operator_intent('paused')['intent'],'paused')
                 self.assertEqual(registry.status(repo)['intent'],'paused')
                 release.set();thread.join(3)
+                self.assertFalse(thread.is_alive())
+                spawn.assert_called_once()
+                self.assertEqual(broker.ledger.pending(broker.project.key), [])
             self.assertFalse(errors)
 
     def test_resume_cannot_bypass_incomplete_production_migration(self):
