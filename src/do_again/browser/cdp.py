@@ -11,7 +11,7 @@ import struct
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from ..core.schema import unique_object
 from .errors import BrowserError
@@ -285,10 +285,17 @@ def call(url: str, method: str, params: dict[str, Any] | None = None, *,
         raise CdpTimeoutError(f"CDP {method} connection timed out") from exc
     try:
         ws.deadline = deadline
+        return _request(ws, method, params, permit=permit)
+    finally:
+        ws.close()
+
+
+def _request(ws: WebSocket, method: str, params: dict[str, Any] | None = None, *, permit=None) -> dict[str, Any]:
+    try:
         message_id = int.from_bytes(os.urandom(4), "big") & 0x7FFFFFFF
         ws.send_text(json.dumps({"id": message_id, "method": method, "params": params or {}}), permit=permit)
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = ws.deadline - time.monotonic()
             if remaining <= 0:
                 raise CdpTimeoutError(f"CDP {method} timed out")
             ws.sock.settimeout(remaining)
@@ -307,8 +314,6 @@ def call(url: str, method: str, params: dict[str, Any] | None = None, *,
         raise CdpError(f"CDP {method} returned malformed data") from None
     except TimeoutError as exc:
         raise CdpTimeoutError(f"CDP {method} response timed out") from exc
-    finally:
-        ws.close()
 
 
 def browser_call(port: int, method: str, params: dict[str, Any] | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
@@ -359,11 +364,39 @@ def close_target(port: int, target_id: str) -> bool:
         return False
 
 
-def close_browser(port: int) -> None:
+def browser_instance(port: int, endpoint: str, *, pid: int, profile: str, instance: str,
+                     before_close: Callable[[], None] | None = None) -> None:
+    if (not endpoint.startswith(f"ws://127.0.0.1:{port}/devtools/browser/")
+            or browser_websocket_url(port) != endpoint):
+        raise CdpError("browser endpoint changed")
+    ws = WebSocket(endpoint, timeout=5.0)
     try:
-        browser_call(port, "Browser.close", timeout=5.0)
-    except Exception:
-        pass
+        rows = _request(ws, "SystemInfo.getProcessInfo").get("processInfo")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise CdpError("invalid browser process list")
+        ids = [row.get("id") for row in rows if row.get("type") == "browser"]
+        if len(ids) != 1 or type(ids[0]) is not int or ids[0] != pid:
+            raise CdpError("browser process changed")
+        args = _request(ws, "Browser.getBrowserCommandLine").get("arguments")
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise CdpError("invalid browser launch arguments")
+        expected = {"user-data-dir": profile, "remote-debugging-port": str(port),
+                    "remote-debugging-address": "127.0.0.1", "do-again-instance": instance}
+        observed = []
+        for arg in args:
+            if arg == "--":
+                break
+            if arg.partition("=")[0].lstrip("-/").lower() in expected:
+                observed.append(arg)
+        if sorted(observed) != sorted(f"--{key}={value}" for key, value in expected.items()):
+            raise CdpError("browser launch identity changed")
+        if before_close is not None:
+            if browser_websocket_url(port) != endpoint or time.monotonic() >= ws.deadline:
+                raise CdpError("browser endpoint changed before stop")
+            before_close()
+            _request(ws, "Browser.close")
+    finally:
+        ws.close()
 
 
 def evaluate(target: Target | str, expression: str, *, timeout: float = 30.0,

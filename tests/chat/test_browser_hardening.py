@@ -81,15 +81,25 @@ class BrowserHardeningTests(unittest.TestCase):
 
     def test_stale_pid_and_unrelated_cdp_are_never_closed(self):
         browser.save_state({"pid": os.getpid(), "port": 9223, "profile_dir": str(browser.browser_paths().profile), "browser_websocket_url": "ws://127.0.0.1:9223/devtools/browser/old"})
-        with patch.object(browser, "_owns_process", return_value=False), patch.object(cdp, "browser_websocket_url", return_value="ws://127.0.0.1:9223/devtools/browser/other"), patch.object(cdp, "close_browser") as close, patch.object(browser.os, "kill") as kill:
-            browser.stop_browser(force=True)
-        close.assert_not_called()
+        saved = browser.load_state()
+        with (patch.object(browser, "_pid_alive", return_value=True), patch.object(cdp, "WebSocket") as connect,
+              patch.object(browser.os, "kill") as kill, patch.object(browser.subprocess, "Popen") as spawn):
+            with self.assertRaises(browser.BrowserError):
+                browser.stop_browser(force=True)
+            with self.assertRaises(browser.BrowserError):
+                browser.launch_browser("headless")
+        self.assertEqual(browser.load_state(), saved)
+        connect.assert_not_called()
+        spawn.assert_not_called()
         kill.assert_not_called()
 
-    def test_reused_pid_without_dedicated_profile_is_not_owned(self):
-        state = {"pid": os.getpid(), "port": 9223, "profile_dir": str(browser.browser_paths().profile)}
-        with patch.object(browser.subprocess, "check_output", return_value="unrelated-process --remote-debugging-port=9223"):
-            self.assertFalse(browser._owns_process(state))
+    def test_missing_launch_result_blocks_second_spawn(self):
+        browser.save_state({"pid": None, "launching": True, "instance": "a" * 32, "port": 9223})
+        with patch.object(browser.subprocess, "Popen") as spawn:
+            with self.assertRaises(browser.BrowserError):
+                browser.ensure_browser_running(verify_auth=False)
+        spawn.assert_not_called()
+        self.assertTrue(browser.load_state()["launching"])
 
     def test_browser_startup_failure_terminates_spawned_process(self):
         process = Mock(pid=123, returncode=None)
@@ -211,7 +221,7 @@ class BrowserHardeningTests(unittest.TestCase):
         browser.save_config(config)
         with patch.object(browser, "discover_browser", return_value=self.root / "chrome"), patch.object(browser, "ensure_browser_running", return_value={"mode": "headless"}), patch.object(browser, "browser_self_test", side_effect=browser.BrowserError("network timeout")), patch.object(browser, "launch_browser") as launch:
             with self.assertRaises(browser.BrowserError):
-                browser.setup_browser()
+                browser.setup_browser(run_iteration_test=True)
         launch.assert_not_called()
 
     def test_assistant_text_strips_chatgpt_presentation_prefix(self):
@@ -1192,6 +1202,116 @@ class BrowserHardeningTests(unittest.TestCase):
         self.assertEqual(again["items"][0]["state"], "archived")
         create.assert_not_called()
 
+
+
+class BrowserOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory(prefix="browser with spaces "))
+        self.enterContext(patch.dict(os.environ, DO_AGAIN_HOME=home))
+        self.enterContext(patch.dict(browser._browser_children, clear=True))
+        self.alive = self.enterContext(patch.object(browser, "_pid_alive", return_value=True))
+        self.free = self.enterContext(patch.object(browser, "_port_free", return_value=True))
+        self.spawn = self.enterContext(patch.object(browser.subprocess, "Popen"))
+        self.endpoint = "ws://127.0.0.1:9223/devtools/browser/test"
+        self.discover = self.enterContext(patch.object(cdp, "browser_websocket_url", return_value=self.endpoint))
+        self.ws = Mock(deadline=float("inf"))
+        self.connect = self.enterContext(patch.object(cdp, "WebSocket", return_value=self.ws))
+        self.state = dict(pid=123, port=9223, instance="a" * 32, browser_websocket_url=self.endpoint,
+                          profile_dir=str(browser.browser_paths().profile))
+        self.args = ["--user-data-dir=" + self.state["profile_dir"], "--remote-debugging-port=9223",
+                     "--remote-debugging-address=127.0.0.1", "--do-again-instance=" + self.state["instance"]]
+        self.rows = [{"type": "browser", "id": 123}]
+        self.methods = []
+        self.ws.recv_text.side_effect = self.respond
+
+    def respond(self):
+        request = json.loads(self.ws.send_text.call_args.args[0])
+        method = request["method"]
+        self.methods.append(method)
+        if method == "Browser.close":
+            self.assertTrue(browser.load_state()["stopping_utc"])
+            self.alive.return_value = False
+        result = {"SystemInfo.getProcessInfo": {"processInfo": self.rows},
+                  "Browser.getBrowserCommandLine": {"arguments": self.args}, "Browser.close": {}}[method]
+        return json.dumps({"id": request["id"], "result": result})
+
+    def test_exact_pid_profile_port_address_and_instance_are_all_required(self):
+        browser.save_state(self.state)
+        valid = self.args
+        for index, suffix in enumerate(["-copy", "0", "0", "b"]):
+            with self.subTest(index=index):
+                self.args = valid.copy()
+                self.args[index] += suffix
+                with self.assertRaises(browser.BrowserError):
+                    browser.stop_browser(force=True)
+        self.args = [*valid, "--remote-debugging-port=9000"]
+        self.assertFalse(browser._owns_endpoint(self.state))
+        self.args = valid
+        self.rows.append({"type": "browser", "id": 124})
+        self.assertFalse(browser._owns_endpoint(self.state))
+        self.rows.pop(0)
+        self.assertFalse(browser._owns_endpoint(self.state))
+        self.assertNotIn("Browser.close", self.methods)
+        self.assertEqual(browser.load_state(), self.state)
+
+    def test_endpoint_change_during_proof_preserves_state_without_closing(self):
+        browser.save_state(self.state)
+        self.discover.side_effect = [self.endpoint, self.endpoint + "-new"]
+        with self.assertRaises(browser.BrowserError):
+            browser.stop_browser(force=True)
+        self.assertEqual(self.methods, ["SystemInfo.getProcessInfo", "Browser.getBrowserCommandLine"])
+        self.assertEqual(browser.load_state(), self.state)
+        self.ws.close.assert_called_once()
+
+    def test_launch_records_claim_then_reuses_and_stops_on_one_verified_connection(self):
+        child = Mock(pid=123)
+        child.poll.return_value = None
+        child.wait.side_effect = [browser.subprocess.TimeoutExpired("browser", 0), 0]
+
+        def spawn(argv, **kwargs):
+            self.args = argv
+            claim = browser.load_state()
+            self.assertTrue(claim["launching"])
+            self.assertIsNone(claim["pid"])
+            self.assertIn("--enable-automation", argv)
+            self.assertIn("--do-again-instance=" + claim["instance"], argv)
+            return child
+
+        self.spawn.side_effect = spawn
+        with (patch.object(browser, "discover_browser", return_value=Path("browser")),
+              patch.object(browser, "_wait_endpoint")):
+            state = browser.launch_browser("headless")
+            self.assertEqual(browser.launch_browser("headless"), state)
+        self.spawn.assert_called_once()
+        self.connect.reset_mock()
+        self.methods.clear()
+        browser.stop_browser(force=True)
+        self.connect.assert_called_once_with(self.endpoint, timeout=5.0)
+        self.assertEqual(self.methods, ["SystemInfo.getProcessInfo", "Browser.getBrowserCommandLine", "Browser.close"])
+        self.assertIsNone(browser.load_state()["pid"])
+        self.assertFalse(browser._browser_children)
+
+    def test_unconfirmed_exit_holds_until_both_process_and_listener_are_gone(self):
+        browser.save_state(self.state)
+        self.free.return_value = False
+        with (patch.object(browser, "time") as clock,
+              patch.object(socket, "create_connection", side_effect=TimeoutError)):
+            clock.monotonic.side_effect = [0, 14]
+            with self.assertRaises(browser.BrowserError):
+                browser.stop_browser(force=True)
+            pending = browser.load_state()
+            self.assertEqual(pending["pid"], self.state["pid"])
+            self.assertEqual(pending["browser_websocket_url"], self.endpoint)
+            self.assertNotIn("stopped_utc", pending)
+            with self.assertRaises(browser.BrowserError):
+                browser.stop_browser(force=True)
+            with self.assertRaises(browser.BrowserError):
+                browser.launch_browser("headless")
+        self.spawn.assert_not_called()
+        self.free.return_value = True
+        browser.stop_browser()
+        self.assertEqual(self.methods.count("Browser.close"), 1)
+        self.assertTrue(browser.load_state()["stopped_utc"])
 
 
 if __name__ == "__main__":

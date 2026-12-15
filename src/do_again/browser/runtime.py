@@ -240,41 +240,63 @@ def _project_operation(function):
     return wrapped
 
 
-def _owns_process(state: dict[str, Any]) -> bool:
-    pid = int(state.get("pid") or 0)
-    if not _pid_alive(pid):
-        return False
-    profile = str(browser_paths().profile)
-    if str(state.get("profile_dir") or "") != profile:
+_browser_children: dict[tuple[int, str], subprocess.Popen[Any]] = {}
+_BROWSER_HOLD = "Cannot verify the dedicated browser. Check and close that browser manually before retrying."
+
+
+def _valid_process_record(state: dict[str, Any]) -> bool:
+    profile = browser_paths().profile
+    pid, port = state.get("pid"), state.get("port")
+    return (type(pid) is int and 0 < pid < 2**31 and type(port) is int and 0 < port <= 65535
+            and state.get("profile_dir") == str(profile) and profile.resolve() == profile)
+
+
+def _owns_process(state: dict[str, Any], *, before_close: Callable[[], None] | None = None) -> bool:
+    instance, endpoint = state.get("instance"), state.get("browser_websocket_url")
+    if (not _valid_process_record(state) or not isinstance(instance, str)
+            or not re.fullmatch("[0-9a-f]{32}", instance)
+            or not isinstance(endpoint, str) or not _pid_alive(state["pid"])):
         return False
     try:
-        if os.name == "nt":
-            command = subprocess.check_output(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                 f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine"],
-                text=True, timeout=5.0,
-            )
-        else:
-            command = subprocess.check_output(
-                ["ps", "-p", str(pid), "-o", "command="], text=True, timeout=5.0,
-            )
-    except (OSError, subprocess.SubprocessError):
+        cdp.browser_instance(state["port"], endpoint, pid=state["pid"], profile=state["profile_dir"],
+                             instance=instance, before_close=before_close)
+        return True
+    except (BrowserError, OSError):
         return False
-    profile_matches = f"--user-data-dir={profile}" in command or f'--user-data-dir="{profile}"' in command
-    return profile_matches and f"--remote-debugging-port={int(state.get('port') or 0)}" in command
 
 
 def _owns_endpoint(state: dict[str, Any]) -> bool:
-    port = int(state.get("port") or 0)
-    if not port:
+    return not state.get("launching") and not state.get("stopping_utc") and _owns_process(state)
+
+
+def _browser_gone(state: dict[str, Any], *, wait: bool = False) -> bool:
+    if not state:
+        return not browser_paths().state.exists()
+    if state.get("pid") is None:
+        return (bool(state.get("stopped_utc")) and not state.get("browser_websocket_url")
+                and not state.get("instance") and not state.get("launching") and not state.get("stopping_utc"))
+    if not _valid_process_record(state):
         return False
-    expected = state.get("browser_websocket_url")
-    if expected:
+    pid, port = state["pid"], state["port"]
+    key = (pid, str(state.get("instance")))
+    child = _browser_children.get(key)
+    if child is not None:
         try:
-            return cdp.browser_websocket_url(port) == expected
-        except BrowserError:
+            child.wait(timeout=1 if wait else 0)
+        except subprocess.TimeoutExpired:
             return False
-    return _owns_process(state) and cdp.endpoint_ready(port)
+        _browser_children.pop(key, None)
+    if _pid_alive(pid):
+        return False
+    if _port_free(port):
+        return True
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
 
 
 def _wait_endpoint(port: int, process: subprocess.Popen[Any], timeout: float = 30.0) -> None:
@@ -303,38 +325,58 @@ def launch_browser(
 ) -> dict[str, Any]:
     config = dict(config or load_config())
     paths = browser_paths()
-    paths.root.mkdir(parents=True, exist_ok=True)
-    paths.profile.mkdir(parents=True, exist_ok=True)
+    if paths.profile.resolve() != paths.profile:
+        raise BrowserError("dedicated browser profile cannot be redirected")
     existing = load_state()
     if _owns_endpoint(existing):
         return existing
-    if _owns_process(existing):
-        stop_browser(force=True)
+    if not _browser_gone(existing, wait=True):
+        raise BrowserError(_BROWSER_HOLD)
+    paths.profile.mkdir(parents=True, exist_ok=True)
     binary = discover_browser(config)
     port = _select_port(config)
-
+    instance = secrets.token_hex(16)
+    argv = _browser_command(binary, paths.profile, port, mode, initial_url=initial_url)
+    argv[1:1] = ["--enable-automation", f"--do-again-instance={instance}"]
+    state = {
+        "schema_version": 1,
+        "launching": True,
+        "instance": instance,
+        "pid": None,
+        "port": port,
+        "mode": mode,
+        "browser_binary": str(binary),
+        "profile_dir": str(paths.profile),
+        "started_utc": _utc_now(),
+    }
     creationflags = 0
-    start_new_session = os.name != "nt"
     if os.name == "nt":
         creationflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         creationflags |= int(getattr(subprocess, "DETACHED_PROCESS", 0))
-
-    log_handle = open(paths.log, "ab", buffering=0)
+    with paths.log.open("ab", buffering=0) as log_handle:
+        save_state(state)
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=log_handle, stderr=log_handle,
+                start_new_session=os.name != "nt", creationflags=creationflags, close_fds=os.name != "nt",
+            )
+        except OSError:
+            save_state(existing or {"pid": None, "stopped_utc": _utc_now()})
+            raise BrowserError("could not launch the dedicated browser") from None
+    state["pid"] = process.pid
+    key = (process.pid, instance)
+    _browser_children[key] = process
     try:
-        process = subprocess.Popen(
-            _browser_command(binary, paths.profile, port, mode, initial_url=initial_url),
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=log_handle,
-            start_new_session=start_new_session,
-            creationflags=creationflags,
-            close_fds=os.name != "nt",
-        )
-    finally:
-        log_handle.close()
-
-    try:
+        save_state(state)
         _wait_endpoint(port, process)
+        state["browser_websocket_url"] = cdp.browser_websocket_url(port)
+        if not _owns_process(state) or process.poll() is not None:
+            raise BrowserError("could not confirm the launched browser identity")
+        config.update(browser_binary=str(binary), profile_dir=str(paths.profile), port=port)
+        save_config(config)
+        state.pop("launching")
+        save_state(state)
+        return state
     except Exception:
         if process.poll() is None:
             process.terminate()
@@ -342,55 +384,43 @@ def launch_browser(
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait(timeout=5)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    raise BrowserError(_BROWSER_HOLD) from None
+        _browser_children.pop(key, None)
         raise
-    state = {
-        "schema_version": 1,
-        "pid": process.pid,
-        "port": port,
-        "mode": mode,
-        "browser_binary": str(binary),
-        "profile_dir": str(paths.profile),
-        "started_utc": _utc_now(),
-        "browser_websocket_url": cdp.browser_websocket_url(port),
-    }
-    save_state(state)
-    config["browser_binary"] = str(binary)
-    config["profile_dir"] = str(paths.profile)
-    config["port"] = port
-    save_config(config)
-    return state
 
 
 @_shared_operation
 def stop_browser(*, force: bool = False) -> None:
     state = load_state()
-    port = int(state.get("port") or load_config().get("port") or 9223)
-    pid = int(state.get("pid") or 0)
 
-    owns_process = _owns_process(state)
-    if _owns_endpoint(state):
-        cdp.close_browser(port)
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline and cdp.endpoint_ready(port):
+    def mark_stopping() -> None:
+        if load_state() != state or not _pid_alive(state["pid"]):
+            raise BrowserError(_BROWSER_HOLD)
+        stopping = dict(state, stopping_utc=_utc_now())
+        save_state(stopping)
+        state.update(stopping)
+
+    if not _browser_gone(state):
+        if state.get("launching") or state.get("stopping_utc"):
+            raise BrowserError(_BROWSER_HOLD)
+        _owns_process(state, before_close=mark_stopping)
+        if not state.get("stopping_utc"):
+            raise BrowserError(_BROWSER_HOLD)
+        deadline = time.monotonic() + (13 if force else 8)
+        while not _browser_gone(state):
+            if time.monotonic() >= deadline:
+                raise BrowserError(_BROWSER_HOLD)
             time.sleep(0.1)
-
-    if owns_process and _owns_process(state):
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and _pid_alive(pid):
-            time.sleep(0.1)
-        if force and _owns_process(state):
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
-
+    if state.get("pid") is None:
+        return
+    if load_state() != state:
+        raise BrowserError(_BROWSER_HOLD)
     state["pid"] = None
-    state.pop("browser_websocket_url", None)
+    for field in ("launching", "stopping_utc", "browser_websocket_url", "instance"):
+        state.pop(field, None)
     state["stopped_utc"] = _utc_now()
     save_state(state)
 
@@ -470,13 +500,13 @@ def wait_for_authenticated(
     if last.get("challenge"):
         raise BrowserAuthRequired(
             "ChatGPT is showing a human-verification challenge. "
-            "Run do-again setup and complete it in the dedicated browser window."
+            "Run do-again browser login and complete it in the dedicated browser window."
         )
     if not last.get("login"):
         raise BrowserError("ChatGPT did not load a usable composer; check connectivity and retry")
     raise BrowserAuthRequired(
         "ChatGPT authentication is not ready in the dedicated Do Again profile. "
-        "Run do-again setup to sign in interactively."
+        "Run do-again browser login to sign in interactively."
     )
 
 
@@ -500,12 +530,14 @@ def browser_status(*, verify_session: bool = False) -> dict[str, Any]:
     }
     if running and verify_session:
         try:
-            _, probe = wait_for_authenticated(port, chat_url=CHATGPT_URL, timeout=8.0)
+            target = _find_chatgpt_target(port)
+            if target is None:
+                result["error"] = "No open ChatGPT tab to inspect"
+                return result
+            wait_for_authenticated(port, target=target, timeout=8.0)
             result["session_ready"] = True
-            result["chat_url"] = probe.get("url")
         except BrowserAuthRequired as exc:
-            result["session_ready"] = False
-            result["auth_required"] = True
+            result.update(session_ready=False, authenticated=False, auth_required=True)
             result["error"] = str(exc)
         except Exception as exc:
             result["session_ready"] = False
@@ -531,7 +563,7 @@ def ensure_browser_running(*, verify_auth: bool = True) -> dict[str, Any]:
         status = browser_status(verify_session=False)
         config = load_config()
         if verify_auth and config.get("auth_required"):
-            raise BrowserAuthRequired("ChatGPT authentication requires interaction; run do-again setup")
+            raise BrowserAuthRequired("ChatGPT authentication requires interaction; run do-again browser login")
         preferred = config.get("preferred_mode")
         if status["running"] and preferred in {"headless", "background"} and status.get("mode") != preferred:
             stop_browser(force=True)
@@ -549,12 +581,14 @@ def ensure_browser_running(*, verify_auth: bool = True) -> dict[str, Any]:
                 save_config(config)
         status = browser_status(verify_session=False)
 
+    if status.get("running") is not True:
+        raise BrowserError(_BROWSER_HOLD)
     if not verify_auth:
         return status
 
     port = int(status["port"])
     try:
-        _, probe = wait_for_authenticated(port, chat_url=CHATGPT_URL, timeout=20.0)
+        _, probe = wait_for_authenticated(port, timeout=20.0)
     except BrowserError as headless_exc:
         config = load_config()
         current_mode = str(status.get("mode") or "")
@@ -569,9 +603,7 @@ def ensure_browser_running(*, verify_auth: bool = True) -> dict[str, Any]:
                 fallback = launch_browser("background", config=config)
             try:
                 _, probe = wait_for_authenticated(
-                    int(fallback["port"]),
-                    chat_url=CHATGPT_URL,
-                    timeout=30.0,
+                    int(fallback["port"]), timeout=30.0,
                 )
             except BrowserAuthRequired as background_exc:
                 config["authenticated"] = False
@@ -581,6 +613,8 @@ def ensure_browser_running(*, verify_auth: bool = True) -> dict[str, Any]:
             config["resolved_mode"] = "background"
             save_config(config)
             status = browser_status(verify_session=False)
+            if status.get("running") is not True or status.get("port") != fallback["port"]:
+                raise BrowserError(_BROWSER_HOLD)
         else:
             if isinstance(headless_exc, BrowserAuthRequired):
                 config["authenticated"] = False
@@ -617,7 +651,7 @@ def use_background_fallback() -> dict[str, Any]:
 def setup_browser(
     *,
     mode: str = "auto",
-    run_iteration_test: bool = True,
+    run_iteration_test: bool = False,
 ) -> dict[str, Any]:
     if mode not in {"auto", "headless", "background"}:
         raise BrowserError(f"invalid browser mode: {mode}")
@@ -688,12 +722,9 @@ def setup_browser(
 
     stop_browser(force=True)
     final_state = launch_browser(resolved, config=config)
-    target, _ = wait_for_authenticated(int(final_state["port"]), timeout=30.0)
-
+    wait_for_authenticated(int(final_state["port"]), timeout=30.0)
     if run_iteration_test:
-        result = browser_self_test(target=target)
-        if "DO_AGAIN_BROWSER_OK" not in result.get("response", ""):
-            raise BrowserError("ChatGPT browser self-test returned an unexpected response")
+        browser_self_test()
 
     status = browser_status(verify_session=True)
     status["resolved_mode"] = resolved
@@ -887,17 +918,22 @@ def send_message(
         raise
 
 
+@_shared_operation
 def browser_self_test(*, target: cdp.Target | None = None) -> dict[str, Any]:
     status = ensure_browser_running(verify_auth=True)
     port = int(status["port"])
     if target is None:
         target = cdp.create_target(port, CHATGPT_URL, background=True)
         target, _ = wait_for_authenticated(port, chat_url=target.url, timeout=30.0, target=target)
-    return send_message(
-        target,
-        "Reply with exactly DO_AGAIN_BROWSER_OK and nothing else.",
-        timeout=120.0,
+    evidence = {}
+    result = send_message(
+        target, "Reply with exactly DO_AGAIN_BROWSER_OK and nothing else.", timeout=120.0,
+        expected_chat_url=CHATGPT_URL, evidence=evidence,
+        before_press=lambda: verified_chat_route(evidence, None),
     )
+    if result.get("response") != "DO_AGAIN_BROWSER_OK":
+        raise BrowserSubmissionUncertain("the self-test did not receive the exact expected reply")
+    return result
 
 
 def _project_browser_dir(repo: Path) -> Path:
@@ -1765,9 +1801,7 @@ def _project_key(repo: Path) -> str:
 
 
 def _project_record_path(repo: Path) -> Path:
-    paths = browser_paths()
-    paths.projects.mkdir(parents=True, exist_ok=True)
-    return paths.projects / f"{_project_key(repo)}.json"
+    return browser_paths().projects / f"{_project_key(repo)}.json"
 
 
 def project_record(repo: Path) -> dict[str, Any]:

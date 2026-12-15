@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from receipt_fixture import transition_sender
-from do_again.browser import cdp
+from do_again.browser import cdp, runtime
 from do_again.browser.runtime import (
     BrowserAuthRequired,
     BrowserError,
@@ -350,6 +350,31 @@ class BrowserRuntimeTests(unittest.TestCase):
                 wait_for_authenticated(9223, timeout=30.0)
         self.assertIn("closed before ChatGPT authentication completed", str(error.exception))
 
+    def test_observation_never_creates_tabs_or_reveals_another_project(self):
+        tab = cdp.Target("abc", "https://chatgpt.com/c/example", "", "ws://127.0.0.1:9223/devtools/page/abc")
+        with (patch.object(runtime, "load_state", return_value={"pid":1234, "port":9223}),
+              patch.object(runtime, "load_config", return_value={}), patch.object(runtime, "_pid_alive", return_value=True),
+              patch.object(runtime, "_owns_endpoint", return_value=True),
+              patch.object(cdp, "create_target", side_effect=AssertionError),
+              patch.object(cdp, "targets", side_effect=[[], [tab], [tab]]),
+              patch.object(runtime, "_prompt_probe", return_value={"prompt":True, "url": tab.url})):
+            empty = browser_status(verify_session=True)
+            self.assertIsNone(empty["session_ready"])
+            self.assertFalse(empty["auth_required"])
+            present = browser_status(verify_session=True)
+            self.assertTrue(present["session_ready"])
+            self.assertNotIn(tab.url, json.dumps(present))
+
+    def test_browser_test_rejects_a_misleading_acknowledgment(self):
+        tab = cdp.Target("abc", runtime.CHATGPT_URL, "", "ws://127.0.0.1:9223/devtools/page/abc")
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp),
+              patch.object(runtime, "ensure_browser_running", return_value={"port":9223}),
+              patch.object(runtime, "send_message", return_value={"response":"error DO_AGAIN_BROWSER_OK"}) as send):
+            with self.assertRaises(BrowserError):
+                runtime.browser_self_test(target=tab)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs["expected_chat_url"], runtime.CHATGPT_URL)
+
     def test_auth_expiry_is_reported_in_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}):
@@ -362,6 +387,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     patch("do_again.browser.runtime._pid_alive", return_value=True),
                     patch("do_again.browser.runtime.cdp.endpoint_ready", return_value=True),
                     patch("do_again.browser.runtime._owns_endpoint", return_value=True),
+                    patch.object(runtime, "_find_chatgpt_target", return_value=object()),
                     patch(
                         "do_again.browser.runtime.wait_for_authenticated",
                         side_effect=BrowserAuthRequired("sign in again"),
@@ -371,6 +397,7 @@ class BrowserRuntimeTests(unittest.TestCase):
             self.assertTrue(value["running"])
             self.assertFalse(value["session_ready"])
             self.assertTrue(value["auth_required"])
+            self.assertFalse(value["authenticated"])
             self.assertIn("sign in again", value["error"])
 
     def test_multiple_projects_share_browser_until_last_project_stops(self) -> None:
@@ -437,6 +464,14 @@ class BrowserRuntimeTests(unittest.TestCase):
             self.assertEqual(saved["previous_chat_url"], "https://chatgpt.com/c/old")
             self.assertEqual(saved["rollover_count"], 1)
             close_mock.assert_not_called()
+
+    def test_start_does_not_probe_an_endpoint_after_losing_ownership(self):
+        rows = [dict(running=True, port=9223, mode="headless"), dict(running=False, port=9223)]
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp),
+              patch.object(runtime, "browser_status", side_effect=rows),
+              patch.object(runtime, "wait_for_authenticated") as probe, self.assertRaises(BrowserError)):
+            ensure_browser_running()
+        probe.assert_not_called()
 
     def test_runtime_headless_failure_falls_back_to_background(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
