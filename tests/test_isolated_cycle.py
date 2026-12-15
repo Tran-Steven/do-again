@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -124,7 +125,10 @@ class IsolatedCycleTests(unittest.TestCase):
             ("python", b"Ran 4 tests in 0.010s\n\nOK (skipped=1, expected failures=1)\n", 2, 1, 1),
             ("pytest", b"2 passed, 1 skipped in 0.03s", 2, 1, 0),
             ("bun", b" 3 pass\n 0 fail\n", 3, 0, 0),
+            ("bun", b" 3 pass\n 1 skip\n 0 fail\nRan 4 tests across 2 files. [0.3s]", 3, 1, 0),
             ("npm", b"Tests: 1 skipped, 5 passed, 6 total", 5, 1, 0),
+            ("npm", b"Test Suites: 2 passed, 2 total\nTests: 5 passed, 5 total", 5, 0, 0),
+            ("npm", b"Test Files  2 passed (2)\nTests  4 passed | 1 skipped (5)", 4, 1, 0),
             ("npm", b"\x1b[32mTests  2 passed | 1 skipped (3)\x1b[0m", 2, 1, 0),
         )
         for suite, output, passed, skipped, expected in examples:
@@ -145,13 +149,21 @@ class IsolatedCycleTests(unittest.TestCase):
             ("python", b"Ran 1 test in 0.0s\n\nOK (expected failures=1)"),
             ("python", b"Ran 5 tests in 0.0s\nOK\nRan 0 tests in 0.0s\nOK"),
             ("python", b"Ran 1 test in 0.0s"),
+            ("python", b"Ran 2 tests in ...s\nOK"),
             ("pytest", b"1 failed, 3 passed in 2.0s"),
             ("pytest", b"no tests ran in 0.03s"),
             ("pytest", b"0 passed in 0.03s"),
             ("pytest", b"2 passed in 0.03s\n1 skipped in 0.01s"),
+            ("pytest", b"2 passed in 1.2s\nERROR collecting test.py"),
+            ("pytest", b"2 passed in 1.3s\nRan 0 tests in 0.1s\nOK"),
             ("bun", b" 3 pass\n 1 fail\n"),
             ("bun", b" 0 pass\n 0 fail\n"),
             ("bun", b"No tests found!"),
+            ("bun", b"3 pass\n0 fail\nRan 0 tests across 0 files."),
+            ("bun", b"3 pass\n0 fail\nRan 2 tests across 1 file."),
+            ("npm", b"Test Suites: 0 passed, 0 total\nTests: 3 passed, 3 total"),
+            ("npm", b"Test Files 2 passed (1)\nTests 3 passed (3)"),
+            ("npm", b"Tests: 3 passed, 3 total\nERROR: Fatal setup error"),
             ("npm", b""),
             ("npm", b"No tests found"),
             ("npm", b"Tests 1 passed (2)"),
@@ -165,6 +177,15 @@ class IsolatedCycleTests(unittest.TestCase):
         with self.assertRaisesRegex(OperatorError, "output limit"):
             _limited_output(command, limit=4096, timeout=10)
         self.assertEqual(len(_limited_output(command, limit=4100, timeout=10).stdout.strip()), 4096)
+
+    def test_timeout_is_bounded_even_when_a_descendant_holds_the_output_pipe(self):
+        script = ("import subprocess,sys,time; "
+                  "subprocess.Popen([sys.executable, '-ISB', '-c', 'import time; time.sleep(3)']); "
+                  "time.sleep(3)")
+        start = time.monotonic()
+        with self.assertRaisesRegex(OperatorError, "time limit"):
+            _limited_output([sys.executable, "-ISB", "-c", script], limit=4096, timeout=.25)
+        self.assertLess(time.monotonic() - start, 2.5)
 
     def test_unapproved_test_runner_variants_never_start_containers(self):
         for command in (

@@ -6,11 +6,13 @@ Fail closed when the required container runtime/image is unavailable.
 """
 from __future__ import annotations
 
+from concurrent.futures import Future
 import hashlib
 import io
 import os
 from pathlib import Path, PurePosixPath
 import re
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -36,37 +38,54 @@ TEST_COMMANDS = {
 }
 
 
-def _limited_output(argv: list[str], *, limit: int, timeout: int, env=None) -> subprocess.CompletedProcess:
-    expired = threading.Event()
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT if env is None else subprocess.DEVNULL, env=env) as proc:
-        def stop():
-            expired.set()
+def _stop_process(proc: subprocess.Popen) -> None:
+    try:
+        if os.name == "posix" and os.getsid(proc.pid) == proc.pid and os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
             proc.kill()
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired as exc:
+        raise OperatorError("isolated process did not stop within its cleanup deadline") from exc
 
-        timer = threading.Timer(timeout, stop)
-        timer.start()
+
+def _limited_output(argv: list[str], *, limit: int, timeout: float, env=None) -> subprocess.CompletedProcess:
+    deadline = time.monotonic() + timeout
+    captured = Future()
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT if env is None else subprocess.DEVNULL,
+                            start_new_session=os.name == "posix", env=env)
+
+    def drain():
         try:
-            data = io.BytesIO()
-            while block := proc.stdout.read1(65536):
-                if data.tell() + len(block) > limit:
-                    proc.kill()
-                    raise OperatorError("isolated process exceeded its output limit")
-                data.write(block)
-            code = proc.wait()
-            if expired.is_set():
-                raise OperatorError("isolated process exceeded its time limit")
-            return subprocess.CompletedProcess(argv, code, data.getvalue(), b"")
-        finally:
-            timer.cancel()
-            if proc.poll() is None:
-                proc.kill()
-            timer.join()
+            with proc.stdout as stream:
+                data = io.BytesIO()
+                while block := stream.read1(65536):
+                    if data.tell() + len(block) > limit:
+                        raise OperatorError("isolated process exceeded its output limit")
+                    data.write(block)
+            captured.set_result(data.getvalue())
+        except Exception as exc:
+            captured.set_exception(exc)
+
+    try:
+        threading.Thread(target=drain, daemon=True).start()
+        output = captured.result(timeout=max(deadline - time.monotonic(), 0))
+        code = proc.wait(timeout=max(deadline - time.monotonic(), 0))
+        return subprocess.CompletedProcess(argv, code, output, b"")
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        raise OperatorError("isolated process exceeded its time limit") from exc
+    finally:
+        if proc.returncode is None:
+            _stop_process(proc)
 
 
 def _git(cwd: Path, *args: str, stdin: bytes | None = None, limit: int | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-               GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+               GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
     argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-C", str(cwd), *args]
     if limit is not None:
         result = _limited_output(argv, limit=limit, timeout=90, env=env)
@@ -123,8 +142,8 @@ def _python_counts(lines: list[str]) -> tuple[int, int, int] | None:
     summaries = [item for item in lines if item.startswith("Ran ")]
     if len(summaries) != 1 or not lines or len(lines) < 2 or lines[-2] != summaries[0]:
         return None
-    ran = re.fullmatch(r"Ran (\d{1,8}) tests? in [\d.]+s", lines[-2])
-    end = re.fullmatch(r"OK(?: \(([^()]*)\))?", lines[-1])
+    ran = re.fullmatch(r"Ran (\d{1,8}) tests? in \d+(?:\.\d+)?s", lines[-2])
+    end = re.fullmatch(r"OK(?: \(([^()]+)\))?", lines[-1])
     if not ran or not end:
         return None
     excluded = {}
@@ -137,35 +156,28 @@ def _python_counts(lines: list[str]) -> tuple[int, int, int] | None:
     return int(ran[1]) - sum(excluded.values()), excluded.get("skipped", 0), excluded.get("expected failures", 0)
 
 
-def _summary_counts(lines: list[str], suite: str) -> tuple[int, int, int] | None:
-    if suite == "python":
-        return _python_counts(lines)
-    if suite == "bun":
-        values = {}
-        for line in lines:
-            row = re.fullmatch(r"(\d{1,8}) (pass|fail|skip|todo)", line)
-            if row:
-                if row[2] in values:
-                    return None
-                values[row[2]] = int(row[1])
-        if values.get("fail") != 0:
-            return None
-        return values.get("pass", 0), values.get("skip", 0) + values.get("todo", 0), 0
-    if suite == "pytest":
-        rows = [line.strip("= ") for line in lines
-                if re.match(r"^\d+ \w+.* in [0-9.]+s", line.strip("= "))]
-        if len(rows) != 1 or not re.fullmatch(r".+ in [0-9.]+s(?: \([0-9:]+\))?", rows[0]):
-            return None
-        stats = rows[0].rsplit(" in ", 1)[0]
-        total = None
-    else:
-        rows = [line for line in lines if re.match(r"^Tests(?:\s|:)", line)]
-        if len(rows) != 1:
-            return None
-        npm = re.fullmatch(r"Tests:?\s+(.+?)(?:\s+\((\d{1,8})\)|,\s*(\d{1,8}) total)", rows[0])
-        if not npm:
-            return None
-        stats, total = npm[1], int(npm[2] or npm[3])
+def _bun_counts(lines: list[str]) -> tuple[int, int, int] | None:
+    values = {}
+    total = None
+    for line in lines:
+        if line.startswith("Ran "):
+            summary = re.fullmatch(r"Ran (\d{1,8}) tests? across (\d{1,8}) files?\.?(?: \[[^\]]+\])?", line)
+            if total is not None or not summary or int(summary[2]) <= 0:
+                return None
+            total = int(summary[1])
+        row = re.fullmatch(r"(\d{1,8}) (pass|fail|skip|todo)", line)
+        if row:
+            if row[2] in values:
+                return None
+            values[row[2]] = int(row[1])
+    passed = values.get("pass", 0)
+    skipped = values.get("skip", 0) + values.get("todo", 0)
+    if values.get("fail") != 0 or total is not None and passed + skipped != total:
+        return None
+    return passed, skipped, 0
+
+
+def _case_counts(stats: str, total: int | None) -> tuple[int, int, int] | None:
     counts = {}
     for item in re.split(r"\s*[,|]\s*", stats):
         row = re.fullmatch(r"(\d{1,8}) (passed|skipped|todo|xfailed|warnings?)", item)
@@ -180,12 +192,40 @@ def _summary_counts(lines: list[str], suite: str) -> tuple[int, int, int] | None
     return passed, skipped, expected
 
 
+def _summary_counts(lines: list[str], suite: str) -> tuple[int, int, int] | None:
+    if suite == "python":
+        return _python_counts(lines)
+    if suite == "bun":
+        return _bun_counts(lines)
+    if suite == "pytest":
+        rows = [line.strip("= ") for line in lines if re.match(r"^\d+ \w+.* in ", line.strip("= "))]
+        if (len(rows) != 1 or rows[0] != lines[-1].strip("= ")
+                or not re.fullmatch(r".+ in \d+(?:\.\d+)?s(?: \(\d+:\d+:\d+\))?", rows[0])):
+            return None
+        return _case_counts(rows[0].rsplit(" in ", 1)[0], None)
+    found = {}
+    for line in lines:
+        if not re.match(r"^(Tests|Test Suites|Test Files)(?:\s|:)", line):
+            continue
+        row = re.fullmatch(r"(Tests|Test Suites|Test Files):?\s+(.+?)(?:\s+\((\d{1,8})\)|,\s*(\d{1,8}) total)", line)
+        if not row or row[1] in found:
+            return None
+        counts = _case_counts(row[2], int(row[3] or row[4]))
+        if not counts or counts[0] <= 0:
+            return None
+        found[row[1]] = counts
+    return found.get("Tests")
+
+
 def _test_report(argv: list[str], output: bytes, elapsed_ms: int) -> dict | None:
     suite = next((name for name, cmd in FIXED_TEST_SUITES.items() if tuple(argv) == cmd), "python")
     text = re.sub(r"\033\[[0-9;]*m", "", output.decode("utf-8", "replace"))
-    if re.search(r"(?im)^\s*(?:FAILED\b|FAIL\b|no tests (?:found|ran)\b)|\b[1-9]\d* (?:fail(?:ed)?|errors?)\b", text):
-        return None
     lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in lines:
+        if (len(line) > 512 and line.startswith(("Tests", "Test Files", "Test Suites"))
+                or re.search(r"(?i)^(?:FAILED\b|FAIL\b|ERROR\b|FATAL\b|no test(?: files|s) (?:found|ran)\b"
+                             r"|(?:ran|found|collected) 0 (?:tests?|items?)\b)|\b[1-9]\d* (?:fail(?:ed)?|errors?)\b", line)):
+            return None
     counts = _summary_counts(lines, suite)
     if not counts or counts[0] <= 0:
         return None
@@ -194,6 +234,7 @@ def _test_report(argv: list[str], output: bytes, elapsed_ms: int) -> dict | None
         "expected_failures": counts[2], "elapsed_ms": elapsed_ms,
         "output_bytes": len(output), "output_sha256": hashlib.sha256(output).hexdigest(),
     }
+
 
 def _container_result(cmd: list[str]) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory(prefix="do-again-test-") as root:
