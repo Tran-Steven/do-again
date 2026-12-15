@@ -11,7 +11,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import traceback
 import uuid
@@ -21,7 +20,7 @@ from typing import Any, Callable
 
 from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
-from .progress import cancellation_status, control_stat
+from .control import cancellation_status, control_stat, single_path_commit
 from .schema import (
     OperatorError,
     REQUEST_ID_RE,
@@ -33,43 +32,6 @@ from .schema import (
     utc_now,
     validate_request,
 )
-
-
-def _single_path_commit(control: Path, base: str, relative: Path, raw: bytes, message: str, *, immutable: bool) -> str:
-    """Build exactly one change without moving a ref or staging the operator's checkout."""
-    name = relative.as_posix()
-    if (not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)
-            or not re.fullmatch(r"automation/do_again/[\w./-]+[.]json", name) or ".." in relative.parts):
-        raise OperatorError("invalid isolated publication scope")
-    with tempfile.TemporaryDirectory(prefix="do-again-index-") as directory:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"), GIT_NO_REPLACE_OBJECTS="1",
-                   GIT_NO_LAZY_FETCH="1")
-
-        def git(*args, data=None):
-            result = subprocess.run(["git", "-C", str(control), *args], input=data,
-                                    env=env, capture_output=True, timeout=60)
-            if result.returncode:
-                raise OperatorError(f"isolated publication failed during {args[0]}")
-            return result.stdout
-
-        blob = git("hash-object", "-w", "--stdin", data=raw).decode().strip()
-        expected = f"100644 blob {blob}\t{name}\0".encode()
-        entry = git("ls-tree", "-z", base, "--", name)
-        if entry == expected:
-            return base
-        if immutable and (entry or os.path.lexists(control / relative)):
-            raise OperatorError("isolated control evidence differs from the synchronized commit")
-        git("read-tree", base)
-        git("update-index", "--add", "--cacheinfo", "100644", blob, name)
-        tree = git("write-tree").decode().strip()
-        commit = git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
-        if (git("rev-list", "--parents", "-1", commit).split() != [commit.encode(), base.encode()]
-                or git("diff-tree", "-r", "--no-renames", "--name-only", "--no-commit-id", "-z",
-                       base, commit) != name.encode() + b"\0"
-                or git("ls-tree", "-z", commit, "--", name) != expected
-                or git("cat-file", "blob", f"{commit}:{name}") != raw):
-            raise OperatorError("isolated publication does not match its reservation")
-    return commit
 
 
 class Agent:
@@ -212,6 +174,22 @@ class Agent:
         return proc.stdout
 
     def sync(self) -> str | None:
+        return self._sync_control(fast_forward_only=self._isolated())
+
+    def _require_clean_head(self, expected: str) -> None:
+        if (self.require_git("rev-parse", "HEAD").strip() != expected
+                or self.require_git("status", "--porcelain").strip()):
+            raise OperatorError("control worktree changed during publication")
+
+    def _fast_forward(self, base: str, target: str) -> str:
+        if self.git("merge-base", "--is-ancestor", base, target).returncode:
+            raise OperatorError("control contains local-only commits; reconcile before publishing")
+        self._require_clean_head(base)
+        self.require_git("merge", "--ff-only", "--no-edit", "--no-autostash", "--no-overwrite-ignore", target)
+        self._require_clean_head(target)
+        return target
+
+    def _sync_control(self, *, fast_forward_only: bool) -> str | None:
         status = self.require_git("status", "--porcelain")
         if status.strip():
             raise OperatorError("operator control worktree is dirty")
@@ -226,18 +204,13 @@ class Agent:
             raise OperatorError(f"control branch {self.branch!r} is missing from remote {self.remote!r}")
         local_head = self.require_git("rev-parse", "HEAD").strip()
         if matches[0] == local_head:
-            return local_head if self._isolated() else None
-        if self._isolated():
+            return local_head if fast_forward_only else None
+        if fast_forward_only:
             self.require_git("fetch", "--quiet", "--no-tags", self.remote, remote_ref)
             fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
             if fetched_head != matches[0]:
-                raise OperatorError("isolated control changed during synchronization")
-            if self.git("merge-base", "--is-ancestor", local_head, fetched_head).returncode:
-                raise OperatorError("isolated control contains local-only commits; reconcile before publishing")
-            self.require_git("merge", "--ff-only", "--no-edit", "--no-autostash", "--no-overwrite-ignore", fetched_head)
-            if self.require_git("rev-parse", "HEAD").strip() != fetched_head:
-                raise OperatorError("isolated control changed during fast-forward")
-            return fetched_head
+                raise OperatorError("control changed during synchronization")
+            return self._fast_forward(local_head, fetched_head)
         self.require_git("fetch", "--quiet", self.remote, self.branch)
         fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
         self.require_git("rebase", fetched_head)
@@ -251,7 +224,7 @@ class Agent:
 
     def publish_json(self, relative: Path, value: dict[str, Any], message: str) -> None:
         if self._isolated():
-            self._publish_isolated(self.sync(), relative, value, message)
+            self._publish_pinned(self.sync(), relative, value, message)
             return
         for attempt in range(4):
             try:
@@ -358,7 +331,18 @@ class Agent:
             raise OperatorError("invalid isolated receipt")
         return value
 
-    def _publish_isolated(self, base: str, relative: Path, value: dict, message: str) -> bool:
+    def _pinned_head(self) -> str:
+        return self.sync() if self._isolated() else self._sync_control(fast_forward_only=True)
+
+    def _check_publication(self, base: str, relative: Path, value: dict) -> None:
+        if isinstance(self.executor, BrokerExecutor) and (self.control_worktree / relative).parent == self.claims_dir:
+            self.executor.check_authority()
+        self._require_clean_head(base)
+
+    def _observe_publication(self, base: str, commit: str) -> str:
+        return self._pinned_head()
+
+    def _publish_pinned(self, base: str, relative: Path, value: dict, message: str) -> bool:
         target = self.control_worktree / relative
         existing = self._control_stat(target)
         immutable = target.parent in {self.requests_dir, self.receipts_dir, self.claims_dir}
@@ -366,28 +350,28 @@ class Agent:
             if request_fingerprint(self._isolated_record(target)) != request_fingerprint(value):
                 raise OperatorError("isolated control evidence already exists with different contents")
         raw = (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
-        commit = _single_path_commit(self.control_worktree, base, relative, raw, message, immutable=immutable)
+        commit = single_path_commit(self.control_worktree, base, relative, raw, message, immutable=immutable)
         if commit == base:
             return True
 
-        if (self.require_git("rev-parse", "HEAD").strip() != base
-                or self.require_git("status", "--porcelain").strip()):
-            raise OperatorError("isolated control changed before publication")
+        self._check_publication(base, relative, value)
+        if target.parent == self.claims_dir and not self._claimable(target.stem, value["request_fingerprint"]):
+            return False
         try:
             self.git("push", "--no-follow-tags", self.remote, f"{commit}:refs/heads/{self.branch}", timeout=90)
         except subprocess.TimeoutExpired:
             pass
-        observed = self.sync()
+        observed = self._observe_publication(base, commit)
         if observed == commit:
             return True
         if target.parent == self.claims_dir:
             if not self._claimable(target.stem, value["request_fingerprint"]):
                 return False
             owner = self.claim_payload(target.stem)
-            if (owner and owner["request_fingerprint"] == value["request_fingerprint"]
-                    and owner["agent_instance_id"] != self.instance_id):
+            if (owner and owner.get("request_fingerprint") == value["request_fingerprint"]
+                    and owner.get("agent_instance_id") != self.instance_id):
                 return False
-        raise OperatorError("isolated publication is uncertain; inspect the remote control branch")
+        raise OperatorError("publication is uncertain; inspect the remote control branch")
 
     def receipt_exists(self, request_id: str) -> bool:
         if self._isolated():
@@ -473,76 +457,34 @@ class Agent:
         fingerprint = request_fingerprint(request)
         relative = self.claim_relative(request_id)
 
-        for attempt in range(5):
-            base = self.sync()
-            if not self._claimable(request_id, fingerprint):
-                return False
-            existing = self.claim_payload(request_id)
-            if existing is not None:
-                existing_fingerprint = str(
-                    existing.get("request_fingerprint") or ""
+        base = self._pinned_head()
+        if not self._claimable(request_id, fingerprint):
+            return False
+        existing = self.claim_payload(request_id)
+        if existing is not None:
+            existing_fingerprint = str(existing.get("request_fingerprint") or "")
+            if existing_fingerprint != fingerprint:
+                self.publish_conflict(
+                    request=request,
+                    reason="request_id conflicts with a durable remote claim",
+                    existing_fingerprint=existing_fingerprint or None,
+                    claim_base=base,
                 )
-                if existing_fingerprint != fingerprint:
-                    self.publish_conflict(
-                        request=request,
-                        reason="request_id conflicts with a durable remote claim",
-                        existing_fingerprint=existing_fingerprint or None,
-                    )
-                    return False
-                return existing.get("agent_instance_id") == self.instance_id
+                return False
+            return existing.get("agent_instance_id") == self.instance_id
 
-            payload = {
-                "schema_version": 1,
-                "request_id": request_id,
-                "request_fingerprint": fingerprint,
-                "agent_instance_id": self.instance_id,
-                "host": socket.gethostname(),
-                "pid": os.getpid(),
-                "claimed_at_utc": utc_now().isoformat(),
-            }
-            if self._isolated():
-                if not self._publish_isolated(base, relative, payload, f"Do Again claim {request_id}"):
-                    return False
-                break
-            target = self.control_worktree / relative
-            atomic_json(target, payload)
-            self.require_git("add", str(relative))
-            commit = self.git(
-                "commit",
-                "-m",
-                f"Do Again claim {request_id}",
-                timeout=60,
-            )
-            if commit.returncode != 0:
-                combined = f"{commit.stdout}\n{commit.stderr}".lower()
-                if "nothing to commit" not in combined:
-                    raise OperatorError(
-                        f"git commit failed rc={commit.returncode}: "
-                        f"{(commit.stderr or commit.stdout).strip()}"
-                    )
-
-            push = self.git(
-                "push",
-                self.remote,
-                f"HEAD:{self.branch}",
-                timeout=90,
-            )
-            if push.returncode == 0:
-                self.sync()
-                break
-
-            self.reconcile_claim_race()
-            time.sleep(0.1 * (attempt + 1))
-
-        else:
-            raise OperatorError(f"unable to acquire durable remote claim for request {request_id}")
+        payload = {
+            "schema_version": 1,
+            "request_id": request_id,
+            "request_fingerprint": fingerprint,
+            "agent_instance_id": self.instance_id,
+            "host": socket.gethostname(),
+            "pid": os.getpid(),
+            "claimed_at_utc": utc_now().isoformat(),
+        }
+        if not self._publish_pinned(base, relative, payload, f"Do Again claim {request_id}"):
+            return False
         return self._claimable(request_id, fingerprint) and self.claim_payload(request_id) == payload
-
-    def reconcile_claim_race(self) -> None:
-        # Another agent may have won the race. Discard only our unpushed
-        # claim commit and inspect the authoritative remote branch.
-        self.require_git("fetch", "--quiet", self.remote, self.branch)
-        self.require_git("reset", "--hard", "FETCH_HEAD")
 
     def conflict_relative(self, request_id: str, fingerprint: str) -> Path:
         return Path(
@@ -555,6 +497,7 @@ class Agent:
         request: dict[str, Any],
         reason: str,
         existing_fingerprint: str | None,
+        claim_base: str | None = None,
     ) -> bool:
         """Publish one conflict per distinct cause, not once per polling tick."""
         fingerprint = request_fingerprint(request)
@@ -580,9 +523,10 @@ class Agent:
             return False
         # Fetch authoritative control state once when a conflict is first
         # encountered or its root fingerprint/reason changed.
-        self.sync()
-        if same_published_conflict():
-            return False
+        if claim_base is None:
+            self.sync()
+            if same_published_conflict():
+                return False
         payload = {
             "schema_version": 1,
             "state": "blocked_request_id_reuse",
@@ -593,10 +537,11 @@ class Agent:
             "observed_at_utc": utc_now().isoformat(),
             "agent_instance_id": self.instance_id,
         }
-        self.publish_json(
-            relative, payload,
-            f"Do Again conflict {request_id}",
-        )
+        message = f"Do Again conflict {request_id}"
+        if claim_base is None:
+            self.publish_json(relative, payload, message)
+        else:
+            self._publish_pinned(claim_base, relative, payload, message)
         atomic_json(
             self.state_dir / "stale_request_blocked.json",
             {

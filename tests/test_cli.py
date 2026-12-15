@@ -629,13 +629,15 @@ class CliOnboardingTests(unittest.TestCase):
             setup_browser_mock.assert_not_called()
             self.assertIn("ACTION browser_auth: run do-again browser login", output.getvalue())
 
-    def _cancel_fixture(self):
+    def _cancel_fixture(self, *, args=None):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "private")}))
         self.repo = self.make_repo(root)
         self.layout = runtime_layout(self.repo)
         self.rid = "req-cancel-1234"
         self.request = cli._verification_request(self.rid, cli.datetime.now(cli.timezone.utc))
+        if args is not None:
+            self.request["args"] = args
         self.marker_path = Path(f"automation/do_again/cancellations/{self.rid}.json")
         self._control_record("requests", self.request)
         self.layout.control_worktree.parent.mkdir(parents=True, exist_ok=True)
@@ -724,49 +726,145 @@ class CliOnboardingTests(unittest.TestCase):
         self.assertNotIn("synthetic-private", output.getvalue())
         self.assertEqual(json.loads(output.getvalue())["ledger"]["receipt"]["state"], "cancelled")
 
-    def test_retry_uses_fresh_id_and_links_original(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            layout = runtime_layout(repo)
-            base = layout.control_worktree / "automation/do_again"
-            (base / "requests").mkdir(parents=True, exist_ok=True)
-            (base / "receipts").mkdir(parents=True, exist_ok=True)
-            layout.state_dir.joinpath("ledger").mkdir(parents=True, exist_ok=True)
-            request = {
-                "schema_version": 1,
-                "request_id": "req-failed-1234",
-                "operation": "status",
-                "issued_at_utc": "2026-10-08T00:00:00+00:00",
-                "expires_at_utc": "2026-10-08T00:10:00+00:00",
-                "args": {}, "expected": {}, "limits": {},
-            }
-            (base / "requests/req-failed-1234.json").write_text(json.dumps(request), encoding="utf-8")
-            (base / "receipts/req-failed-1234.json").write_text(json.dumps({"request_id":"req-failed-1234","state":"failed"}), encoding="utf-8")
-            (layout.state_dir / "ledger/req-failed-1234.json").write_text(json.dumps({"state":"terminal"}), encoding="utf-8")
-            captured = {}
-            def publish(layout_arg, relative, value, message):
-                captured.update(relative=relative, value=value, message=message)
-            with patch("do_again.cli._sync_control"), patch("do_again.cli._publish_control_json", side_effect=publish):
-                rc = retry_request("req-failed-1234", str(repo))
-            self.assertEqual(rc, 0)
-            clone = captured["value"]
-            self.assertNotEqual(clone["request_id"], "req-failed-1234")
-            self.assertIn("req-failed-1234", clone["continuation"]["acknowledged_receipts"])
-            self.assertEqual(clone["continuation"]["goal_state"], "in_progress")
+    def _retry_receipt(self, state="failed"):
+        return dict(schema_version=1, request_id=self.rid, operation=self.request["operation"],
+                    request_fingerprint=request_fingerprint(self.request), state=state,
+                    started_at_utc=self.request["issued_at_utc"], finished_at_utc=cli.datetime.now(cli.timezone.utc).isoformat(),
+                    error="synthetic-private-failure")
 
-    def test_retry_refuses_ambiguous_replay(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            layout = runtime_layout(repo)
-            base = layout.control_worktree / "automation/do_again"
-            (base / "requests").mkdir(parents=True, exist_ok=True)
-            (base / "receipts").mkdir(parents=True, exist_ok=True)
-            request = {"request_id":"req-ambiguous-1234","operation":"status"}
-            (base / "requests/req-ambiguous-1234.json").write_text(json.dumps(request), encoding="utf-8")
-            (base / "receipts/req-ambiguous-1234.json").write_text(json.dumps({"request_id":"req-ambiguous-1234","state":"blocked_ambiguous_replay"}), encoding="utf-8")
-            with patch("do_again.cli._sync_control"):
-                rc = retry_request("req-ambiguous-1234", str(repo))
-            self.assertEqual(rc, 1)
+    def _retry(self, code):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            self.assertEqual(retry_request(self.rid, str(self.repo)), code)
+        self.assertNotIn("synthetic-private", output.getvalue())
+        if code == 0:
+            result = json.loads(output.getvalue())
+            self.assertEqual(set(result), {"original_request_id", "new_request_id", "previous_state", "already_requested"})
+            self.assertEqual(result["original_request_id"], self.rid)
+            return result
+
+    def _published_request(self, rid):
+        remote = self.repo.parent / "origin.git"
+        ref = f"operator-control:automation/do_again/requests/{rid}.json"
+        return git(remote, "rev-parse", ref).stdout.strip(), json.loads(git(remote, "show", ref).stdout)
+
+    def test_retry_uses_fresh_id_and_links_original(self):
+        self._cancel_fixture(args={"note": "synthetic-private-argument", "options": [1, False]})
+        self._control_record("receipts", self._retry_receipt())
+        original = self._published_request(self.rid)
+        run = cli._verification_git
+        pushes = []
+
+        def lose_reply(layout, *args, **kwargs):
+            result = run(layout, *args, **kwargs)
+            if args[0] == "push":
+                pushes.append(args[-1])
+                raise subprocess.TimeoutExpired("git push", timeout=30)
+            return result
+
+        with patch.object(cli, "_verification_git", side_effect=lose_reply):
+            first = self._retry(0)
+            child = first["new_request_id"]
+            self.assertNotEqual(child, self.rid)
+            self.assertEqual(first["previous_state"], "failed")
+            self.assertFalse(first["already_requested"])
+            oid, clone = self._published_request(child)
+            self.assertEqual(self._retry(0), dict(first, already_requested=True))
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(self._published_request(child), (oid, clone))
+        self.assertEqual(self._published_request(self.rid), original)
+        paths = git(self.repo.parent / "origin.git", "ls-tree", "-r", "--name-only", "operator-control",
+                    "--", "automation/do_again/requests").stdout.splitlines()
+        self.assertCountEqual([Path(p).stem for p in paths], [self.rid, child])
+        self.assertEqual(clone["request_id"], child)
+        for key in ("operation", "args", "limits", "expected"):
+            self.assertEqual(clone[key], self.request[key])
+        issued = cli.parse_utc(clone["issued_at_utc"])
+        self.assertGreater(issued, cli.parse_utc(self.request["issued_at_utc"]))
+        self.assertEqual(cli.parse_utc(clone["expires_at_utc"]) - issued, cli.timedelta(minutes=5))
+        self.assertEqual(clone["continuation"]["acknowledged_receipts"], [self.rid])
+        self.assertEqual(clone["continuation"]["goal_state"], "in_progress")
+
+    def test_retry_allows_a_new_attempt_for_a_failed_child(self):
+        self._cancel_fixture()
+        self._control_record("receipts", self._retry_receipt("blocked"))
+        parent = self.rid
+        result = self._retry(0)
+        self.assertEqual(result["previous_state"], "blocked")
+        git(self.repo, "fetch", "origin", "refs/heads/operator-control")
+        git(self.repo, "merge", "--ff-only", "FETCH_HEAD")
+        self.rid = result["new_request_id"]
+        _, self.request = self._published_request(self.rid)
+        self._control_record("receipts", self._retry_receipt())
+        next_id = self._retry(0)["new_request_id"]
+        self.assertNotIn(next_id, {parent, self.rid})
+        _, body = self._published_request(next_id)
+        self.assertIn(self.rid, body["continuation"]["acknowledged_receipts"])
+
+    def test_retry_refuses_ambiguous_replay(self):
+        self._cancel_fixture()
+        receipt = self._retry_receipt()
+        legacy = {k: v for k, v in receipt.items() if k != "request_fingerprint"}
+        before = cli.parse_utc(receipt["started_at_utc"]) - cli.timedelta(seconds=1)
+        for invalid in (dict(receipt, state="blocked_ambiguous_replay"), dict(receipt, state="cancelled"),
+                        dict(receipt, state="succeeded"), dict(receipt, request_id="unrelated-1234"),
+                        dict(receipt, request_fingerprint="a" * 64), legacy,
+                        dict(receipt, started_at_utc=before.isoformat()),
+                        dict(receipt, finished_at_utc=before.isoformat()),
+                        dict(receipt, finished_at_utc=cli.parse_utc(receipt["finished_at_utc"]).replace(tzinfo=None).isoformat())):
+            with self.subTest(state=invalid["state"]):
+                self._control_record("receipts", invalid)
+                self._retry(1)
+                self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                                 git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_retry_respects_valid_and_unresolved_stop_markers(self):
+        self._cancel_fixture()
+        self._control_record("receipts", self._retry_receipt())
+        marker = dict(schema_version=1, request_id=self.rid, request_fingerprint=request_fingerprint(self.request),
+                      state="cancelled_before_execution", reason="synthetic-private-reason",
+                      cancelled_at_utc=self.request["issued_at_utc"])
+        for row in (marker, dict(marker, request_fingerprint="b" * 64)):
+            self._control_record("cancellations", row)
+            self._retry(1)
+            self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                             git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_retry_cannot_clone_a_one_request_read_fixture(self):
+        self._cancel_fixture()
+        self.request = cli.read_canary.request(self.rid, self.request["issued_at_utc"])
+        self._control_record("requests", self.request)
+        self._control_record("receipts", self._retry_receipt())
+        self._retry(1)
+        self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                         git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_legacy_retry_detected_before_a_second_child_is_published(self):
+        self._cancel_fixture()
+        self._control_record("receipts", self._retry_receipt())
+        original, self.rid = self.rid, "retry-0123456789abcdef"
+        previous = dict(self.request, request_id=self.rid, continuation=dict(
+            acknowledged_receipts=[original], goal_state="in_progress"))
+        self._control_record("requests", previous)
+        self.rid = original
+        self._retry(1)
+        self.assertEqual(git(self.repo.parent / "origin.git", "rev-parse", "operator-control").stdout,
+                         git(self.repo, "rev-parse", "HEAD").stdout)
+
+    def test_retry_preserves_objective_and_drops_prior_ci_wait(self):
+        self._cancel_fixture()
+        self.request["continuation"] = dict(goal_id="goal-test", goal_state="waiting_for_ci",
+                                            summary="Check the result", ci=dict(
+                                                repository="example/source", head_sha="a" * 40,
+                                                run_id=3, run_attempt=1))
+        self._control_record("requests", self.request)
+        terminal = self._retry_receipt()
+        self._control_record("receipts", terminal)
+        _, child = self._published_request(self._retry(0)["new_request_id"])
+        self.assertEqual(child["retry_of"]["receipt_sha256"], request_fingerprint(terminal))
+        self.assertEqual(child["continuation"]["summary"], "Check the result")
+        self.assertNotIn("ci", child["continuation"])
+        self.assertEqual(cli.validate_request(child, max_ttl_seconds=3600)["request_id"], child["request_id"])
 
     def test_chats_cleanup_is_dry_run_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

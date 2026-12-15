@@ -21,6 +21,16 @@ The [browser state store](../src/do_again/browser/storage.py) serializes competi
 
 Release retires the verified owner directory by rename, checks the owner again and removes only that owner's record. Transient access denials retry for up to one second during release. A terminal release error withholds verification success. Preserve any earlier submission uncertainty and reconcile its original journal before another send. The [two-worker tests](../tests/test_browser_hardening.py) require one simulated Enter, matching reply observations and an empty queue even when both delivery and outbox retirement initially fail. A [separate process test](../tests/test_browser_lock.py) covers contention and abrupt exit. These disconnected tests leave live browser and service behavior unqualified.
 
+### Claim, cancellation and retry
+
+The CLI and worker share [Git control record checks](../src/do_again/core/control.py). A claim, cancellation or retry starts from a verified commit. Each writes one path through a private index, pushes the exact child and verifies the remote result. A lost response is a reason to inspect the original ID. Competing changes can require reconciliation. Ordinary background synchronization and status or receipt publication retain their existing local commit recovery behavior. Keep unrelated work out of the dedicated control checkout.
+
+The worker checks for cancellation before the claim, again after synchronization and immediately before execution. A matching marker blocks execution. Missing identity, changed contents or an unreadable marker leave the outcome unresolved. A started ledger takes precedence over a later stop marker. Inspect it for possible execution. A cancellation cannot undo work that already ran.
+
+In recaps, reported terminal cancellations have a separate total. Pending includes requests awaiting a cancellation receipt. In successor prompts, pending lists exclude stopped work. Counts distinguish requested cancellations, matching terminal receipts and unverified markers. Older marker-only checkpoints remain unverified. An outbox, uncertainty journal or hold takes precedence over a stale ready status.
+
+A retry binds the exact parent ID, request fingerprint and receipt digest. The first child preserves the objective and starts a new execution. Its predecessor's CI wait cannot authorize another wake. Repeated commands for that parent reuse the child ID. A failed child needs its own explicit retry decision. A prior legacy retry or ambiguous result needs inspection.
+
 ### What the next conversation receives
 
 The private checkpoint retains the full ordered history. The successor prompt fits in 32,768 UTF-8 bytes including its instructions. It carries counts, a shrinking window of recent records, the current goal and matching receipt, and a next action restricted to that goal. A cancelled goal stays stopped. The current goal can include up to two validated, unresolved diagnostic references. They never supply the objective. A rejected or cancelled revision cannot restore an older notice for the same case.

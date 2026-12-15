@@ -6,6 +6,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -62,6 +63,86 @@ class AgentSyncTests(unittest.TestCase):
 
     def commands(self, spy):
         return [call.args[0] for call in spy.call_args_list]
+
+    def queued_status(self):
+        now = utc_now()
+        request = dict(schema_version=1, request_id="ordinary-claim-01", operation="status",
+                       issued_at_utc=now.isoformat(), expires_at_utc=(now + timedelta(minutes=5)).isoformat())
+        path = Path("automation/do_again/requests") / (request["request_id"] + ".json")
+        atomic_json(self.seed / path, request)
+        git(self.seed, "add", str(path))
+        git(self.seed, "commit", "-qm", "queue status")
+        git(self.seed, "push", "relay", "operator-control")
+        self.agent.sync()
+        return request, git(self.control, "rev-parse", "HEAD")
+
+    def test_rejected_ordinary_claim_preserves_concurrent_commit_index_and_worktree(self):
+        request, base = self.queued_status()
+        run = self.agent.git
+        local = []
+
+        def race(*args, **kwargs):
+            if args[0] != "push":
+                return run(*args, **kwargs)
+            self.assertFalse(local, "unexpected second claim push")
+            (self.control / "local.txt").write_text("local only\n")
+            git(self.control, "add", "local.txt")
+            git(self.control, "commit", "-qm", "unrelated local commit")
+            local.append(git(self.control, "rev-parse", "HEAD"))
+            (self.control / "README.md").write_text("staged edit\n")
+            git(self.control, "add", "README.md")
+            (self.control / "README.md").write_text("unstaged edit\n")
+            git(self.seed, "commit", "--allow-empty", "-qm", "concurrent remote progress")
+            git(self.seed, "push", "relay", "operator-control")
+            result = run(*args, **kwargs)
+            self.assertNotEqual(result.returncode, 0)
+            return result
+
+        with patch.object(self.agent, "git", side_effect=race) as spy, self.assertRaises(OperatorError):
+            self.agent.acquire_remote_claim(request)
+        self.assertEqual(local, [git(self.control, "rev-parse", "HEAD")])
+        self.assertEqual(git(self.control, "rev-parse", "HEAD^"), base)
+        self.assertEqual(git(self.control, "show", ":README.md"), "staged edit")
+        self.assertEqual((self.control / "README.md").read_text(), "unstaged edit\n")
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control"), git(self.seed, "rev-parse", "HEAD"))
+        self.assertNotIn("reset", self.commands(spy))
+        self.assertNotIn("rebase", self.commands(spy))
+
+    def test_ordinary_claim_confirms_a_lost_push_response_without_resending(self):
+        request, base = self.queued_status()
+        run = self.agent.git
+
+        def lose_response(*args, **kwargs):
+            result = run(*args, **kwargs)
+            if args[0] == "push":
+                self.assertEqual(result.returncode, 0)
+                raise subprocess.TimeoutExpired("git push", timeout=90)
+            return result
+
+        with patch.object(self.agent, "git", side_effect=lose_response) as spy:
+            self.assertTrue(self.agent.acquire_remote_claim(request))
+        remote = git(self.bare, "rev-parse", "operator-control")
+        pushes = [c.args for c in spy.call_args_list if c.args[0] == "push"]
+        self.assertEqual(len(pushes), 1)
+        self.assertIn(f"{remote}:refs/heads/operator-control", pushes[0])
+        self.assertEqual(git(self.bare, "rev-parse", remote + "^"), base)
+        path = self.agent.claim_relative(request["request_id"]).as_posix()
+        self.assertEqual(git(self.bare, "diff", "--name-only", base, remote), path)
+        owner = json.loads(git(self.bare, "show", f"{remote}:{path}"))
+        self.assertEqual(owner["request_fingerprint"], request_fingerprint(request))
+        self.assertEqual(owner["agent_instance_id"], self.agent.instance_id)
+        self.assertEqual(self.agent.claim_payload(request["request_id"]), owner)
+
+    def test_ordinary_claim_does_not_publish_a_preexisting_local_commit(self):
+        request, base = self.queued_status()
+        git(self.control, "commit", "--allow-empty", "-qm", "pending operator work")
+        local = git(self.control, "rev-parse", "HEAD")
+        with patch.object(self.agent, "git", wraps=self.agent.git) as spy:
+            with self.assertRaisesRegex(OperatorError, "local-only"):
+                self.agent.acquire_remote_claim(request)
+        self.assertTrue({"push", "reset", "rebase"}.isdisjoint(self.commands(spy)))
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), local)
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control"), base)
 
     def test_isolated_observation_cannot_publish_a_local_only_commit(self):
         self.agent.policy["allowed_operations"] = ["isolated_patch"]

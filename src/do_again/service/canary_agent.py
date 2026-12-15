@@ -106,14 +106,20 @@ class CanaryAgent(Agent):
             raise OperatorError("canary evidence differs from the committed branch")
         return saved
 
+    def _require_remote_tip(self, head: str) -> None:
+        ref = "refs/heads/" + self.branch
+        if self.require_git("ls-remote", "--heads", self.remote, ref, timeout=10).strip() != head + "\t" + ref:
+            raise OperatorError("canary requires the independently verified remote tip")
+
     def sync(self) -> None:
+        self._pinned_head()
+
+    def _pinned_head(self) -> str:
         self.executor.check_authority()
         if self.require_git("status", "--porcelain").strip():
             raise OperatorError("canary control checkout is dirty")
         head = self.require_git("rev-parse", "HEAD").strip()
-        ref = "refs/heads/" + self.branch
-        if self.require_git("ls-remote", "--heads", self.remote, ref, timeout=10).strip() != head + "\t" + ref:
-            raise OperatorError("canary requires the independently verified remote tip")
+        self._require_remote_tip(head)
         rid, fingerprint = self.scope
         if "fixture" in self.executor.status:
             approved = self.executor.status["fixture"]["control_tip"]
@@ -141,9 +147,27 @@ class CanaryAgent(Agent):
         if (cancellation.exists() or cancellation.is_symlink()
                 or request_fingerprint(self._committed(self.request_path)) != fingerprint):
             raise OperatorError("canary was cancelled or its request changed")
+        return head
 
-    def reconcile_claim_race(self) -> None:
-        self.sync()
+    def _check_publication(self, base: str, relative: Path, value: dict) -> None:
+        if (relative != self.claim_relative(self.scope[0])
+                or (value.get("request_id"), value.get("request_fingerprint")) != self.scope
+                or value.get("agent_instance_id") != self.instance_id or self._pinned_head() != base):
+            raise OperatorError("canary can only publish its exact claim")
+        self._require_clean_head(base)
+
+    def _observe_publication(self, base: str, commit: str) -> str:
+        self.executor.check_authority()
+        self._require_remote_tip(commit)
+        claim = self.claim_relative(self.scope[0]).as_posix()
+        if (self.require_git("rev-list", "--parents", "-1", commit).split() != [commit, base]
+                or self.require_git("diff", "--no-renames", "--name-status", base, commit).splitlines()
+                != ["A\t" + claim]):
+            raise OperatorError("canary claim history diverged")
+        self._fast_forward(base, commit)
+        if self._pinned_head() != commit:
+            raise OperatorError("canary claim tip changed")
+        return commit
 
     def publish_status(self, state: str, **extra) -> None:
         return

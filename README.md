@@ -154,23 +154,23 @@ doctor --fix is conservative. It may repair deterministic local state such as mi
 
 ## Safe cancel and retry
 
-Cancel:
+To stop a queued request, use its original ID.
 
 ~~~bash
 do-again cancel <request-id>
 ~~~
 
-Cancellation is allowed only while the request is demonstrably unclaimed, not started, and non-terminal. A durable cancellation tombstone is written before execution. Once a claim, started ledger, or receipt exists, cancellation refuses rather than pretending an in-flight mutation was stopped.
+The command checks the remote request, claim, receipt and local execution records. A competing claim stops publication. The cancellation marker records intent. Wait for the matching terminal receipt before treating the cancellation as confirmed. If you provide `--reason`, it goes on the Git control branch. Omit private details.
 
-Retry:
+To retry a verified failure or block, use the ID of that attempt.
 
 ~~~bash
 do-again retry <request-id>
 ~~~
 
-Retry always creates a fresh request ID, refreshes timestamps, preserves operation arguments and expectations, and links the new request to the prior terminal receipt.
+The first retry creates a new request with refreshed timestamps, the original time limit, arguments and expectations, and a link to the exact parent receipt. Calling the command again for the same parent finds the existing retry. If the child fails, inspect its receipt and use the child's ID for another attempt. The command prints IDs and status only.
 
-Successful requests are not retryable. blocked_ambiguous_replay is not auto-retried; inspect it with trace and create a newly scoped request after determining whether the original mutation may have executed.
+Success, cancellation, ambiguous replay, incomplete evidence and a prior unverified retry all require separate handling. Use `trace` to inspect the original ID locally. Keep one-request read fixtures and isolated plans on their dedicated paths. See the [recovery record](docs/delivery-qualification.md#claim-cancellation-and-retry).
 
 ## Browser runtime
 

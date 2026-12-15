@@ -37,9 +37,13 @@ from .browser import cdp, runtime as browser_runtime
 from .browser.errors import BrowserSubmissionUncertain
 from .platforms.detect import detect_platform
 from .browser.runtime import send_message, use_background_fallback, _find_chatgpt_target, _assistant_snapshot
+from .core import read_canary
 from .core.persistence import reserve_bytes, sync_directory
-from .core.progress import CANCELLATION_BYTES, cancellation_status, read_record, receipt_status, valid_cancellation
-from .core.schema import OperatorError, REQUEST_ID_RE, canonical_json, parse_utc, request_fingerprint, unique_object
+from .core.control import (
+    CANCELLATION_BYTES, cancellation_status, control_stat, read_record, single_path_commit, valid_cancellation,
+)
+from .core.progress import receipt_status
+from .core.schema import OperatorError, REQUEST_ID_RE, canonical_json, parse_utc, request_fingerprint, unique_object, validate_request
 from .service import wakes
 from .supervisor import admission
 from .service.isolated_cycle import FIXED_TEST_SUITES
@@ -558,6 +562,10 @@ def _verification_records(layout, rid: str, remaining: float, *, kinds=("request
     head = rev.stdout.strip().decode()
     if rev.returncode or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head):
         raise ServiceError("verification fetch returned an invalid control commit")
+    return head, _control_records_at(layout, head, rid, kinds)
+
+
+def _control_records_at(layout, head: str, rid: str, kinds) -> dict:
     paths = {f"automation/do_again/{kind}/{rid}.json": kind for kind in kinds}
     listed = _verification_git(layout, "ls-tree", "-lz", head, "--", *paths)
     if listed.returncode:
@@ -574,7 +582,7 @@ def _verification_records(layout, rid: str, remaining: float, *, kinds=("request
         if obj.returncode or len(obj.stdout) != int(size):
             raise ServiceError("verification could not read the exact control record")
         records[key] = json.loads(obj.stdout, object_pairs_hook=unique_object)
-    return head, records
+    return records
 
 
 def _verification_receipt(layout, request: dict, timeout: float) -> tuple[str, dict]:
@@ -830,82 +838,69 @@ def show_logs(
         return 1
 
 
-
-
-def _git_control(layout, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(layout.control_worktree), *args],
-        text=True,
-        capture_output=True,
-    )
-
-
-def _sync_control(layout) -> None:
-    dirty = _git_control(layout, "status", "--porcelain")
-    if dirty.returncode != 0:
-        raise ServiceError((dirty.stderr or dirty.stdout).strip())
-    if dirty.stdout.strip():
-        raise ServiceError("operator control worktree is dirty")
-    fetch = _git_control(layout, "fetch", "--quiet", layout.remote, layout.branch)
-    if fetch.returncode != 0:
-        raise ServiceError((fetch.stderr or fetch.stdout).strip())
-    rebase = _git_control(layout, "rebase", "FETCH_HEAD")
-    if rebase.returncode != 0:
-        raise ServiceError((rebase.stderr or rebase.stdout).strip())
-
-
-def _publish_control_json(layout, relative: str, value: dict[str, object], message: str) -> None:
-    _sync_control(layout)
-    target = layout.control_worktree / relative
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    add = _git_control(layout, "add", relative)
-    if add.returncode != 0:
-        raise ServiceError((add.stderr or add.stdout).strip())
-    commit = _git_control(layout, "commit", "-m", message)
-    if commit.returncode != 0:
-        raise ServiceError((commit.stderr or commit.stdout).strip())
-    push = _git_control(layout, "push", layout.remote, f"HEAD:{layout.branch}")
-    if push.returncode != 0:
-        raise ServiceError((push.stderr or push.stdout).strip())
-
-
-def _cancel_guard(layout, rid: str, head: str) -> None:
-    control = layout.control_worktree
-    root = control / "automation/do_again"
+def _control_guard(layout, head: str) -> None:
     check = _verification_git(layout, "rev-parse", "--verify", "HEAD")
     status = _verification_git(layout, "status", "--porcelain")
     if check.returncode or check.stdout.strip().decode() != head or status.returncode or status.stdout:
         raise ServiceError("control checkout changed or contains local work")
-    if any(p.is_symlink() for p in (control, root.parent, root, layout.state_dir)):
+
+
+def _operator_snapshot(layout, rid: str) -> tuple[str, dict]:
+    control = layout.control_worktree
+    if control.is_symlink() or layout.state_dir.is_symlink():
         raise ServiceError("indirect control or local state")
-    for directory in (root / "claims", root / "receipts", layout.state_dir / "ledger"):
-        if directory.is_symlink():
-            raise ServiceError("indirect execution evidence")
-        try:
-            (directory / f"{rid}.json").lstat()
-        except FileNotFoundError:
-            continue
-        raise ServiceError("request has a claim, receipt or local execution evidence")
-
-
-def _cancel_snapshot(layout, rid: str) -> tuple[str, dict, dict | None]:
-    if layout.control_worktree.is_symlink():
-        raise ServiceError("indirect control checkout")
     head, records = _verification_records(layout, rid, 30, kinds=("requests", "claims", "receipts", "cancellations"))
     request = records.get("requests")
     if not head or not isinstance(request, dict) or request.get("request_id") != rid:
         raise ServiceError("could not verify the exact remote request")
+    return head, records
+
+
+def _advance_control(layout, head: str, request: dict) -> None:
+    control, rid = layout.control_worktree, request["request_id"]
+    status = _verification_git(layout, "status", "--porcelain")
+    if (status.returncode or status.stdout or _verification_git(
+            layout, "merge", "--ff-only", "--no-edit", "--no-autostash", "--no-overwrite-ignore", head).returncode):
+        raise ServiceError("control checkout needs reconciliation")
+    _control_guard(layout, head)
+    path = control / "automation/do_again/requests" / f"{rid}.json"
+    if control_stat(control, path) is None or request_fingerprint(read_record(path)) != request_fingerprint(request):
+        raise ServiceError("local request differs from remote control evidence")
+
+
+def _publish_operator_record(layout, head: str, relative: Path, value: dict, message: str, check) -> None:
+    raw = canonical_json(value)
+    if len(raw) > 1_048_576:
+        raise ServiceError("control record is too large to verify")
+    commit = single_path_commit(layout.control_worktree, head, relative, raw, message, immutable=True)
+    _control_guard(layout, head)
+    check()
+    try:
+        _verification_git(layout, "push", "--no-follow-tags", layout.remote,
+                          f"{commit}:refs/heads/{layout.branch}", timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _cancel_guard(layout, rid: str) -> None:
+    control = layout.control_worktree
+    root = control / "automation/do_again"
+    paths = ((control, root / "claims"), (control, root / "receipts"), (layout.state_dir, layout.state_dir / "ledger"))
+    for base, directory in paths:
+        if control_stat(base, directory / f"{rid}.json") is not None:
+            raise ServiceError("request has a claim, receipt or local execution evidence")
+
+
+def _cancel_snapshot(layout, rid: str) -> tuple[str, dict, dict | None]:
+    head, records = _operator_snapshot(layout, rid)
+    request = records["requests"]
     if "claims" in records or "receipts" in records:
         raise ServiceError("request is already claimed or terminal")
     marker = records.get("cancellations")
     if "cancellations" in records and not valid_cancellation(rid, request, marker):
         raise ServiceError("invalid or unrelated cancellation marker")
-    status = _verification_git(layout, "status", "--porcelain")
-    if (status.returncode or status.stdout or _verification_git(
-            layout, "merge", "--ff-only", "--no-edit", "--no-autostash", "--no-overwrite-ignore", head).returncode):
-        raise ServiceError("control checkout needs reconciliation")
-    _cancel_guard(layout, rid, head)
+    _advance_control(layout, head, request)
+    _cancel_guard(layout, rid)
     expected = "requested" if marker is not None else "absent"
     if cancellation_status(layout.control_worktree, rid, request) != expected:
         raise ServiceError("local cancellation evidence conflicts with the remote request")
@@ -913,31 +908,21 @@ def _cancel_snapshot(layout, rid: str) -> tuple[str, dict, dict | None]:
 
 
 def cancel_request(request_id: str, path: str = ".", *, reason: str | None = None) -> int:
-    from .core.agent import _single_path_commit
-
     try:
         if not REQUEST_ID_RE.fullmatch(request_id):
             raise ServiceError("invalid request id")
-        repo = find_repo(path)
-        layout = runtime_layout(repo)
+        layout = runtime_layout(find_repo(path))
         head, request, existing = _cancel_snapshot(layout, request_id)
         marker = existing
         if marker is None:
             marker = dict(schema_version=1, request_id=request_id, request_fingerprint=request_fingerprint(request),
                           state="cancelled_before_execution", reason=reason or "cancelled by operator",
                           cancelled_at_utc=datetime.now(timezone.utc).isoformat())
-            raw = canonical_json(marker)
-            if len(raw) > CANCELLATION_BYTES or not valid_cancellation(request_id, request, marker):
+            if len(canonical_json(marker)) > CANCELLATION_BYTES or not valid_cancellation(request_id, request, marker):
                 raise ServiceError("invalid or oversized cancellation")
             relative = Path("automation/do_again/cancellations") / f"{request_id}.json"
-            commit = _single_path_commit(layout.control_worktree, head, relative, raw,
-                                         f"Do Again cancel {request_id}", immutable=True)
-            _cancel_guard(layout, request_id, head)
-            try:
-                _verification_git(layout, "push", "--no-follow-tags", layout.remote,
-                                  f"{commit}:refs/heads/{layout.branch}", timeout=30)
-            except subprocess.TimeoutExpired:
-                pass
+            _publish_operator_record(layout, head, relative, marker, f"Do Again cancel {request_id}",
+                                     lambda: _cancel_guard(layout, request_id))
             _, _, confirmed = _cancel_snapshot(layout, request_id)
             if confirmed != marker:
                 raise ServiceError("cancellation publication could not be confirmed")
@@ -954,75 +939,131 @@ def cancel_request(request_id: str, path: str = ".", *, reason: str | None = Non
         return 1
 
 
+def _retry_guard(layout, request: dict, receipt: dict) -> None:
+    rid = request["request_id"]
+    if cancellation_status(layout.control_worktree, rid, request) != "absent":
+        raise ServiceError("reconcile cancellation evidence before considering further work")
+    path = layout.state_dir / "ledger" / f"{rid}.json"
+    if control_stat(layout.state_dir, path) is None:
+        return
+    ledger = read_record(path)
+    if (ledger.get("state") != "terminal" or ledger.get("request_fingerprint") != request_fingerprint(request)
+            or not isinstance(ledger.get("receipt"), dict)
+            or request_fingerprint(ledger["receipt"]) != request_fingerprint(receipt)):
+        raise ServiceError("local execution and terminal receipt do not match")
+
+
+def _retry_parent(layout, rid: str) -> tuple[str, dict, dict]:
+    head, records = _operator_snapshot(layout, rid)
+    request, receipt = records["requests"], records.get("receipts")
+    if (not isinstance(receipt, dict) or receipt_status(rid, request, receipt) != "matched"
+            or receipt.get("state") not in ("failed", "blocked")
+            or receipt.get("operation") != request.get("operation")
+            or "cancellations" in records):
+        raise ServiceError("retry requires a matching failed or blocked receipt without cancellation")
+    claim = records.get("claims")
+    if "claims" in records and (not isinstance(claim, dict) or claim.get("request_id") != rid
+                                 or claim.get("request_fingerprint") != receipt["request_fingerprint"]):
+        raise ServiceError("the claim does not match the failed request")
+    started = parse_utc(receipt.get("started_at_utc"))
+    finished = parse_utc(receipt.get("finished_at_utc"))
+    if not parse_utc(request.get("issued_at_utc")) <= started <= finished <= datetime.now(timezone.utc):
+        raise ServiceError("could not verify execution order")
+    progress = request.get("continuation")
+    stopped = ("paused", "completed", "validated_complete", "cancelled")
+    if ((progress is not None and (not isinstance(progress, dict) or progress.get("goal_state") in stopped))
+            or request.get("operation") == "isolated_patch"):
+        raise ServiceError("this operation requires a new scoped request")
+    if request.get("operation") == "read_file":
+        try:
+            read_canary.validate(request, rid, receipt["request_fingerprint"], fresh=False)
+        except OperatorError:
+            pass
+        else:
+            raise ServiceError("a one-request read fixture cannot be retried")
+    _advance_control(layout, head, request)
+    _retry_guard(layout, request, receipt)
+    return head, request, receipt
+
+
+def _retry_body(request: dict, receipt: dict, new_id: str, issued: datetime) -> dict:
+    rid = request["request_id"]
+    duration = parse_utc(request.get("expires_at_utc")) - parse_utc(request["issued_at_utc"])
+    if issued < parse_utc(receipt["finished_at_utc"]) or not timedelta(0) < duration <= timedelta(hours=24):
+        raise ServiceError("could not preserve the original retry interval")
+    progress = dict(request.get("continuation") or {})
+    progress.pop("ci", None)
+    acknowledged = progress.get("acknowledged_receipts", [])
+    if not isinstance(acknowledged, list):
+        raise ServiceError("invalid original acknowledgments")
+    if rid not in acknowledged:
+        acknowledged = [*acknowledged, rid]
+    progress.update(acknowledged_receipts=acknowledged, goal_state="in_progress")
+    if "review_notice" not in progress and "summary" not in progress:
+        progress["summary"] = f"Retry of {rid} after terminal state {receipt['state']}."
+    link = dict(request_id=rid, request_fingerprint=receipt["request_fingerprint"],
+                receipt_sha256=request_fingerprint(receipt))
+    return dict(request, request_id=new_id, issued_at_utc=issued.isoformat(),
+                expires_at_utc=(issued + duration).isoformat(), continuation=progress, retry_of=link)
+
+
+def _existing_retry(layout, head: str, request: dict, receipt: dict, new_id: str) -> dict | None:
+    entries = _control_records_at(layout, head, new_id, ("requests", "claims", "receipts", "cancellations"))
+    if not entries:
+        return None
+    child = entries.get("requests")
+    if not isinstance(child, dict):
+        raise ServiceError("retry history lacks its request")
+    expected = _retry_body(request, receipt, new_id, parse_utc(child.get("issued_at_utc")))
+    if request_fingerprint(child) != request_fingerprint(expected):
+        raise ServiceError("the existing retry differs from its original request or receipt")
+    return child
+
+
+def _check_legacy_retries(layout, request: dict) -> None:
+    control = layout.control_worktree
+    directory = control / "automation/do_again/requests"
+    for path in directory.glob("retry-????????????????.json"):
+        if not re.fullmatch("retry-[0-9a-f]{16}", path.stem):
+            continue
+        info = control_stat(control, path)
+        if info is None or not path.is_file() or info.st_size > 1_048_576:
+            raise ServiceError("cannot verify previous retry history")
+        prior = read_record(path)
+        progress = prior.get("continuation") or {}
+        if (isinstance(progress, dict) and request["request_id"] in progress.get("acknowledged_receipts", [])
+                and prior.get("operation") == request.get("operation")):
+            raise ServiceError(f"inspect the earlier retry {path.stem} before issuing further work")
+
+
 def retry_request(request_id: str, path: str = ".") -> int:
     try:
         if not REQUEST_ID_RE.fullmatch(request_id):
             raise ServiceError("invalid request id")
-        repo = find_repo(path)
-        layout = runtime_layout(repo)
-        _sync_control(layout)
-        base = layout.control_worktree / "automation/do_again"
-        request = _read_json_if_file(base / "requests" / f"{request_id}.json")
-        if request is None:
-            raise ServiceError(f"unknown request id: {request_id}")
-        receipt = _read_json_if_file(base / "receipts" / f"{request_id}.json")
-        ledger = _read_json_if_file(layout.state_dir / "ledger" / f"{request_id}.json")
-        if receipt is None:
-            raise ServiceError("request is not terminal; use trace before deciding to retry")
-        state = str(receipt.get("state") or "")
-        if state == "succeeded":
-            raise ServiceError("successful requests are not retryable")
-        if state == "blocked_ambiguous_replay":
-            raise ServiceError(
-                "ambiguous replay requires a fresh manually scoped request after inspection"
-            )
-        if isinstance(ledger, dict) and ledger.get("state") != "terminal":
-            raise ServiceError("local ledger is not terminal; refusing retry")
-
-        issued = datetime.now(timezone.utc)
-        old_issued = request.get("issued_at_utc")
-        old_expires = request.get("expires_at_utc")
-        ttl = timedelta(minutes=10)
-        try:
-            oi = datetime.fromisoformat(str(old_issued).replace("Z", "+00:00"))
-            oe = datetime.fromisoformat(str(old_expires).replace("Z", "+00:00"))
-            candidate = oe - oi
-            if timedelta(seconds=1) < candidate <= timedelta(hours=24):
-                ttl = candidate
-        except Exception:
-            pass
-        new_id = f"retry-{uuid.uuid4().hex[:16]}"
-        clone = dict(request)
-        clone["request_id"] = new_id
-        clone["issued_at_utc"] = issued.isoformat()
-        clone["expires_at_utc"] = (issued + ttl).isoformat()
-        continuation = dict(clone.get("continuation") or {})
-        acked = list(continuation.get("acknowledged_receipts") or [])
-        if request_id not in acked:
-            acked.append(request_id)
-        continuation["acknowledged_receipts"] = acked
-        continuation["goal_state"] = "in_progress"
-        summary = str(continuation.get("summary") or "").strip()
-        linkage = f"Retry of {request_id} after terminal state {state}."
-        if "review_notice" not in continuation:
-            continuation["summary"] = (summary + " " + linkage).strip()[:2000]
-        clone["continuation"] = continuation
-
-        _publish_control_json(
-            layout,
-            f"automation/do_again/requests/{new_id}.json",
-            clone,
-            f"Do Again retry {request_id} as {new_id}",
-        )
-        print(json.dumps({
-            "original_request_id": request_id,
-            "new_request_id": new_id,
-            "previous_state": state,
-            "request": clone,
-        }, indent=2, sort_keys=True))
+        layout = runtime_layout(find_repo(path))
+        head, request, receipt = _retry_parent(layout, request_id)
+        new_id = "retry-" + request_fingerprint({"retry_parent": request_id})[:32]
+        existing = _existing_retry(layout, head, request, receipt, new_id)
+        if existing is None:
+            _check_legacy_retries(layout, request)
+            child = _retry_body(request, receipt, new_id, datetime.now(timezone.utc))
+            policy = read_record(layout.policy_path) if layout.policy_path.exists() else _default_policy()
+            validate_request(child, max_ttl_seconds=int(policy.get("max_request_ttl_seconds", 3600)))
+            relative = Path("automation/do_again/requests") / f"{new_id}.json"
+            _publish_operator_record(layout, head, relative, child, f"Do Again retry {request_id} as {new_id}",
+                                     lambda: _retry_guard(layout, request, receipt))
+            tip, original, terminal = _retry_parent(layout, request_id)
+            confirmed = _existing_retry(layout, tip, original, terminal, new_id)
+            if not confirmed or request_fingerprint(confirmed) != request_fingerprint(child):
+                raise ServiceError("retry could not be confirmed. Reconcile the original ID before proceeding")
+        print(json.dumps(dict(original_request_id=request_id, new_request_id=new_id, previous_state=receipt["state"],
+                              already_requested=existing is not None), indent=2, sort_keys=True))
         return 0
     except ServiceError as exc:
         print(f"do-again: retry: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, OperatorError, ValueError, TypeError, OverflowError, RecursionError, subprocess.SubprocessError):
+        print("do-again: retry: could not verify the request and its terminal evidence", file=sys.stderr)
         return 1
 
 
@@ -1512,7 +1553,7 @@ def main() -> int:
     cancel_parser.add_argument("path", nargs="?", default=".")
     cancel_parser.add_argument("--reason", help="Reason recorded on the Git control branch. Omit private details.")
     retry_parser = sub.add_parser(
-        "retry", help="Clone a terminal failed/blocked request into a fresh request ID"
+        "retry", help="Create or locate one linked retry of a verified failed or blocked request"
     )
     retry_parser.add_argument("request_id")
     retry_parser.add_argument("path", nargs="?", default=".")
