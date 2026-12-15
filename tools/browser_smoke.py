@@ -331,7 +331,10 @@ def review_step(root, fixture, contract, *, interrupt=False):
         press(target)
         os._exit(74)
 
-    with (patch.object(exchange, "chat_id", lambda u: "synthetic" if u == fixture.url else ""),
+    def fixture_id(url):
+        return "synthetic" if url == fixture.url else ""
+
+    with (patch.object(exchange, "chat_id", fixture_id), patch.object(exchange.runtime, "_chat_id", fixture_id),
           patch.object(cdp, "press_enter", lose_confirmation if interrupt else press)):
         row = review.advance(root, fixture, guard=lambda: True, render=render, interpret=interpret)
         if row["state"] == "stop" and review.verify_completed(
