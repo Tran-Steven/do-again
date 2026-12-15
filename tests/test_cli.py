@@ -10,7 +10,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from do_again import cli
 from do_again.browser import runtime as browser
@@ -303,7 +303,8 @@ class CliOnboardingTests(unittest.TestCase):
         head = git(control, "rev-parse", "HEAD").stdout
         self.ready.side_effect = [BrowserError("Cannot find default execution context"), "complete"]
         self.busy.side_effect = [{"busy": True}, {"busy": False}]
-        with patch.object(cli.time, "sleep") as safe_sleep:
+        safe_sleep = Mock()
+        with patch.object(cli, "time", SimpleNamespace(monotonic=cli.time.monotonic, sleep=safe_sleep)):
             output = self._verify(0)
         self.assertEqual(git(control, "rev-parse", "HEAD").stdout, head)
         self.assertEqual(git(control, "status", "--porcelain").stdout, "")
@@ -312,7 +313,7 @@ class CliOnboardingTests(unittest.TestCase):
         self.assertEqual(self.ready.call_count, 2)
         self.assertEqual(self.send.call_count, 1)
         self.assertEqual(self.busy.call_count, 2)
-        self.assertEqual(safe_sleep.call_count, 2)
+        self.assertEqual(safe_sleep.call_args_list, [call(0.4), call(1.0)])
         self.assertIn("SETUP_OK", output)
         self.assertIn("verification=end_to_end", output)
         rid = self.requests[0]["request_id"]
