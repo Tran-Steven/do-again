@@ -170,6 +170,24 @@ class ProjectExchangeTests(unittest.TestCase):
             self.deliver()
         self.ui.enter.assert_called_once()
 
+    def test_rollover_is_possible_only_before_the_first_turn_and_with_no_existing_draft(self):
+        review = self.review()
+        self.ui.rollover.return_value = True
+        self.ui.draft = "user text"
+        with self.assertRaises(BrowserError):
+            self.step(review)
+        self.assertEqual(self.ui.draft, "user text")
+        self.ui.draft = ""
+        self.assertEqual(self.step(review), dict(state="rollover", turns=0, prompt_bytes=0))
+        self.ui.enter.assert_not_called()
+        self.ui.rollover.return_value = False
+        self.assertEqual(self.step(review)["state"], "submitted")
+        self.ui.rollover.return_value = True
+        with self.assertRaises(BrowserSubmissionUncertain):
+            exchange.check_predecessor(self.root, self.ui.target, self.ui.url)
+        self.assertEqual(self.step(review, "stop")["state"], "stop")
+        self.ui.enter.assert_called_once()
+
     def test_lost_acceptance_polls_without_resend_and_times_out_across_restart(self):
         review = self.review(response_seconds=45)
         self.ui.lost = True

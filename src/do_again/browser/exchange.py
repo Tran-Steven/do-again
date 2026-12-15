@@ -131,6 +131,15 @@ def _private_root(root, observe_only=False):
         raise BrowserError("project journal must be private")
 
 
+def check_predecessor(root: Path, target, destination: str):
+    """Refuse navigation while a review, delivery, response or draft still owns the tab."""
+    if root.exists() or root.is_symlink():
+        _private_root(root, observe_only=True)
+        if any(_record(root / name) is not None for name in ("pending.json", "review.owner")):
+            raise BrowserSubmissionUncertain("preserve the original turn before changing conversations")
+    runtime._check_predecessor(target, destination)
+
+
 def _claim(value):
     return dict(reservation_sha256=request_fingerprint(
         {key: value.get(key) for key in ("request", "dispatch", "reserved_at")}))
@@ -324,6 +333,9 @@ class Review:
                     or _record(root / f"{run}.1.decision") is not None):
                 raise BrowserSubmissionUncertain("missing original review contract")
             _admit(current)
+            if runtime._rollover_needed(target, planned_chars=self.total_bytes):
+                check_predecessor(root, target, self.destination)
+                return dict(state="rollover", turns=0, prompt_bytes=0)
             _reserve(header, {"contract": contract, "started": utc_now()})
         registered = _record(header)
         if registered.get("contract") != contract:

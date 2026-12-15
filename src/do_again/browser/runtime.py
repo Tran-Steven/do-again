@@ -1498,7 +1498,7 @@ def _build_rollover_checkpoint(
     return handoff.checkpoint(repo.resolve(), _control_worktree_for_repo(repo), record, token, objective, _utc_now())
 
 
-def _rollover_needed(target: cdp.Target) -> bool:
+def _rollover_needed(target: cdp.Target, *, planned_chars: int = 0) -> bool:
     warning = _context_limit_warning(target)
     if warning:
         return True
@@ -1506,7 +1506,7 @@ def _rollover_needed(target: cdp.Target) -> bool:
     threshold = int(config.get("rollover_char_threshold") or 180000)
     if threshold < 20000:
         threshold = 20000
-    return _conversation_pressure_chars(target) >= threshold
+    return _conversation_pressure_chars(target) + min(planned_chars, threshold // 2) >= threshold
 
 
 def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=None, revision=None, poll_head=None):
