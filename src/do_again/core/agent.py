@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
 import re
-import signal
 import shutil
 import socket
 import stat
@@ -1272,35 +1270,9 @@ class Agent:
         return 0
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--control-worktree", required=True)
-    parser.add_argument("--branch", default="operator-control")
-    parser.add_argument("--remote", default="origin")
-    parser.add_argument("--policy", required=True)
-    parser.add_argument("--state-dir", required=True)
-    parser.add_argument("--once", action="store_true")
-    return parser.parse_args()
-
-
-def main() -> int:
-    args = parse_args()
-    agent = Agent(
-        repo=Path(args.repo),
-        control_worktree=Path(args.control_worktree),
-        branch=args.branch,
-        remote=args.remote,
-        policy_path=Path(args.policy),
-        state_dir=Path(args.state_dir),
-    )
-
-    def stop_handler(signum: int, frame: Any) -> None:
-        agent.stop_requested = True
-
-    signal.signal(signal.SIGTERM, stop_handler)
-    signal.signal(signal.SIGINT, stop_handler)
-    return agent.run(once=args.once)
+def main(argv: list[str] | None = None) -> int:
+    from ..service.daemon import main as run_daemon
+    return run_daemon(argv, worker_only=True)
 
 
 if __name__ == "__main__":

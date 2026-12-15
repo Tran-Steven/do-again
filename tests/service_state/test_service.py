@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from do_again.core import control
+from do_again.core import agent as worker, control
 from do_again.core.agent import Agent
 from do_again.core.schema import OperatorError, request_fingerprint
 from receipt_fixture import ReceiptSurface, terminal
@@ -232,6 +232,41 @@ class ServiceRuntimeTests(unittest.TestCase):
             self.assertEqual(json.loads(lease.read_text())["daemon_pid"], os.getpid() + 1)
             release.assert_called_once()
             stop.assert_called_once()
+
+    def test_worker_module_uses_daemon_admission_and_never_inherits_browser_or_canary_privileges(self):
+        layout, _ = self._control_setup()
+        args = runtime._agent_argv(layout)[3:]
+        args[args.index("--branch") + 1] = "worker-control"
+        args[args.index("--remote") + 1] = "worker-remote"
+        with (patch.object(daemon.admission, "require_active") as gate, patch.object(daemon, "Agent") as create,
+              patch.object(daemon.signal, "signal"), patch.object(daemon, "activate_project") as activate):
+            gate.side_effect = OperatorError("paused")
+            with self.assertRaisesRegex(OperatorError, "paused"):
+                worker.main(args)
+            create.assert_not_called()
+            gate.side_effect = None
+            create.return_value.run.return_value = 7
+            for suffix in ([], ["--once"]):
+                self.assertEqual(worker.main(args + suffix), 7)
+                create.return_value.run.assert_called_with(once=bool(suffix))
+                create.assert_called_with(repo=layout.repo, control_worktree=layout.control_worktree,
+                                          branch="worker-control", remote="worker-remote",
+                                          policy_path=layout.policy_path, state_dir=layout.state_dir,
+                                          receipt_callback=None)
+            create.reset_mock()
+            with patch("sys.stderr"), self.assertRaises(SystemExit) as unknown:
+                worker.main(args + ["--reviewed-read-canary", "fixture", "a"*64])
+            self.assertEqual(unknown.exception.code, 2)
+            config = layout.repo / "do-again.toml"
+            for role in ("browser=true", "browser=false\nembedded_chat=true"):
+                config.write_text("[do_again]\n" + role + "\n")
+                with self.assertRaises(OperatorError):
+                    worker.main(args)
+            config.write_text("[do_again]\nbrowser=false\n")
+            (layout.state_dir / "read-canary").mkdir(parents=True)
+            self.assertEqual(worker.main(args), 2)
+            activate.assert_not_called()
+            create.assert_not_called()
 
     def test_embedded_role_cannot_start_a_headless_ordinary_worker_or_create_control_state(self):
         layout, _ = self._control_setup()

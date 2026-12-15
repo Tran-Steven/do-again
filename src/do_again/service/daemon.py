@@ -40,7 +40,7 @@ from ..supervisor import admission
 DELIVERY_HISTORY_BYTES = 64 * CONTROL_RECORD_BYTES
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None, *, worker_only: bool = False) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True)
     parser.add_argument("--control-worktree", required=True)
@@ -49,7 +49,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--policy", required=True)
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--once", action="store_true")
-    parser.add_argument("--reviewed-read-canary", nargs=2, metavar=("REQUEST_ID", "SHA256"))
+    if not worker_only:
+        parser.add_argument("--reviewed-read-canary", nargs=2, metavar=("REQUEST_ID", "SHA256"))
     return parser.parse_args(argv)
 
 
@@ -640,8 +641,8 @@ def _browser_monitor(*, agent: Agent, repo: Path, state_dir: Path,
         work_event.clear()
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+def main(argv: list[str] | None = None, *, worker_only: bool = False) -> int:
+    args = parse_args(argv, worker_only=worker_only)
     repo = Path(args.repo).resolve()
     scope = getattr(args, "reviewed_read_canary", None)
     try:
@@ -664,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
         raise OperatorError("embedded Chat projects cannot run an ordinary daemon")
     if not layout.browser_enabled:
         return _serve(args, layout, state_dir)
+    if worker_only:
+        raise OperatorError("the standalone worker cannot bypass the configured browser monitor")
     if (Path(args.control_worktree).resolve() != layout.control_worktree or state_dir != layout.state_dir
             or args.branch != layout.branch or args.remote != layout.remote
             or Path(args.policy).absolute() != layout.policy_path):

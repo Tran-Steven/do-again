@@ -101,6 +101,14 @@ immutable project-bound service under the supervisor described above. That
 migration and installed qualification remain pending. The isolated worker
 still verifies its package before reuse.
 
+The historical `do_again.core.agent` module delegates its worker arguments
+to the same daemon admission and shutdown path. It cannot start a browser,
+bypass a configured monitor or claim a read canary. An embedded Chat project
+keeps its ordinary runtime directory absent. Ordinary setup, repair, retries
+and verification stay closed. The status and doctor commands can inspect
+the project without granting admission. Stopping a service remains available
+and skips creating a legacy recap for that role.
+
 ### Inspecting a copied runtime
 
 `do-again upgrade` reports the existing runtime digest, unresolved execution
