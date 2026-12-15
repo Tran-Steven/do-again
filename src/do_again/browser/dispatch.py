@@ -158,12 +158,14 @@ def project_route(repo: Path) -> dict | None:
         raise BrowserError("unreadable project Chat route pin") from exc
 
 
-def embedded_profile(repo: Path, source: str) -> tuple[dict, dict]:
-    """Resolve the same policy bytes at the approved revision, checkout HEAD and local paths."""
+def embedded_profile(repo: Path, source: str, *, current: str | None = None) -> tuple[dict, dict]:
+    """Resolve identical policy at approval, current authority, checkout HEAD and local paths."""
     from ..core.control import parse_project_settings
     names = ("do-again.toml", "do-again-chat-route.json")
     pins = _committed_inputs(repo, names, source)
-    if set(pins) != set(names) or pins != _committed_inputs(repo, names):
+    if (set(pins) != set(names) or pins != _committed_inputs(repo, names)
+            or current is not None and current != source and (
+                current == "HEAD" or pins != _committed_inputs(repo, names, current))):
         raise BrowserError("embedded policy inputs are uncommitted or stale")
     settings = parse_project_settings(_profile_input(repo / names[0], pins[names[0]], 16384))
     if settings["browser"] or settings.get("embedded_chat") is not True:

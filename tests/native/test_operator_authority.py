@@ -187,6 +187,13 @@ class EmbeddedAdmissionTests(unittest.TestCase):
             role.write_text("[do_again]\nbrowser = false\nembedded_chat = true\n")
             with self.assertRaises(OperatorError):
                 admission.preflight_embedded(repo, grant)
+            revoked = git("rev-parse", "HEAD")
+            git("add", role.name)
+            git("commit", "-qm", "restore role in local checkout")
+            self.assertEqual(admission.preflight_embedded(repo, grant, current=git("rev-parse", "HEAD")), row)
+            for head in (revoked, "HEAD"):
+                with self.assertRaises(OperatorError):
+                    admission.preflight_embedded(repo, grant, current=head)
             self.assertFalse(home.exists())
 
     def test_embedded_and_general_permissions_cannot_share_a_registration(self):

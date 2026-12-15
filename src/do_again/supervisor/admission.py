@@ -81,7 +81,7 @@ def check_assignment(grant, project, status):
         raise OperatorError("embedded assignment and active authority differ")
 
 
-def preflight_embedded(repo: Path, grant: dict) -> dict:
+def preflight_embedded(repo: Path, grant: dict, *, current=None) -> dict:
     """Offline policy comparison only. No account lookup, native grant, browser or project creation."""
     from ..browser.dispatch import embedded_profile
     from ..browser.errors import BrowserError
@@ -99,7 +99,7 @@ def preflight_embedded(repo: Path, grant: dict) -> dict:
             or any(control_stat(home, path) is not None for path in resources)):
         raise OperatorError("reconcile the prior project and browser records before handoff")
     try:
-        route, inputs = embedded_profile(repo, grant["authority"]["repo_head"])
+        route, inputs = embedded_profile(repo, grant["authority"]["repo_head"], current=current)
     except (BrowserError, OSError, ValueError, RecursionError) as exc:
         raise OperatorError("unverified embedded policy") from exc
     if route != grant["route"]:
@@ -108,11 +108,11 @@ def preflight_embedded(repo: Path, grant: dict) -> dict:
                 native_admission="unchecked", active=False)
 
 
-def require_embedded(repo: Path, grant: dict, *, through=None) -> tuple:
+def require_embedded(repo: Path, grant: dict, *, through=None, current=None) -> tuple:
     """Only a dedicated project with no concurrent general-purpose operator can deliver."""
     if sys.platform != "darwin":
         raise OperatorError("native delivery admission is unavailable")
-    proposal = preflight_embedded(repo, grant)
+    proposal = preflight_embedded(repo, grant, current=current)
     status = broker_request(repo, {"operation": "status"}, timeout=3)
     check_assignment(grant, proposal["project"], status)
     if through is not None and (not status["chat_remaining"] or not time.time() < through < grant["expires"]):
