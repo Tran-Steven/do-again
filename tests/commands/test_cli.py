@@ -71,7 +71,7 @@ class CliOnboardingTests(unittest.TestCase):
             with patch("do_again.supervisor.admission.reject_legacy_runtime",
                        side_effect=OperatorError("legacy execution disabled")) as admission, \
                  patch("do_again.cli.setup_browser") as browser, \
-                 patch("do_again.cli.install_service") as install, \
+                 patch("do_again.service.runtime.install_service") as install, \
                  redirect_stderr(errors), redirect_stdout(output):
                 result = setup_project(str(repo), install_background=True, browser=True)
             self.assertEqual(result, 1)
@@ -149,21 +149,13 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertIn("next=do-again status", text)
             self.assertNotIn("next=do-again run", text)
 
-    def test_setup_background_reports_success(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            with patch("do_again.supervisor.admission.reject_legacy_runtime"), patch(
-                "do_again.cli.install_service",
-                return_value={"installed": True, "running": True},
-            ):
-                output = io.StringIO()
-                with redirect_stdout(output):
-                    rc = setup_project(str(repo), install_background=True, browser=False)
-            self.assertEqual(rc, 0)
-            text = output.getvalue()
-            self.assertIn("background_installed=True", text)
-            self.assertIn("background_running=True", text)
-            self.assertIn("next=do-again status", text)
+    def test_background_setup_cannot_fall_through_to_configuration(self):
+        repo = self.make_repo(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        with (patch.object(cli.admission, "reject_legacy_runtime"), patch.object(cli, "init_project") as init,
+              patch.object(cli, "setup_browser") as browser_setup, redirect_stderr(io.StringIO())):
+            self.assertEqual(setup_project(str(repo)), 1)
+        init.assert_not_called()
+        browser_setup.assert_not_called()
 
     def test_setup_fails_cleanly_without_remote(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -197,29 +189,31 @@ class CliOnboardingTests(unittest.TestCase):
             transport.assert_not_called()
             chat.assert_not_called()
 
-    def test_setup_does_not_report_success_when_installed_service_is_stopped(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            error = io.StringIO()
-            output = io.StringIO()
-            with patch("do_again.supervisor.admission.reject_legacy_runtime"), patch("do_again.cli.install_service", return_value={"installed": True, "running": False}), redirect_stderr(error), redirect_stdout(output):
-                rc = setup_project(str(repo), browser=False)
-            self.assertEqual(rc, 1)
-            self.assertNotIn("SETUP_OK", output.getvalue())
-            self.assertIn("did not start", error.getvalue())
+    def test_login_never_sends_a_test_message_including_legacy_arguments(self):
+        for options in ([], ["--skip-test"]):
+            with (patch("sys.argv", ["do-again", "browser", "login", *options]),
+                  patch.object(cli, "setup_browser", return_value={}) as login, redirect_stdout(io.StringIO())):
+                self.assertEqual(main(), 0)
+            login.assert_called_once_with(mode="auto", run_iteration_test=False)
 
-    def test_setup_verifies_browser_again_after_service_install(self) -> None:
-        from do_again.browser import BrowserError
-
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self.make_repo(Path(tmp))
-            error = io.StringIO()
+    def test_status_rejects_duplicate_evidence_without_inventing_an_empty_queue(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        with patch.dict(os.environ, DO_AGAIN_HOME=str(root / "home")):
+            repo = self.make_repo(root)
+            (repo / "do-again.toml").write_text("[do_again]\nbrowser = true\n")
+            layout = runtime_layout(repo)
+            layout.state_dir.mkdir(parents=True)
+            (layout.state_dir / "browser_status.json").write_text('{"pending_receipts":8,"pending_receipts":0}')
+            (layout.state_dir / "liveness.json").write_text('{"state":"waiting","attempts":0}')
             output = io.StringIO()
-            with patch("do_again.supervisor.admission.reject_legacy_runtime"), patch("do_again.cli.setup_browser", return_value={"running": True}), patch("do_again.cli.ensure_project_chat", return_value={"chat_url": "https://chatgpt.com/c/project"}), patch("do_again.cli.install_service", return_value={"installed": True, "running": True}), patch("do_again.cli.ensure_browser_running", side_effect=BrowserError("browser failed after service restart")), redirect_stderr(error), redirect_stdout(output):
-                rc = setup_project(str(repo), browser=True)
-            self.assertEqual(rc, 1)
-            self.assertNotIn("SETUP_OK", output.getvalue())
-            self.assertIn("after service restart", error.getvalue())
+            with (patch.object(cli, "browser_status", return_value={"running": False}) as status,
+                  patch.object(cli, "service_status", return_value={}), redirect_stdout(output)):
+                self.assertEqual(cli.status(str(repo)), 0)
+            status.assert_called_once_with(verify_session=True)
+            self.assertNotIn("browser_pending_receipts=", output.getvalue())
+            self.assertIn("browser_status_evidence=unreadable", output.getvalue())
+            self.assertIn("liveness_recovery_attempts=0", output.getvalue())
+            self.assertFalse(browser.browser_paths().projects.exists())
 
     def test_setup_falls_back_when_headless_auth_works_but_messages_fail(self) -> None:
         from do_again.browser import BrowserError
@@ -249,7 +243,7 @@ class CliOnboardingTests(unittest.TestCase):
             with (
                 patch.object(cli.admission, "reject_legacy_runtime", side_effect=OperatorError("disabled")),
                 patch.object(cli, "ensure_browser_running") as start,
-                patch.object(cli, "install_service") as install,
+                patch("do_again.service.runtime.install_service") as install,
                 patch("do_again.service.runtime.restart_service") as restart,
                 redirect_stderr(io.StringIO()),
             ):
@@ -768,7 +762,7 @@ class CliOnboardingTests(unittest.TestCase):
                 patch("do_again.cli._ensure_remote_control_branch"),
                 patch("do_again.cli._ensure_control_worktree") as ensure_control,
                 patch("do_again.service.runtime.restart_service") as restart,
-                patch("do_again.cli.install_service") as install,
+                patch("do_again.service.runtime.install_service") as install,
                 redirect_stdout(output),
             ):
                 rc = doctor(str(repo), fix=True)
@@ -827,16 +821,16 @@ class CliOnboardingTests(unittest.TestCase):
                 patch("do_again.cli.runtime_layout", return_value=layout),
                 patch("do_again.cli.service_status", return_value={"installed": True, "running": True}),
                 patch("do_again.cli.discover_browser", return_value=Path("/Applications/Chrome.app")),
-                patch("do_again.cli.browser_status", side_effect=[
-                    {"running": True},
-                    {"running": True, "authenticated": False},
-                ]),
+                patch("do_again.cli.browser_status", return_value={
+                    "running": True, "authenticated": True, "session_ready": False, "auth_required": True,
+                }) as live,
                 patch("do_again.cli.setup_browser") as setup_browser_mock,
                 redirect_stdout(output),
             ):
                 rc = doctor(str(repo), fix=True)
             self.assertEqual(rc, 1)
             setup_browser_mock.assert_not_called()
+            live.assert_called_once_with(verify_session=True)
             self.assertIn("OK control_worktree", output.getvalue())
             self.assertIn("ACTION browser_auth: run do-again browser login", output.getvalue())
 
@@ -1236,6 +1230,22 @@ class CliOnboardingTests(unittest.TestCase):
 
 
 
+    def test_browser_setting_only_changes_the_intended_table_and_preserves_comments(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source = root / "do-again.toml"
+        original = (b"[unrelated]\r\nbrowser = true\r\n[do_again]  # selected\r\n"
+                    b" browser = true  # keep\r\n[extra]\r\nbrowser = true\r\n")
+        source.write_bytes(original)
+        cli._set_browser_enabled(root, False)
+        expected = original.replace(b" browser = true  #", b" browser = false  #")
+        self.assertEqual(source.read_bytes(), expected)
+        with patch.object(cli, "replace_bytes", side_effect=AssertionError):
+            cli._set_browser_enabled(root, False)
+        os.link(source, root / "retained")
+        with self.assertRaises(cli.ServiceError):
+            cli._set_browser_enabled(root, True)
+        self.assertEqual(source.read_bytes(), expected)
+
     def test_setup_no_browser_disables_existing_browser_setting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self.make_repo(Path(tmp))
@@ -1306,7 +1316,7 @@ class CliOnboardingTests(unittest.TestCase):
         with patch("sys.argv", ["do-again"]), redirect_stdout(output):
             rc = main()
         self.assertEqual(rc, 0)
-        self.assertIn("Start here: do-again setup", output.getvalue())
+        self.assertIn("Start here: do-again doctor", output.getvalue())
 
     def test_help_lists_setup(self) -> None:
         output = io.StringIO()

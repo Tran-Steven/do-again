@@ -101,7 +101,7 @@ A project may restrict browser delivery with a tracked `do-again-chat-route.json
 {"surface":"Chat","model":"GPT-6.2","effort":"High"}
 ```
 
-The pin grants no permission to launch a browser or service. It checks the existing UI selection. It does not operate the picker. A pinned project requires positive evidence of the selected Chat control and the exact model and effort in visible controls outside message history. Unknown controls, automatic model labels, ambiguity and mismatches stop the send. The private project checkout must contain the pin. If the current Git revision contains a pin, its file must be present and byte-identical. Without a pin, guarded sends still require an unambiguous ordinary Chat selection and a visible model and effort. The source does not choose a fallback. Browser setup's standalone self-test has no project binding. UI observations cannot attest provider model internals or billing.
+The pin grants no permission to launch a browser or service. It checks the existing UI selection. It does not operate the picker. A pinned project requires positive evidence of the selected Chat control and the exact model and effort in visible controls outside message history. Unknown controls, automatic model labels, ambiguity and mismatches stop the send. The private project checkout must contain the pin. If the current Git revision contains a pin, its file must be present and byte-identical. Without a pin, guarded sends still require an unambiguous ordinary Chat selection and a visible model and effort. The source does not choose a fallback. The optional browser self-test has no project binding. UI observations cannot attest provider model internals or billing.
 
 Project messages require the intended conversation, an empty focused editor and the exact inserted text before Enter. Acceptance requires a new matching user turn in the same destination. Only a new-chat bootstrap or rollover can acquire a new conversation ID. A changed destination, a missing turn or a timeout after Enter requires reconciliation. Never resend an uncertain turn. The private journal records the prompt digest, target and selection evidence for the isolated planner, its receipt, the successor handoff and receipt batches. The bounded rollover packet uses the same request order as the watchdog and retains the latest receipts by finish time. Local recaps count observed model and effort selections separately for pinned and unpinned wakes. A readiness token alone cannot prove the agent retrieved additional context.
 
@@ -169,14 +169,17 @@ Success, cancellation, ambiguous replay, incomplete evidence and a prior unverif
 
 ## Browser runtime
 
-Do Again uses a dedicated automation profile and a loopback connection to Chromium. Initial authentication can be visible. Automatic mode tests headless access and can reuse a verified background process. Neither mode changes the selected Chat model or effort.
+Do Again uses a dedicated profile and a local connection to Chromium. `browser status` and `doctor` inspect an existing tab. With none open, the current session is unverified. `browser login` signs in without sending a message. The old `--skip-test` option remains accepted. Automatic mode can check headless access or reuse a verified background process. Keep the visible model and effort selection under operator control.
 
 ~~~bash
 do-again browser status
-do-again browser test
 do-again browser login
 do-again browser stop
 ~~~
+
+Each new launch records a private instance identifier. The browser must confirm the same process, profile, arguments and local connection before use or shutdown. If a prior launch cannot be identified, preserve the state and inspect the dedicated browser before any restart. An interrupted launch without a recorded process ID needs manual reconciliation.
+
+Only request `do-again browser test` when explicitly authorized to send a real test prompt to a new conversation. An incorrect or partial acknowledgment fails. Preserve an uncertain turn and inspect the original tab before considering another test.
 
 The durable outbox retains a receipt until the exact reserved turn is acknowledged. An interrupted submission requires reconciliation.
 
