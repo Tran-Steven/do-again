@@ -4,6 +4,7 @@ from do_again.core.executor import LocalExecutor
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,22 @@ from do_again.service import rollout
 from do_again.core.agent import Agent
 
 
+class ProcessInventoryTests(unittest.TestCase):
+    def test_unavailable_empty_or_partial_inventory_raises_instead_of_reporting_idle(self):
+        from types import SimpleNamespace
+        for system, line in (("nt", "59|10|sample"), ("posix", "59 10 S sample")):
+            for status, text in ((1, line), (0, ""), (0, line + "\nmalformed"), (0, line)):
+                with self.subTest(system=system, status=status, text=text), \
+                        patch.object(rollout, "os", SimpleNamespace(name=system)), \
+                        patch.object(rollout.shutil, "which", return_value="stub"), \
+                        patch.object(rollout.subprocess, "run",
+                                     return_value=subprocess.CompletedProcess([], status, text, "")):
+                    if status or text != line:
+                        with self.assertRaises(rollout.ServiceError):
+                            rollout._process_rows()
+                    else:
+                        self.assertEqual(rollout._process_rows()[0]["pid"], 59)
+
 class StagedRuntimeRolloutTests(unittest.TestCase):
     def setUp(self):
         # Exercise legacy cutover mechanics only in isolated temporary fixtures.
@@ -20,6 +37,9 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
         admission = patch("do_again.supervisor.admission.reject_legacy_runtime")
         admission.start()
         self.addCleanup(admission.stop)
+        inventory = patch.object(rollout, "_process_rows", return_value=[])
+        self.inventory = inventory.start()
+        self.addCleanup(inventory.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -111,6 +131,22 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
         self.assertFalse(report["applied"])
         self.assertIn("browser_delivery_pending",{x["kind"] for x in report["effective_blockers"]})
 
+    def test_unknown_process_state_after_staging_cannot_authorize_cutover(self):
+        self.inventory.side_effect = subprocess.TimeoutExpired("synthetic private detail", timeout=15)
+        stop, restart = Mock(), Mock()
+        with patch.object(rollout, "find_repo", return_value=self.repo), patch.object(
+                rollout, "service_status", return_value={"installed": True, "running": False, "pid": None}):
+            report = rollout.staged_upgrade(self.repo, apply=True, offline=True, process_rows=[],
+                                            stop=stop, restart=restart)
+        self.inventory.assert_called_once_with()
+        self.assertFalse(report["applied"])
+        self.assertTrue(report["deferred"])
+        self.assertEqual(report["preflight"]["blockers"], [{"kind": "process_inventory_unavailable"}])
+        self.assertNotIn("synthetic private detail", json.dumps(report))
+        self.assertEqual((self.layout.runtime_source / "do_again/service/daemon.py").read_text(), "OLD=1\n")
+        stop.assert_not_called()
+        restart.assert_not_called()
+
     def test_offline_upgrade_defers_when_execution_claim_appears_during_staging(self):
         self.status={"installed":True,"running":False,"pid":None}
         q=self.layout.control_worktree/"automation/do_again/requests/r1.json"
@@ -129,6 +165,7 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
         self.assertFalse(report["applied"])
         self.assertTrue(report["deferred"])
         self.assertIn("started_requests",{x["kind"] for x in report["preflight"]["blockers"]})
+        self.inventory.assert_called_once_with()
         self.assertEqual((self.layout.runtime_source/"do_again/service/daemon.py").read_text(),"OLD=1\n")
         stop.assert_not_called()
         restart.assert_not_called()
@@ -184,6 +221,7 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
         value=self.assess(rows)
         block=next(b for b in value["blockers"] if b["kind"]=="executor_children")
         self.assertEqual([p["pid"] for p in block["processes"]],[101,102])
+        self.assertNotIn("python tests.py", json.dumps(block))
 
     def _managed_browser_fixture(self, *, profile_ok=True, other_lease=True):
         browser=self.home/"browser"
