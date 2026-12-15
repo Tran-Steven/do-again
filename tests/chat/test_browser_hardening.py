@@ -1235,6 +1235,88 @@ class BrowserOwnershipTests(unittest.TestCase):
                   "Browser.getBrowserCommandLine": {"arguments": self.args}, "Browser.close": {}}[method]
         return json.dumps({"id": request["id"], "result": result})
 
+    def dedicated(self):
+        base = Path(os.environ["DO_AGAIN_HOME"]).resolve()
+        binary = base / "test browser.exe"
+        binary.touch(mode=0o700)
+        self.enterContext(patch.object(browser, "browser_paths", side_effect=AssertionError("generic runtime")))
+        self.enterContext(patch.object(browser, "_select_port", side_effect=AssertionError("port fallback")))
+        self.enterContext(patch.object(browser, "_wait_endpoint"))
+
+        def spawn(argv, **kwargs):
+            self.args = argv
+            child = Mock(pid=123)
+            child.poll.return_value = None
+            return child
+
+        self.spawn.side_effect = spawn
+        return dict(root=base / "proof", profile=base / "dedicated profile", binary=binary, port=9223)
+
+    def test_dedicated_observation_never_initializes_and_setup_never_redirects(self):
+        options = self.dedicated()
+        root, profile = options["root"], options["profile"]
+        url = "https://chatgpt.com/c/fixture"
+        for invalid in (None, "", browser.CHATGPT_URL, url + "?x", url + "#x", url + "/",
+                        url.replace("/c/", "/g/test/c/"), url.replace("fixture", "local-test")):
+            with self.assertRaises(browser.BrowserError):
+                browser.dedicated_browser(**options, initial_url=invalid)
+        self.free.return_value = False
+        with self.assertRaises(browser.BrowserError):
+            browser.dedicated_browser(**options, initial_url=url)
+        self.spawn.assert_not_called()
+        self.connect.assert_not_called()
+        self.assertFalse(root.exists())
+        self.assertFalse(profile.exists())
+        self.free.return_value = True
+        self.assertEqual(browser.dedicated_browser(**options, initial_url=url), 123)
+        self.assertIn("--user-data-dir=" + str(profile), self.args)
+        self.assertEqual(self.args[-1], url)
+        self.assertEqual(self.args[0], str(options["binary"]))
+        self.assertNotIn("fixture", (root / "state.json").read_text())
+        self.free.return_value = False
+        with (patch.object(browser, "_file_lock", side_effect=AssertionError("lock during probe")),
+              patch.object(browser, "_atomic_json", side_effect=AssertionError("unexpected publication"))):
+            self.assertEqual(browser.dedicated_browser(**options), 123)
+            self.assertEqual(browser.dedicated_browser(**options, initial_url=url + "-second"), 123)
+        self.spawn.assert_called_once()
+        self.assertNotIn("Browser.close", self.methods)
+        self.assertFalse((root / "config.json").exists())
+        self.assertFalse((root.parent / "browser").exists())
+
+    def test_dedicated_probe_rejects_changed_binary_root_and_unsettled_state_without_restart(self):
+        options = self.dedicated()
+        root, profile = options["root"], options["profile"]
+        url = "https://chatgpt.com/c/fixture"
+        profile.mkdir(mode=0o700)
+        marker = profile / "SingletonLock"
+        marker.touch()
+        with self.assertRaises(browser.BrowserError):
+            browser.dedicated_browser(**options, initial_url=url)
+        self.spawn.assert_not_called()
+        marker.unlink()
+        self.assertEqual(browser.dedicated_browser(**options, initial_url=url), 123)
+        state = browser._read_json(root / "state.json")
+        self.args[0] += "-other"
+        with self.assertRaises(browser.BrowserError):
+            browser.dedicated_browser(**options)
+        self.args[0] = str(options["binary"])
+        for field in ("stopping_utc", "launching"):
+            held = {**state, field: True}
+            browser._atomic_json(root / "state.json", held)
+            with self.assertRaises(browser.BrowserError):
+                browser.dedicated_browser(**options, initial_url=url)
+            self.assertEqual(browser._read_json(root / "state.json"), held)
+        root.rename(root.with_name("former"))
+        root.mkdir(mode=0o700)
+        browser._atomic_json(root / "state.json", state)
+        for initial in (None, url):
+            with self.assertRaises(browser.BrowserError) as error:
+                browser.dedicated_browser(**options, initial_url=initial)
+            self.assertNotIn(str(profile), str(error.exception))
+            self.assertNotIn(url, str(error.exception))
+        self.spawn.assert_called_once()
+        self.assertNotIn("Browser.close", self.methods)
+
     def test_exact_pid_profile_port_address_and_instance_are_all_required(self):
         browser.save_state(self.state)
         valid = self.args

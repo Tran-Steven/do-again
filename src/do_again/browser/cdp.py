@@ -364,9 +364,10 @@ def close_target(port: int, target_id: str) -> bool:
         return False
 
 
-def browser_instance(port: int, endpoint: str, *, pid: int, profile: str, instance: str,
-                     before_close: Callable[[], None] | None = None) -> None:
-    if (not endpoint.startswith(f"ws://127.0.0.1:{port}/devtools/browser/")
+def _browser_instance(port: int, endpoint: str, *, pid: int, profile: str, instance: str,
+                      binary: str | None = None, before_close: Callable[[], None] | None = None) -> None:
+    if ((binary is not None and before_close is not None)
+            or not endpoint.startswith(f"ws://127.0.0.1:{port}/devtools/browser/")
             or browser_websocket_url(port) != endpoint):
         raise CdpError("browser endpoint changed")
     ws = WebSocket(endpoint, timeout=5.0)
@@ -380,19 +381,25 @@ def browser_instance(port: int, endpoint: str, *, pid: int, profile: str, instan
         args = _request(ws, "Browser.getBrowserCommandLine").get("arguments")
         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
             raise CdpError("invalid browser launch arguments")
+        if binary is not None and (not args or args[0] != binary):
+            raise CdpError("browser executable changed")
         expected = {"user-data-dir": profile, "remote-debugging-port": str(port),
                     "remote-debugging-address": "127.0.0.1", "do-again-instance": instance}
         observed = []
         for arg in args:
             if arg == "--":
                 break
-            if arg.partition("=")[0].lstrip("-/").lower() in expected:
+            key = arg.partition("=")[0].lstrip("-/").lower()
+            if binary is not None and key in {"headless", "no-startup-window"}:
+                raise CdpError("dedicated browser is not visible")
+            if key in expected:
                 observed.append(arg)
         if sorted(observed) != sorted(f"--{key}={value}" for key, value in expected.items()):
             raise CdpError("browser launch identity changed")
-        if before_close is not None:
+        if binary is not None or before_close is not None:
             if browser_websocket_url(port) != endpoint or time.monotonic() >= ws.deadline:
-                raise CdpError("browser endpoint changed before stop")
+                raise CdpError("browser endpoint changed during verification")
+        if before_close is not None:
             before_close()
             _request(ws, "Browser.close")
     finally:

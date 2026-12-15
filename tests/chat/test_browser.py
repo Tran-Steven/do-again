@@ -692,7 +692,7 @@ class BrowserRuntimeTests(unittest.TestCase):
             self.assertEqual(send_mock.call_args.args[0], new_target)
             self.assertEqual(value["chat_url"], "https://chatgpt.com/c/new")
 
-    def test_stale_project_lease_is_cleaned(self) -> None:
+    def test_stale_project_lease_is_observed_without_rewriting_the_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
@@ -702,10 +702,65 @@ class BrowserRuntimeTests(unittest.TestCase):
                 value["active"] = True
                 value["daemon_pid"] = 999999999
                 path.write_text(json.dumps(value), encoding="utf-8")
+                prior = path.read_bytes()
                 with patch("do_again.browser.runtime._pid_alive", return_value=False):
                     self.assertEqual(active_projects(), [])
-                saved = json.loads(path.read_text(encoding="utf-8"))
-                self.assertFalse(saved["active"])
+                    self.assertEqual(deactivate_project(repo), {})
+                    self.assertEqual(path.read_bytes(), prior)
+                    replacement = activate_project(repo)
+                self.assertEqual(active_projects(), [replacement])
+                deactivate_project(repo)
+                self.assertEqual(active_projects(), [])
+                self.assertEqual(project_record(repo)["daemon_pid"], value["daemon_pid"])
+
+    def test_live_or_uncertain_dedicated_lease_protects_browser_without_projects(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}),
+              patch.object(runtime, "stop_browser") as stop):
+            repo = Path(tmp)
+            row = activate_project(repo)
+            paths = browser_paths()
+            name = row["key"] + ".json"
+            (paths.projects / name).unlink()
+            paths.projects.rmdir()
+            self.assertEqual(active_projects(), [row])
+            self.assertFalse(stop_if_unused())
+            lease = paths.root / "leases" / name
+            for invalid in (dict(row, active=1), dict(row, daemon_pid=True), dict(row, repo=str(repo / "other")), {}):
+                runtime._atomic_json(lease, invalid)
+                prior = lease.read_bytes()
+                for action in (stop_if_unused, lambda: deactivate_project(repo), lambda: activate_project(repo)):
+                    with self.subTest(row=invalid, action=action), self.assertRaises(BrowserError):
+                        action()
+                self.assertEqual(lease.read_bytes(), prior)
+                self.assertFalse(paths.projects.exists())
+            lease.unlink()
+            lease.parent.rmdir()
+            lease.parent.write_text("unreadable lease directory")
+            with self.assertRaises(BrowserError):
+                stop_if_unused()
+            stop.assert_not_called()
+
+    def test_replacement_during_browser_owner_probe_survives_cleanup_and_reacquisition(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}):
+            repo = Path(tmp)
+            row = activate_project(repo)
+            lease = browser_paths().root / "leases" / (row["key"] + ".json")
+            replacement = dict(row, daemon_pid=os.getpid() + 1)
+
+            def replace(pid):
+                self.assertEqual(pid, os.getpid())
+                runtime._atomic_json(lease, replacement)
+                return True
+
+            with patch.object(runtime, "_pid_alive", side_effect=replace), self.assertRaises(BrowserError):
+                deactivate_project(repo)
+            with patch.object(runtime, "_pid_alive", return_value=True):
+                with self.assertRaises(BrowserError):
+                    deactivate_project(repo)
+                with self.assertRaises(BrowserError):
+                    activate_project(repo)
+                self.assertEqual(active_projects(), [replacement])
+            self.assertEqual(json.loads(lease.read_text()), replacement)
 
 
 if __name__ == "__main__":

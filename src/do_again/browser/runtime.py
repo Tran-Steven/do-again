@@ -17,8 +17,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
-from ..core.control import project_settings
-from ..core.schema import request_fingerprint
+from ..core.control import control_stat, project_settings
+from ..core.schema import OperatorError, request_fingerprint
 from ..platforms import pid_alive
 from . import archive, cdp, handoff
 from .archive import archive_chat_via_ui as _archive_chat_via_ui
@@ -55,9 +55,13 @@ def browser_paths() -> BrowserPaths:
         os.environ.get("DO_AGAIN_HOME", str(Path.home() / ".do_again"))
     ).expanduser().resolve()
     root = home / "browser"
+    return _paths(root, root / "profile")
+
+
+def _paths(root: Path, profile: Path) -> BrowserPaths:
     return BrowserPaths(
         root=root,
-        profile=root / "profile",
+        profile=profile,
         config=root / "config.json",
         state=root / "state.json",
         log=root / "browser.log",
@@ -244,22 +248,23 @@ _browser_children: dict[tuple[int, str], subprocess.Popen[Any]] = {}
 _BROWSER_HOLD = "Cannot verify the dedicated browser. Check and close that browser manually before retrying."
 
 
-def _valid_process_record(state: dict[str, Any]) -> bool:
-    profile = browser_paths().profile
+def _valid_process_record(state: dict[str, Any], profile: Path) -> bool:
     pid, port = state.get("pid"), state.get("port")
     return (type(pid) is int and 0 < pid < 2**31 and type(port) is int and 0 < port <= 65535
             and state.get("profile_dir") == str(profile) and profile.resolve() == profile)
 
 
-def _owns_process(state: dict[str, Any], *, before_close: Callable[[], None] | None = None) -> bool:
+def _owns_process(state: dict[str, Any], *, profile: Path | None = None, binary: Path | None = None,
+                  before_close: Callable[[], None] | None = None) -> bool:
     instance, endpoint = state.get("instance"), state.get("browser_websocket_url")
-    if (not _valid_process_record(state) or not isinstance(instance, str)
+    if (not _valid_process_record(state, profile or browser_paths().profile) or not isinstance(instance, str)
             or not re.fullmatch("[0-9a-f]{32}", instance)
+            or (binary is not None and state.get("browser_binary") != str(binary))
             or not isinstance(endpoint, str) or not _pid_alive(state["pid"])):
         return False
     try:
-        cdp.browser_instance(state["port"], endpoint, pid=state["pid"], profile=state["profile_dir"],
-                             instance=instance, before_close=before_close)
+        cdp._browser_instance(state["port"], endpoint, pid=state["pid"], profile=state["profile_dir"],
+                              instance=instance, binary=str(binary) if binary else None, before_close=before_close)
         return True
     except (BrowserError, OSError):
         return False
@@ -269,13 +274,14 @@ def _owns_endpoint(state: dict[str, Any]) -> bool:
     return not state.get("launching") and not state.get("stopping_utc") and _owns_process(state)
 
 
-def _browser_gone(state: dict[str, Any], *, wait: bool = False) -> bool:
+def _browser_gone(state: dict[str, Any], *, wait: bool = False, paths: BrowserPaths | None = None) -> bool:
+    paths = paths or browser_paths()
     if not state:
-        return not browser_paths().state.exists()
+        return not paths.state.exists()
     if state.get("pid") is None:
         return (bool(state.get("stopped_utc")) and not state.get("browser_websocket_url")
                 and not state.get("instance") and not state.get("launching") and not state.get("stopping_utc"))
-    if not _valid_process_record(state):
+    if not _valid_process_record(state, paths.profile):
         return False
     pid, port = state["pid"], state["port"]
     key = (pid, str(state.get("instance")))
@@ -299,20 +305,20 @@ def _browser_gone(state: dict[str, Any], *, wait: bool = False) -> bool:
         return False
 
 
-def _wait_endpoint(port: int, process: subprocess.Popen[Any], timeout: float = 30.0) -> None:
+def _wait_endpoint(port: int, process: subprocess.Popen[Any], timeout: float = 30.0, *, log: Path | None = None) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise BrowserError(
                 f"automation browser exited during startup with rc={process.returncode}; "
-                f"see {browser_paths().log}"
+                f"see {log or browser_paths().log}"
             )
         if cdp.endpoint_ready(port):
             return
         time.sleep(0.25)
     raise BrowserError(
         f"automation browser did not expose CDP on 127.0.0.1:{port}; "
-        f"see {browser_paths().log}"
+        f"see {log or browser_paths().log}"
     )
 
 
@@ -335,6 +341,93 @@ def launch_browser(
     paths.profile.mkdir(parents=True, exist_ok=True)
     binary = discover_browser(config)
     port = _select_port(config)
+    return _launch(paths, existing, mode, initial_url, binary, port, config=config)
+
+
+def _dedicated_binding(paths: BrowserPaths, binary: Path, *, allow_missing: bool = False) -> dict:
+    binding = {"root": str(paths.root)}
+    for name, path, mask in (("owner", paths.root, 0o077), ("profile", paths.profile, 0o022)):
+        if allow_missing and not os.path.lexists(path):
+            continue
+        info = path.lstat()
+        if (not path.is_dir() or path.resolve() != path
+                or (os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & mask))):
+            raise BrowserError(_BROWSER_HOLD)
+        binding[name] = [info.st_dev, info.st_ino]
+    if (("owner" in binding and binding.get("profile") == binding["owner"])
+            or binary.resolve() != binary or not binary.is_file() or not os.access(binary, os.X_OK)):
+        raise BrowserError(_BROWSER_HOLD)
+    return binding
+
+
+def _dedicated_state(paths: BrowserPaths, binary: Path, port: int) -> dict:
+    try:
+        info = paths.state.lstat()
+    except FileNotFoundError:
+        return {}
+    if (paths.state.is_symlink() or not paths.state.is_file() or info.st_nlink != 1 or info.st_size > 65536
+            or (os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077))):
+        raise BrowserError(_BROWSER_HOLD)
+    state = _read_json(paths.state)
+    if (state.get("schema_version") != 1 or state.get("dedicated") != _dedicated_binding(paths, binary)
+            or state.get("mode") != "visible" or ("stopped_utc" in state and state.get("pid") is not None)
+            or state.get("profile_dir") != str(paths.profile) or state.get("browser_binary") != str(binary)
+            or type(state.get("port")) is not int or state["port"] != port):
+        raise BrowserError(_BROWSER_HOLD)
+    return state
+
+
+def dedicated_browser(root: Path, *, profile: Path, binary: Path, port: int, initial_url: str | None = None) -> int:
+    """Prove the dedicated PID without writes. Only explicit setup may start a visible browser."""
+    try:
+        if (type(port) is not int or not 0 < port <= 65535 or root == profile or root.parent != profile.parent
+                or any(not path.is_absolute() or path.resolve() != path for path in (root, profile, binary))):
+            raise BrowserError(_BROWSER_HOLD)
+        if initial_url is not None:
+            chat = _chat_id(initial_url)
+            if not chat or initial_url != CHATGPT_URL + "c/" + chat:
+                raise BrowserError(_BROWSER_HOLD)
+        paths = _paths(root, profile)
+        existing = _dedicated_state(paths, binary, port)
+        if (existing and "launching" not in existing and "stopping_utc" not in existing
+                and _owns_process(existing, profile=profile, binary=binary)):
+            if _dedicated_state(paths, binary, port) != existing:
+                raise BrowserError(_BROWSER_HOLD)
+            return existing["pid"]
+        if (initial_url is None or not _browser_gone(existing, paths=paths, wait=True)
+                or not _port_free(port) or (not existing and os.path.lexists(paths.log))):
+            raise BrowserError(_BROWSER_HOLD)
+        before = _dedicated_binding(paths, binary, allow_missing=True)
+        root.mkdir(mode=0o700, exist_ok=True)
+        profile.mkdir(mode=0o700, exist_ok=True)
+        binding = _dedicated_binding(paths, binary)
+        if any(binding[key] != value for key, value in before.items()):
+            raise BrowserError(_BROWSER_HOLD)
+        with _file_lock(paths.lock, timeout=1.0):
+            if (_dedicated_state(paths, binary, port) != existing or _dedicated_binding(paths, binary) != binding
+                    or not _port_free(port) or paths.log.is_symlink()
+                    or (paths.log.exists() and (not paths.log.is_file() or paths.log.stat().st_nlink != 1))
+                    or any(os.path.lexists(profile / name) for name in
+                           ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"))):
+                raise BrowserError(_BROWSER_HOLD)
+            state = _launch(paths, existing, "visible", initial_url, binary, port, binding=binding)
+            if _dedicated_state(paths, binary, port) != state:
+                raise BrowserError(_BROWSER_HOLD)
+            return state["pid"]
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        raise BrowserError("Dedicated browser proof unavailable. Check its setup, process and fixed port.") from None
+
+
+def _launch(paths: BrowserPaths, existing: dict, mode: str, initial_url: str | None, binary: Path, port: int,
+            *, config: dict | None = None, binding: dict | None = None) -> dict[str, Any]:
+    def publish(record: dict) -> None:
+        nonlocal existing
+        if binding is not None and (_dedicated_binding(paths, binary) != binding
+                                    or _dedicated_state(paths, binary, port) != existing):
+            raise BrowserError(_BROWSER_HOLD)
+        _atomic_json(paths.state, record)
+        existing = dict(record)
+
     instance = secrets.token_hex(16)
     argv = _browser_command(binary, paths.profile, port, mode, initial_url=initial_url)
     argv[1:1] = ["--enable-automation", f"--do-again-instance={instance}"]
@@ -349,33 +442,49 @@ def launch_browser(
         "profile_dir": str(paths.profile),
         "started_utc": _utc_now(),
     }
+    if binding is not None:
+        state["dedicated"] = binding
     creationflags = 0
     if os.name == "nt":
         creationflags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         creationflags |= int(getattr(subprocess, "DETACHED_PROCESS", 0))
-    with paths.log.open("ab", buffering=0) as log_handle:
-        save_state(state)
+
+    def open_log(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+    with open(paths.log, "ab", buffering=0, opener=open_log if binding else None) as log_handle:
+        if binding is not None:
+            log_stat = os.fstat(log_handle.fileno())
+            if log_stat.st_nlink != 1 or not os.path.samestat(log_stat, paths.log.lstat()):
+                raise BrowserError(_BROWSER_HOLD)
+        previous = existing
+        publish(state)
         try:
             process = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=log_handle, stderr=log_handle,
                 start_new_session=os.name != "nt", creationflags=creationflags, close_fds=os.name != "nt",
             )
         except OSError:
-            save_state(existing or {"pid": None, "stopped_utc": _utc_now()})
+            state.pop("instance")
+            state.pop("launching")
+            state["stopped_utc"] = _utc_now()
+            publish(previous or state)
             raise BrowserError("could not launch the dedicated browser") from None
     state["pid"] = process.pid
     key = (process.pid, instance)
     _browser_children[key] = process
     try:
-        save_state(state)
-        _wait_endpoint(port, process)
+        publish(state)
+        _wait_endpoint(port, process, log=paths.log)
         state["browser_websocket_url"] = cdp.browser_websocket_url(port)
-        if not _owns_process(state) or process.poll() is not None:
+        if (not _owns_process(state, profile=paths.profile, binary=binary if binding is not None else None)
+                or process.poll() is not None):
             raise BrowserError("could not confirm the launched browser identity")
-        config.update(browser_binary=str(binary), profile_dir=str(paths.profile), port=port)
-        save_config(config)
+        if config is not None:
+            config.update(browser_binary=str(binary), profile_dir=str(paths.profile), port=port)
+            save_config(config)
         state.pop("launching")
-        save_state(state)
+        publish(state)
         return state
     except Exception:
         if process.poll() is None:
@@ -1901,50 +2010,68 @@ def ensure_project_chat(
     return record
 
 
+def _project_lease(root: Path, key: str, repo: Path | None = None) -> tuple[dict | None, int | None]:
+    from ..service.runtime import read_browser_lease
+
+    try:
+        return read_browser_lease(root, key, repo, _pid_alive)
+    except (OperatorError, OSError) as exc:
+        raise BrowserError("cannot verify project browser lease") from exc
+
+
+@_project_operation
+@_shared_operation
 def activate_project(repo: Path, *, daemon_pid: int | None = None) -> dict[str, Any]:
+    repo = repo.resolve()
+    root, key = browser_paths().root, _project_key(repo)
+    pid = os.getpid() if daemon_pid is None else daemon_pid
+    if type(pid) is not int or not 0 < pid < 2**31:
+        raise BrowserError("invalid project browser owner")
+
+    def require_available():
+        owner = _project_lease(root, key, repo)[1]
+        if owner is not None and (owner != pid or owner != os.getpid()):
+            raise BrowserError("another process owns the project browser lease")
+
+    require_available()
     value = register_project(repo)
-    value["active"] = True
-    value["daemon_pid"] = daemon_pid or os.getpid()
-    value["activated_utc"] = _utc_now()
-    with _startup_lock():
-        path = browser_paths().root / "leases" / f"{_project_key(repo)}.json"
-        _atomic_json(path, value)
+    value.update(active=True, daemon_pid=pid, activated_utc=_utc_now())
+    require_available()
+    _atomic_json(root / "leases" / f"{key}.json", value)
     return value
 
 
+@_shared_operation
 def deactivate_project(repo: Path) -> dict[str, Any]:
-    with _startup_lock():
-        path = browser_paths().root / "leases" / f"{_project_key(repo)}.json"
-        value = _read_json(path)
-        if not value and not path.exists():
-            return {}
-        value["active"] = False
-        value["daemon_pid"] = None
-        value["deactivated_utc"] = _utc_now()
-        _atomic_json(path, value)
+    repo = repo.resolve()
+    root, key = browser_paths().root, _project_key(repo)
+    value, owner = _project_lease(root, key, repo)
+    if owner is None or value is None:
+        return {}
+    if owner != os.getpid():
+        raise BrowserError("another process owns the project browser lease")
+    value.update(active=False, daemon_pid=None, deactivated_utc=_utc_now())
+    _atomic_json(root / "leases" / f"{key}.json", value)
     return value
 
 
 @_shared_operation
 def active_projects() -> list[dict[str, Any]]:
-    paths = browser_paths()
-    if not paths.projects.is_dir():
-        return []
+    root = browser_paths().root
+    keys = set()
+    try:
+        for directory in (root / "leases", root / "projects"):
+            if control_stat(root, directory) is not None:
+                keys.update(path.stem for path in directory.iterdir() if path.name.endswith(".json"))
+    except (OperatorError, OSError) as exc:
+        raise BrowserError("cannot enumerate project browser leases") from exc
     active: list[dict[str, Any]] = []
-    lease_paths = list((paths.root / "leases").glob("*.json"))
-    seen = {path.name for path in lease_paths}
-    lease_paths.extend(path for path in paths.projects.glob("*.json") if path.name not in seen)
-    for path in sorted(lease_paths):
-        value = _read_json(path)
-        if not value.get("active"):
-            continue
-        pid = int(value.get("daemon_pid") or 0)
-        if not _pid_alive(pid):
-            value["active"] = False
-            value["daemon_pid"] = None
-            _atomic_json(path, value)
-            continue
-        active.append(value)
+    for key in sorted(keys):
+        value, owner = _project_lease(root, key)
+        if value is None:
+            raise BrowserError("project browser lease disappeared during inspection")
+        if owner is not None:
+            active.append(value)
     return active
 
 

@@ -179,6 +179,35 @@ class ServiceRuntimeTests(unittest.TestCase):
                 live.return_value = True
             create.assert_not_called()
 
+    def test_browser_lease_precedence_and_changes_during_legacy_observation(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}))
+        layout = runtime._service_identity(Path(tmp) / "project")
+        root = layout.root.parents[1] / "browser"
+        legacy = root / "projects" / (layout.key + ".json")
+        lease = root / "leases" / legacy.name
+        row = dict(repo=str(layout.repo))
+        daemon.atomic_json(legacy, row)
+        self.assertIsNone(runtime.browser_lease_pid(layout))
+        daemon.atomic_json(legacy, dict(row, active=True, daemon_pid=321))
+
+        def acquire(pid):
+            self.assertEqual(pid, 321)
+            daemon.atomic_json(lease, dict(row, active=True, daemon_pid=654))
+            return False
+
+        with patch.object(runtime, "pid_alive", side_effect=acquire), self.assertRaises(OperatorError):
+            runtime.browser_lease_pid(layout)
+        with patch.object(runtime, "pid_alive", return_value=True):
+            self.assertEqual(runtime.browser_lease_pid(layout), 654)
+            daemon.atomic_json(lease, dict(row, active=False, daemon_pid=None))
+            self.assertIsNone(runtime.browser_lease_pid(layout))
+            for invalid in (dict(row, active=False, daemon_pid=321), dict(row, key="other", active=False), row):
+                daemon.atomic_json(lease, invalid)
+                with self.subTest(invalid=invalid), self.assertRaises(OperatorError):
+                    runtime.browser_lease_pid(layout)
+        self.assertEqual(json.loads(legacy.read_text())["daemon_pid"], 321)
+
     def test_once_preserves_the_live_monitor_and_reports_delivery_separately(self):
         agent, _ = self._poller_setup()
         layout = runtime_layout(agent.repo)

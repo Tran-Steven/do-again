@@ -12,12 +12,12 @@ import time
 from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Callable, NoReturn
 from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 from ..core.control import (
-    clean_control_head, control_stat, git_environment, origin_address, project_settings,
+    clean_control_head, control_stat, file_stamp, git_environment, origin_address, project_settings,
     read_journal, read_record_bytes, verified_control_address,
 )
 from ..core.schema import OperatorError
@@ -166,29 +166,47 @@ def _service_identity(repo: Path, *, branch: str = "", remote: str = "", policy_
     )
 
 
-def browser_lease_pid(layout: RuntimeLayout) -> int | None:
+def read_browser_lease(
+    root: Path, key: str, repo: Path | None, probe: Callable[[int], bool],
+) -> tuple[dict | None, int | None]:
     """Observe the dedicated lease or its older project record without repairing either."""
-    root = layout.root.parents[1] / "browser"
+    if not re.fullmatch(r"[0-9a-f]{12}", key):
+        raise OperatorError("invalid browser lease key")
+    dedicated = root / "leases" / (key + ".json")
     for folder in ("leases", "projects"):
-        path = root / folder / (layout.key + ".json")
-        if control_stat(root, path) is None:
+        path = root / folder / (key + ".json")
+        info = control_stat(root, path)
+        if info is None:
             continue
+        if info.st_nlink != 1:
+            raise OperatorError("indirect browser lease")
         row = read_journal(path, "project browser lease")
-        active, pid = row.get("active"), row.get("daemon_pid")
-        if row.get("key", layout.key) != layout.key or row.get("repo", str(layout.repo)) != str(layout.repo):
+        active, pid, name = row.get("active"), row.get("daemon_pid"), row.get("repo")
+        if (row.get("key", key) != key or "repo" in row and (
+                not isinstance(name, str) or not Path(name).is_absolute() or re.search(r"[\x00\ud800-\udfff]", name)
+                or hashlib.sha256(name.encode()).hexdigest()[:12] != key
+                or repo is not None and name != str(repo))):
             raise OperatorError("browser lease belongs to another project")
-        if active is False and pid is None:
-            return None
-        if folder == "projects" and "active" not in row and "daemon_pid" not in row and row.get("repo"):
-            return None
-        if (active is not True or not row.get("repo") or type(pid) is not int
-                or not 0 < pid <= 2**31 - 1):
+        registered = folder == "projects" and "active" not in row and "daemon_pid" not in row and name
+        owner = None
+        if active is True and name and type(pid) is int and 0 < pid < 2**31:
+            alive = probe(pid)
+            if type(alive) is not bool:
+                raise OperatorError("unknown browser owner liveness")
+            if alive:
+                owner = pid
+        elif not registered and not (active is False and pid is None):
             raise OperatorError("unverified browser lease owner")
-        alive = pid_alive(pid)
-        if type(alive) is not bool:
-            raise OperatorError("unknown browser owner liveness")
-        return pid if alive else None
-    return None
+        after = control_stat(root, path)
+        if (after is None or file_stamp(after) != file_stamp(info)
+                or path != dedicated and control_stat(root, dedicated) is not None):
+            raise OperatorError("browser lease changed during observation")
+        return row, owner
+    return None, None
+
+
+def browser_lease_pid(layout: RuntimeLayout) -> int | None:
+    return read_browser_lease(layout.root.parents[1] / "browser", layout.key, layout.repo, pid_alive)[1]
 
 
 def _default_policy() -> dict[str, Any]:
