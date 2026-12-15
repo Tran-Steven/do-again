@@ -370,7 +370,7 @@ class BrowserHardeningTests(unittest.TestCase):
             patch.object(browser, "_context_limit_warning", return_value=""),
             patch.object(browser.time, "sleep"),
             patch.object(cdp, "create_target", return_value=home) as create,
-            patch.object(cdp, "evaluate", side_effect=[before, ready, ready, accepted, reply, reply]),
+            patch.object(cdp, "evaluate", side_effect=[before, ready, ready, ready, accepted, reply, reply]),
             patch.object(cdp, "insert_text"),
             patch.object(cdp, "press_enter", side_effect=at_enter) as enter,
         ):

@@ -634,13 +634,16 @@ class HandoffRecoveryTests(unittest.TestCase):
     def test_rollover_crash_after_handoff_ack_never_replays_handoff(self):
         self.assert_rollover_result_is_not_replayed("acknowledged", SimulatedCrash())
 
-    def simulate_rollover(self, record, *, before_reserve=None, after_reserve=None):
+    def simulate_rollover(self, record, *, before_reserve=None, after_reserve=None, after_send=None):
         submit = transition_sender("DO_AGAIN_HANDOFF_READY fixed-token", after_reserve=after_reserve)
 
         def send(*args, **kwargs):
             if before_reserve:
                 before_reserve()
-            return submit(*args, **kwargs)
+            sent = submit(*args, **kwargs)
+            if after_send:
+                after_send(sent)
+            return sent
 
         with (
             patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
@@ -675,6 +678,22 @@ class HandoffRecoveryTests(unittest.TestCase):
                 self.assertNotIn("dispatch_reserved", transaction)
                 self.assertEqual(browser.project_record(self.repo), record)
 
+    def test_pause_after_reservation_prevents_the_successor_gesture(self):
+        record = self.bind(self.old)
+        request = browser._control_worktree_for_repo(self.repo) / "automation/do_again/requests/pause-now.json"
+        def pause(_):
+            browser._atomic_json(request, dict(request_id="pause-now", continuation={"goal_state": "paused"}))
+        accepted = []
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.simulate_rollover(record, after_reserve=pause, after_send=accepted.append)
+        self.assertFalse(accepted)
+        tx = browser._read_json(browser._rollover_transaction_path(self.repo))
+        self.assertEqual(tx["state"], "submission_uncertain")
+        self.assertIsNone(tx["successor_chat_url"])
+        self.assertEqual(browser.project_record(self.repo)["chat_url"], self.old.url)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            browser.project_route(self.repo)
+
     def test_pause_after_dispatch_holds_the_successor_without_replay(self):
         record = self.bind(self.old)
         request = browser._control_worktree_for_repo(self.repo) / "automation/do_again/requests/pause-now.json"
@@ -683,7 +702,7 @@ class HandoffRecoveryTests(unittest.TestCase):
             browser._atomic_json(request, dict(request_id="pause-now", continuation={"goal_state": "paused"}))
 
         with self.assertRaises(BrowserSubmissionUncertain):
-            self.simulate_rollover(record, after_reserve=pause)
+            self.simulate_rollover(record, after_send=pause)
         transaction = browser._read_json(browser._rollover_transaction_path(self.repo))
         self.assertEqual(transaction["state"], "submission_uncertain")
         self.assertEqual(transaction["successor_chat_url"], self.new.url)
