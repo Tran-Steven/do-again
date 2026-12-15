@@ -103,7 +103,7 @@ def _receipt(root: Path, key: str) -> Path:
 
 
 def deliver(root: Path, target, prompt: str, *, key: str, destination: str, route: dict,
-            guard: Callable[[], bool], observe_only: bool = False) -> dict:
+            guard: Callable[[], bool], observe_only: bool = False, fence=None) -> dict:
     """Use one private root per project and one stable key per authorized operation."""
     if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,180}", key)
             or not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > PROMPT_LIMIT
@@ -116,7 +116,7 @@ def deliver(root: Path, target, prompt: str, *, key: str, destination: str, rout
     with exclusive_guard(root / "writer.lock", time.monotonic() + 2) as acquired:
         if not acquired:
             raise BrowserError("project delivery already in progress")
-        return _deliver(root, target, prompt, request, guard, observe_only)
+        return _deliver(root, target, prompt, request, guard, observe_only, fence)
 
 
 def _private_root(root, observe_only=False):
@@ -152,7 +152,7 @@ def _accepted_receipt(path):
     return saved
 
 
-def _deliver(root, target, prompt, request, guard, observe_only):
+def _deliver(root, target, prompt, request, guard, observe_only, fence):
     owner = _record(root / "review.owner")
     if owner is not None and not request["key"].startswith(f"review:{owner.get('run')}:"):
         raise BrowserSubmissionUncertain("another review still owns this conversation")
@@ -212,7 +212,7 @@ def _deliver(root, target, prompt, request, guard, observe_only):
         result = runtime.send_message(target, prompt, expected_chat_url=request["destination"],
                                       required_route=request["route"], wait_for_response=False,
                                       verify_reservation=True, before_dispatch=reserve, before_press=authorized,
-                                      evidence=proof)
+                                      evidence=proof, dispatch_fence=(lambda: fence(request, proof)) if fence else None)
         user_id, url = result.get("user_id"), result.get("chat_url")
     current = _record(active)
     if (not current or current.get("request") != request or current.get("dispatch") != proof
@@ -298,7 +298,7 @@ class Review:
             raise BrowserSubmissionUncertain("review is missing or unresolved")
         return self._history(root, identity, render)
 
-    def advance(self, root: Path, target, *, guard: Callable[[], bool], render, interpret) -> dict:
+    def advance(self, root: Path, target, *, guard: Callable[[], bool], render, interpret, fence=None) -> dict:
         """One observation or submission per call. Only the project can interpret a decision."""
         identity = self._identity()
         _private_root(root)
@@ -316,7 +316,7 @@ class Review:
                 if timeout.get("review") != identity or previous != identity:
                     raise BrowserSubmissionUncertain("unresolved review history changed")
                 return timeout["result"]
-            result = self._advance(root, target, guard, render, interpret, identity)
+            result = self._advance(root, target, guard, render, interpret, identity, fence)
             if result.get("unresolved"):
                 _reserve(hold, dict(review=identity, result=result))
             elif result["state"] not in ("ready", "submitted", "waiting") and _record(owner) == identity:
@@ -331,7 +331,7 @@ class Review:
         return dict(state="hold", turns=index, prompt_bytes=spent, unresolved=True,
                     checkpoint_sha256=request_fingerprint(source))
 
-    def _advance(self, root, target, guard, render, interpret, identity):
+    def _advance(self, root, target, guard, render, interpret, identity, fence):
         run, contract = identity["run"], identity["contract"]
         owner = root / "review.owner"
         header = root / (run + ".review")
@@ -384,7 +384,7 @@ class Review:
         receipt = _accepted_receipt(receipt_path)
         if receipt is None:
             try:
-                deliver(root, target, prompt, **options)
+                deliver(root, target, prompt, fence=fence, **options)
             except BrowserSubmissionUncertain:
                 pending = _record(root / "pending.json")
                 if (not pending or pending.get("request", {}).get("key") != key

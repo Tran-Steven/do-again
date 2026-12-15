@@ -18,7 +18,7 @@ from .macos_execution import (
     EXECUTION_ROOT, INSTALL_ROOT, SOCKET_ROOT, ExecutionBlocked, ExecutionLedger,
     capture, launch_spec, load_configuration, peer_uid, project_from_dict, receive_packet,
 )
-from ..core.schema import canonical_json
+from ..core.schema import canonical_json, request_fingerprint
 
 
 def machine_identity(config: dict) -> dict:
@@ -76,8 +76,14 @@ def worktree_authority(worktree: Path) -> dict:
 
 
 class ProjectBroker:
+    chat_assignment = None
+
     def __init__(self, config: dict, project: dict):
         self.config = config
+        if "chat_assignment" in project:
+            self.chat_assignment = project["chat_assignment"]
+            if not isinstance(self.chat_assignment, dict):
+                raise ExecutionBlocked("invalid embedded assignment")
         self.project = project_from_dict(project)
         self.project.validate(config['operator_uid'])
         self.registry = AuthorityRegistry(Path(config['authority_path']), owner_uid=0)
@@ -91,7 +97,9 @@ class ProjectBroker:
             raise ExecutionBlocked('peer is not the trusted operator identity')
         if packet == {'operation': 'status'}:
             status = self.registry.status(self.project.repo)
-            return {'operator_intent': status['intent'], 'epoch': status['epoch'],
+            scope = ({"chat_assignment": request_fingerprint(self.chat_assignment)}
+                     if self.chat_assignment is not None else {})
+            return {**scope, 'operator_intent': status['intent'], 'epoch': status['epoch'],
                     'source_sha': self.config['source_sha'], 'uid': self.project.uid,
                     'worktree': str(self.project.worktree),
                     'production_ready': self.config.get('production_ready', False),
@@ -119,6 +127,8 @@ class ProjectBroker:
                 (self.state / 'enforcement-blocker.json').unlink(missing_ok=True)
                 atomic_json(self.state / 'enforcement.json', {'identity': machine_identity(self.config), 'result': result})
                 return result
+        if self.chat_assignment is not None:
+            raise ExecutionBlocked("embedded delivery does not grant worker capabilities")
         if packet == {'operation':'qualify_capabilities'}:
             from .capability_probe import qualify_capabilities
             return qualify_capabilities(self)
@@ -201,6 +211,27 @@ class ProjectBroker:
             self.ledger.finish(self.project.key, request_id, result)
             return result
 
+    def chat_permit(self, packet, uid, connection):
+        from .admission import check_assignment
+        if (self.chat_assignment is None or uid != self.config["operator_uid"]
+                or set(packet) != {"operation", "assignment", "turn", "evidence"} or packet["operation"] != "reserve_chat"
+                or any(not isinstance(packet[k], str) or not re.fullmatch("[a-f0-9]{64}", packet[k])
+                       for k in ("assignment", "turn", "evidence"))
+                or packet["assignment"] != request_fingerprint(self.chat_assignment)):
+            raise ExecutionBlocked("invalid embedded permission request")
+        with self.admission():
+            status = self.dispatch({"operation": "status"}, uid)
+            check_assignment(self.chat_assignment, self.project.key, status)
+            self.ledger.spend_chat_permit(self.project.key, packet["assignment"], packet["turn"],
+                                          packet["evidence"], self.chat_assignment["limit"])
+            connection.settimeout(6)
+            result = dict(permit=request_fingerprint(packet), expires=self.chat_assignment["expires"])
+            connection.sendall(canonical_json(dict(ok=True, result=result)) + b"\n")
+            try:
+                connection.recv(1)
+            except OSError:
+                pass
+
     @contextmanager
     def admission(self):
         import fcntl
@@ -225,10 +256,17 @@ class ProjectBroker:
             if intent == 'active' and (not self.config.get('production_ready',False) or not self._verified()):
                 raise ExecutionBlocked('resume requires migrated entrypoints and verified native enforcement')
             status = self.registry.status(self.project.repo)
+            if intent == "active" and self.chat_assignment is not None:
+                from .admission import check_assignment
+                future = self.dispatch({"operation": "status"}, self.config["operator_uid"])
+                future.update(operator_intent=intent, epoch=status["epoch"] + 1)
+                check_assignment(self.chat_assignment, self.project.key, future)
             epoch = self.registry.set_intent(self.project.repo, intent, goal_revision=status['goal_revision'])
             return {'intent':intent,'epoch':epoch}
 
     def operator_github_token(self, token: str) -> dict:
+        if self.chat_assignment is not None:
+            raise ExecutionBlocked("no publication credentials for embedded delivery")
         from .github import GitHubRepository
         project_config = next(p for p in self.config['projects'] if p['key']==self.project.key)
         GitHubRepository(project_config.get('github_repository'),token)
@@ -292,7 +330,11 @@ def serve_project(config: dict, project: dict, broker: ProjectBroker) -> None:
                     uid = peer_uid(connection)
                     if uid != config['operator_uid']:
                         raise ExecutionBlocked('untrusted broker peer')
-                    result = broker.dispatch(receive_packet(connection), uid)
+                    packet = receive_packet(connection)
+                    if packet.get("operation") == "reserve_chat" and isinstance(broker, ProjectBroker):
+                        broker.chat_permit(packet, uid, connection)
+                        continue
+                    result = broker.dispatch(packet, uid)
                     response = {'ok': True, 'result': result}
                 except Exception as exc:
                     response = {'ok': False, 'blocked': True, 'error': str(exc)}

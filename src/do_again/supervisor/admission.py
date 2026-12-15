@@ -1,17 +1,24 @@
 """Trusted production entrypoints fail closed before preparation or claiming."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import re
 import sys
+import time
 from pathlib import Path
 
-from ..core.schema import OperatorError
-from .macos_client import broker_request
+from ..core.schema import OperatorError, request_fingerprint
+from .authority import project_identity
+from .macos_execution import EXECUTION_ROOT
+from .macos_client import broker_request, project_channel
 
 
-def check_active_status(status: dict, *, canary: bool = False) -> None:
+def check_active_status(status: dict, *, canary: bool = False, embedded: bool = False) -> None:
     if (not isinstance(status, dict) or status.get('operator_intent') != 'active'
             or status.get('enforcement_verified') is not True):
         raise OperatorError('operator or enforcement gate is closed')
+    if ("chat_assignment" in status) != embedded or embedded and canary:
+        raise OperatorError("project role does not authorize this operation")
     if not canary and (status.get('production_ready') is not True or 'fixture' in status):
         raise OperatorError('project admission is closed by operator intent or incomplete production migration')
 
@@ -34,3 +41,71 @@ def reject_legacy_runtime(repo: Path) -> None:
     # daemon. They must remain unavailable even after broker execution is ready.
     require_active(repo)
     raise OperatorError('legacy runtime preparation is disabled; use guarded immutable deployment')
+
+def check_assignment(grant, project, status):
+    """Validate the separately approved, time-limited role against the native project."""
+    from ..browser.dispatch import verified_chat_route
+    check_active_status(status, embedded=True)
+    keys = {"version", "project", "source_sha", "controller_sha256", "uid", "goal_revision", "epoch",
+            "authority", "route", "not_before", "expires", "limit", "conversation_sha256"}
+    if (not isinstance(grant, dict) or set(grant) != keys
+            or any(type(grant[k]) is not int for k in ("version", "uid", "epoch", "not_before", "expires", "limit"))
+            or grant["version"] != 1 or grant["project"] != project or grant["epoch"] <= 0
+            or not 400 <= grant["uid"] < 500 or not 0 < grant["limit"] <= 64
+            or not grant["not_before"] <= time.time() < grant["expires"] <= grant["not_before"] + 36000
+            or not isinstance(grant["goal_revision"], str) or not grant["goal_revision"].strip()
+            or not isinstance(grant["source_sha"], str) or not re.fullmatch("[a-f0-9]{40}", grant["source_sha"])
+            or any(not isinstance(grant[k], str) or not re.fullmatch("[a-f0-9]{64}", grant[k])
+                   for k in ("project", "controller_sha256", "conversation_sha256"))
+            or not isinstance(grant["authority"], dict) or set(grant["authority"]) != {"repo_head", "repo_branch"}
+            or not isinstance(grant["authority"]["repo_head"], str)
+            or not re.fullmatch("[a-f0-9]{40}", grant["authority"]["repo_head"])
+            or not (grant["authority"]["repo_branch"] is None or isinstance(grant["authority"]["repo_branch"], str)
+                    and 0 < len(grant["authority"]["repo_branch"]) <= 255)
+            or any(type(status.get(k)) is not type(grant[k]) or status[k] != grant[k]
+                   for k in ("source_sha", "uid", "goal_revision", "epoch", "authority"))
+            or status.get("worktree") != str(EXECUTION_ROOT / project / "worktree")
+            or status.get("unresolved_executions") != []
+            or status.get("enforcement_blocker") is not None
+            or status.get("chat_assignment") != request_fingerprint(grant)
+            or not verified_chat_route(dict(required_route=grant["route"], observed_route=grant["route"]), grant["route"])):
+        raise OperatorError("embedded assignment and active authority differ")
+
+
+def require_embedded(repo: Path, grant: dict) -> tuple:
+    """Only a dedicated project with no concurrent general-purpose operator can deliver."""
+    from ..browser.dispatch import project_route
+    from ..core.control import control_stat, project_settings
+    from ..service.runtime import _service_identity
+    if sys.platform != "darwin":
+        raise OperatorError("native delivery admission is unavailable")
+    home = Path.home() / ".do_again"
+    layout = _service_identity(repo)
+    resources = (layout.root, home / "browser/leases" / (layout.key + ".json"),
+                 home / "browser/projects" / (layout.key + ".json"), home / "browser/project_state" / layout.key)
+    if (layout.root.parents[1] != home.resolve() or home.is_symlink()
+            or any(control_stat(home, path) is not None for path in resources)):
+        raise OperatorError("reconcile the prior project and browser records before handoff")
+    settings = project_settings(repo)
+    status = broker_request(repo, {"operation": "status"}, timeout=3)
+    check_assignment(grant, project_identity(repo), status)
+    if settings["browser"] or settings.get("embedded_chat") is not True or project_route(repo) != grant["route"]:
+        raise OperatorError("project is not configured for this embedded route")
+    return grant["route"], grant["goal_revision"], grant["epoch"], request_fingerprint(grant)
+
+
+@contextmanager
+def reserve_embedded(repo: Path, assignment: str, request: dict, proof: dict):
+    """Cross the operator pause boundary exactly once for an already journaled local turn."""
+    packet = dict(operation="reserve_chat", assignment=assignment, turn=request_fingerprint(request["key"]),
+                  evidence=request_fingerprint([request, proof]))
+    start = time.time()
+    with project_channel(repo, packet, timeout=4, watch=True) as (result, connected):
+        def active():
+            now = time.time()
+            return 0 <= now - start < 4 and now < result["expires"] and connected()
+        if (not isinstance(result, dict) or set(result) != {"permit", "expires"}
+                or result["permit"] != request_fingerprint(packet) or type(result["expires"]) is not int
+                or not active()):
+            raise OperatorError("embedded admission is unconfirmed or expired")
+        yield active

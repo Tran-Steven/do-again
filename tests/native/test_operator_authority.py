@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import json
+import os
+import socket
 import tempfile
+import time
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from do_again.supervisor.authority import AuthorityDenied, AuthorityRegistry
+from do_again.core.schema import OperatorError, request_fingerprint
+from do_again.supervisor import admission, macos_server as server
+from do_again.supervisor.authority import AuthorityDenied, AuthorityRegistry, project_identity
 
 
 class OperatorAuthorityTests(unittest.TestCase):
@@ -98,3 +105,97 @@ class OperatorAuthorityTests(unittest.TestCase):
         os.link(self.registry.path, self.root / "alias")
         with self.assertRaises(AuthorityDenied):
             self.registry.status(self.repo)
+
+@unittest.skipUnless(os.name == "posix", "requires local advisory locks")
+class EmbeddedAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        repo = self.root / "project"
+        key = project_identity(repo)
+        self.registry = AuthorityRegistry(self.root / "authority.sqlite")
+        self.registry.initialize()
+        self.registry.set_intent(repo, "maintenance", goal_revision="accepted")
+        now = int(time.time())
+        self.grant = dict(version=1, project=key, source_sha="a"*40, uid=431, controller_sha256="2"*64,
+                          goal_revision="accepted", epoch=2, not_before=now-30, expires=now+600, limit=2,
+                          route=dict(surface="Chat", model="GPT-6.2", effort="High"), conversation_sha256="9"*64,
+                          authority=dict(repo_head="b"*40, repo_branch=None))
+        self.project = dict(repo=str(repo), key=key, uid=431, gid=431, account="_doagain_tt",
+                            worktree=str(server.EXECUTION_ROOT / key / "worktree"), executables=["/bin/false"],
+                            chat_assignment=self.grant)
+        self.config = dict(operator_uid=501, source_sha="a"*40, production_ready=True,
+                           authority_path=str(self.registry.path), projects=[self.project])
+        self.enterContext(patch.object(server, "AuthorityRegistry", return_value=self.registry))
+        self.enterContext(patch.object(server, "INSTALL_ROOT", self.root))
+        self.enterContext(patch.object(server, "worktree_authority", return_value=dict(self.grant["authority"])))
+        self.enterContext(patch.object(server.ProjectBroker, "_verified", return_value=True))
+        self.broker = server.ProjectBroker(self.config, self.project)
+        self.packet = dict(operation="reserve_chat", assignment=request_fingerprint(self.grant),
+                           turn="4"*64, evidence="5"*64)
+
+    def test_delivery_role_never_grants_an_executor_or_publication_credential(self):
+        self.broker.operator_intent("active")
+        for operation in ("execute", "git_commit", "canary_read", "git_publish", "dependency_install"):
+            with self.assertRaises(OperatorError):
+                self.broker.dispatch(dict(operation=operation), 501)
+        with self.assertRaises(OperatorError):
+            self.broker.operator_github_token("unused")
+        status = self.broker.dispatch(dict(operation="status"), 501)
+        with patch.object(admission, "broker_request", return_value=status), patch.object(
+                admission, "sys") as system:
+            system.platform = "darwin"
+            with self.assertRaises(OperatorError):
+                admission.require_active(self.broker.project.repo)
+        for fields in (dict(operator_intent="paused"), dict(source_sha="b"*40), dict(uid=430), dict(epoch=1),
+                       dict(goal_revision="other"), dict(authority=dict(repo_head="a"*40, repo_branch=None)),
+                       dict(worktree="/tmp"), dict(production_ready=False), dict(fixture=True),
+                       dict(enforcement_verified=False), dict(unresolved_executions=[{}])):
+            with self.assertRaises(OperatorError):
+                admission.check_assignment(self.grant, self.project["key"], dict(status, **fields))
+
+    def test_old_assignment_cannot_be_reactivated_after_pause(self):
+        self.broker.operator_intent("active")
+        self.broker.operator_intent("paused")
+        with self.assertRaises(OperatorError):
+            self.broker.operator_intent("active")
+
+    def test_duplicate_lost_response_and_budget_survive_restart(self):
+        self.broker.operator_intent("active")
+        left, right = socket.socketpair()
+        with left, right:
+            right.close()
+            with self.assertRaises(OSError):
+                self.broker.chat_permit(self.packet, 501, left)
+        self.broker = server.ProjectBroker(self.config, self.project)
+        for fields in ({}, dict(evidence="7"*64), dict(turn="7"*64, extra=True)):
+            with self.assertRaises(OperatorError):
+                self.broker.chat_permit(dict(self.packet, **fields), 501, None)
+        left, right = socket.socketpair()
+        with left, right:
+            right.shutdown(socket.SHUT_WR)
+            self.broker.chat_permit(dict(self.packet, turn="7"*64), 501, left)
+        with self.assertRaises(OperatorError):
+            self.broker.chat_permit(dict(self.packet, turn="8"*64), 501, None)
+
+    def test_pause_serializes_with_the_short_lived_delivery_connection(self):
+        self.broker.operator_intent("active")
+        left, right = socket.socketpair()
+        done = threading.Event()
+        def pause():
+            self.broker.operator_intent("paused")
+            done.set()
+        with left, right:
+            right.settimeout(3)
+            worker = threading.Thread(target=self.broker.chat_permit, args=(self.packet, 501, left))
+            worker.start()
+            reply = json.loads(right.recv(4096))
+            self.assertEqual(reply["result"], {"permit":request_fingerprint(self.packet), "expires":self.grant["expires"]})
+            closer = threading.Thread(target=pause)
+            closer.start()
+            self.assertFalse(done.wait(.1))
+            right.shutdown(socket.SHUT_WR)
+            worker.join(3)
+            closer.join(3)
+        self.assertTrue(done.is_set())
+        with self.assertRaises(OperatorError):
+            self.broker.chat_permit(dict(self.packet, turn="f"*64), 501, None)

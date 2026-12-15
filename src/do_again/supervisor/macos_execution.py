@@ -217,6 +217,22 @@ class ExecutionLedger:
                              (project,request)).fetchone()
         return None if row is None else json.loads(row[0])
 
+    def spend_chat_permit(self, project, assignment, turn, evidence, limit):
+        """Consume one permission, independently of whether the external gesture is later confirmed."""
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS chat_permit(project TEXT NOT NULL, assignment TEXT NOT NULL, "
+                       "turn TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(project,turn))")
+            used = db.execute("SELECT count(*) FROM chat_permit WHERE project=? AND assignment=?",
+                              (project, assignment)).fetchone()[0]
+            if used >= limit or db.execute("SELECT 1 FROM execution WHERE project=? AND state='started'",
+                                           (project,)).fetchone():
+                raise ExecutionBlocked("delivery allowance exhausted or project unresolved")
+            try:
+                db.execute("INSERT INTO chat_permit VALUES(?,?,?,?)", (project, assignment, turn, evidence))
+            except sqlite3.IntegrityError:
+                raise ExecutionBlocked("delivery permission was already consumed") from None
+
     def pending(self, project: str) -> list[dict[str, str]]:
         with closing(sqlite3.connect(self.path)) as db:
             rows = db.execute("SELECT request,fingerprint FROM execution WHERE project=? AND state='started'",

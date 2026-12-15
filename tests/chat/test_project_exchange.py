@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 import time
@@ -269,6 +270,21 @@ class ProjectExchangeTests(unittest.TestCase):
         self.guard.side_effect = [True, False]
         with self.assertRaises(BrowserError):
             self.deliver()
+        self.ui.enter.assert_not_called()
+
+    def test_expired_native_fence_cannot_initiate_a_send_or_replay_after_restart(self):
+        @contextmanager
+        def fence(request, proof):
+            self.assertTrue((self.root / "pending.json").is_file())
+            self.assertEqual(request["prompt_sha256"], proof["prompt_sha256"])
+            yield lambda: False
+        with self.assertRaisesRegex(BrowserError, "expired"):
+            self.deliver(fence=fence)
+        self.ui.answers.return_value = self.response | dict(accepted=False)
+        retried = Mock()
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver(fence=retried)
+        retried.assert_not_called()
         self.ui.enter.assert_not_called()
 
     def test_revocation_after_durable_reservation_cannot_press_or_resend(self):

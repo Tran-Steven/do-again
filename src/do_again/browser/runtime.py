@@ -11,7 +11,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
@@ -737,7 +737,10 @@ def send_message(
     required_route: dict | None = None,
     evidence: dict | None = None,
     verify_reservation: bool = False,
+    dispatch_fence=None,
 ) -> dict[str, Any]:
+    if dispatch_fence is not None and (not verify_reservation or before_press is None):
+        raise BrowserError("a dispatch fence requires a checked reservation")
     baseline = _assistant_snapshot(target)
     if baseline.get("busy") is True:
         raise BrowserError("ChatGPT is still generating; retry delivery later")
@@ -782,11 +785,14 @@ def send_message(
         if before_press is not None:
             if before_press() is not True:
                 raise BrowserError("project authorization changed at submission")
-            _ready_to_dispatch(target, text, expected, route, required_route, ready,
-                               guarded=verify_reservation, attempts=1)
-        # Exactly one gesture. Only a new matching user turn confirms acceptance.
-        dispatch_started = True
-        cdp.press_enter(target)
+        with (dispatch_fence() if dispatch_fence is not None else nullcontext()) as active:
+            if before_press is not None:
+                _ready_to_dispatch(target, text, expected, route, required_route, ready,
+                                   guarded=verify_reservation, attempts=1)
+            if dispatch_fence is not None and (not callable(active) or active() is not True):
+                raise BrowserError("embedded admission expired before dispatch")
+            dispatch_started = True
+            cdp.press_enter(target)
         for _ in range(20):
             time.sleep(0.1)
             sent = _composer_state(target, text)

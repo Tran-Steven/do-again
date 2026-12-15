@@ -1,16 +1,22 @@
 from __future__ import annotations
+from contextlib import contextmanager
 import json
 import socket
+import select
 from pathlib import Path
 from .authority import project_identity
 from .macos_execution import ExecutionBlocked, MAX_PACKET, MAX_OUTPUT, SOCKET_ROOT, peer_uid
-from ..core.schema import canonical_json
+from ..core.schema import canonical_json, unique_object
 
 
 def broker_request(repo: Path, packet: dict, *, timeout: float | None = None) -> dict:
     """Project is selected by the trusted daemon's socket, never packet content."""
-    path = SOCKET_ROOT / f'{project_identity(repo)[:24]}.sock'
-    return _request(path, packet, timeout=timeout)
+    with project_channel(repo, packet, timeout=timeout) as result:
+        return result
+
+
+def project_channel(repo, packet, *, timeout, watch=False):
+    return _channel(SOCKET_ROOT / f'{project_identity(repo)[:24]}.sock', packet, timeout=timeout, watch=watch)
 
 
 def operator_request(repo: Path, intent: str) -> dict:
@@ -25,6 +31,12 @@ def enroll_github_credential(repo: Path, token: str) -> dict:
 
 
 def _request(path: Path, packet: dict, *, timeout: float | None = None) -> dict:
+    with _channel(path, packet, timeout=timeout) as result:
+        return result
+
+
+@contextmanager
+def _channel(path, packet, *, timeout, watch=False):
     payload = canonical_json(packet) + b'\n'
     if len(payload) > MAX_PACKET:
         raise ExecutionBlocked('request exceeds broker limit')
@@ -43,9 +55,13 @@ def _request(path: Path, packet: dict, *, timeout: float | None = None) -> dict:
                 if not part or len(data) + len(part) > 12 * MAX_OUTPUT + 65536:
                     raise ExecutionBlocked('invalid or incomplete broker response')
                 data.extend(part)
-            response = json.loads(bytes(data).split(b'\n', 1)[0])
+            response = json.loads(bytes(data).split(b'\n', 1)[0], object_pairs_hook=unique_object)
         except (OSError, ValueError) as exc:
             raise ExecutionBlocked('supervisor unavailable; execution remains blocked') from exc
-    if response.get('ok') is not True:
-        raise ExecutionBlocked(response.get('error', 'supervisor refused execution'))
-    return response['result']
+        if not isinstance(response, dict) or response.get('ok') is not True or 'result' not in response:
+            raise ExecutionBlocked(response.get('error', 'supervisor refused execution')
+                                   if isinstance(response, dict) else 'invalid supervisor response')
+        if watch:
+            yield response["result"], lambda: not select.select([connection], [], [], 0)[0]
+        else:
+            yield response["result"]
