@@ -134,10 +134,13 @@ class ProjectExchangeTests(unittest.TestCase):
         return replace(exchange.Review("trial-01", "a"*64, self.ui.url, PIN, int(time.time())+600, 2, 4096),
                        **options)
 
+    def render(self, prior):
+        return self.prompt + " " + str(len(prior))
+
     def step(self, review, action="continue"):
         return review.advance(
             self.root, self.ui.target, guard=self.guard,
-            render=lambda prior: self.prompt + " " + str(len(prior)),
+            render=self.render,
             interpret=lambda answer, prior: dict(action=action, seen=len(prior)+1))
 
     def test_turn_budget_and_full_reply_proof_survive_restart(self):
@@ -154,6 +157,14 @@ class ProjectExchangeTests(unittest.TestCase):
         self.assertEqual(final["state"], "turn_limit")
         self.assertEqual(final["prompt_bytes"], sum(len(x.encode()) for x in self.ui.messages))
         self.assertEqual(self.step(replace(review)), final)
+        def files():
+            return {p.name: p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        before = files()
+        with patch.object(runtime, "_answer_state", side_effect=AssertionError("verification reopened browser")):
+            self.assertEqual(review.verify_completed(self.root, render=self.render), final)
+            with self.assertRaises(BrowserSubmissionUncertain):
+                review.verify_completed(self.root, render=lambda history: self.render(history).replace("#8", "#9"))
+        self.assertEqual(files(), before)
         self.assertEqual(self.ui.enter.call_count, 2)
         for change in (dict(turns=3), dict(plan_sha256="b"*64), dict(deadline=review.deadline+1)):
             with self.assertRaises(BrowserSubmissionUncertain):
@@ -209,6 +220,8 @@ class ProjectExchangeTests(unittest.TestCase):
     def test_reply_proof_rejects_rewritten_decision_even_with_a_fresh_file_checksum(self):
         review = self.review()
         self.step(review)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=self.render)
         self.assertEqual(self.step(review, "stop")["state"], "stop")
         path = next(self.root.glob("*.decision"))
         row = exchange._record(path)
@@ -244,6 +257,7 @@ class ProjectExchangeTests(unittest.TestCase):
         last = self.step(review, "stop")
         self.assertEqual(last["state"], "stop")
         self.assertEqual(self.step(review), last)
+        self.assertEqual(review.verify_completed(self.root, render=self.render), last)
         self.ui.enter.assert_called_once()
 
     def test_revocation_at_reservation_and_budget_rejection_never_send(self):
