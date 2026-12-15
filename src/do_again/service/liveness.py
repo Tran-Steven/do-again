@@ -451,7 +451,7 @@ def _observe(fence: wakes.Fence, value: dict, delivery: wakes.Reservation, prior
                       "submitted_unverified": "recovering", "observed": kind + "_handoff_observed"}[value[phase]]
 
 
-def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
+def _browser_window(fence: wakes.Fence, value: dict, now: float) -> tuple[str, str] | None:
     destination = request_fingerprint({"project": fence.binding["project"],
                                        "chat": browser._chat_id(fence.binding["chat_url"])})
     if value.get("full_conversation") == destination and now < value.get("recheck_context_at", 0):
@@ -460,8 +460,14 @@ def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
     value.pop("full_conversation", None)
     value.pop("recheck_context_at", None)
     key = request_fingerprint([destination, fence.binding["goal_revision"], fence.binding["route"]])
-    if wakes.deferred(value, "browser_retry", key, now):
+    return None if wakes.deferred(value, "browser_retry", key, now) else (destination, key)
+
+
+def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
+    window = _browser_window(fence, value, now)
+    if window is None:
         return None
+    destination, key = window
     fence.guard(lambda: None)
     try:
         passive = wakes.passive(value, now)
@@ -502,10 +508,14 @@ def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
     return target
 
 
-def _send(fence: wakes.Fence, value: dict, delivery: wakes.Reservation, target, text: str, **extra) -> None:
+def _send(fence: wakes.Fence, value: dict, delivery: wakes.Reservation, target, goal: dict, text: str, **extra) -> None:
     kind = delivery.identity["kind"]
     marker = wakes.marker_for(delivery.identity)
-    prompt = marker + ": " + text
+    context = f"Read the active goal and committed evidence on the {fence.binding['branch']} branch. "
+    if goal.get("request_id"):
+        context += (f"Match automation/do_again/requests/{goal['request_id']}.json to its receipt "
+                    f"using request fingerprint {goal['request_fingerprint']}. Stop if superseded. ")
+    prompt = marker + ": " + context + text
     now = time.time()
     row = delivery.claim(fence, now, marker, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(), **extra)
     phase = "idle_resume_phase" if kind == "idle" else "ci_delivery_phase"
@@ -582,8 +592,15 @@ def _ci_tick(fence: wakes.Fence, goal: dict, value: dict, config: dict) -> None:
         return
 
     probe_key = request_fingerprint([delivery.identity, ci["head_sha"]])
-    if prior is None and wakes.deferred(value, "ci_retry", probe_key, time.time()):
-        return
+    if prior is None:
+        now = time.time()
+        if wakes.deferred(value, "ci_retry", probe_key, now):
+            return
+        last = value.get("ci")
+        if (isinstance(last, dict) and last.get("probe_state") == "terminal"
+                and all(last.get(key) == expected for key, expected in dict(ci, run_attempt=attempt).items())
+                and _browser_window(fence, value, now) is None):
+            return
     probe = _github_actions_run(ci)
     now = time.time()
     value["ci"] = dict(ci, run_attempt=attempt, probe_state=probe.get("state"),
@@ -616,10 +633,10 @@ def _ci_tick(fence: wakes.Fence, goal: dict, value: dict, config: dict) -> None:
     conclusion = probe["conclusion"]
     value.update(ci_conclusion=conclusion,
                  ci_terminal_fingerprint=f"{ci['repository']}:{ci['run_id']}:{ci['head_sha']}:{conclusion}")
-    _send(fence, value, delivery, target, (
+    _send(fence, value, delivery, target, goal, (
         f"GitHub Actions {ci['repository']} run {ci['run_id']} attempt {attempt} on {ci['head_sha']} "
-        f"finished with conclusion {conclusion!r}. Re-read the waiting_for_ci request {goal['request_id']} "
-        "and verify the same revision and current gate before continuing exactly once. On success only, "
+        f"finished with conclusion {conclusion!r}. Verify the same revision and current gate before "
+        "continuing exactly once. On success only, "
         "take the next already-approved step. Otherwise diagnose before mutation. Report the evidence, "
         "the decision it changes and any remaining blocker. Do not start a parallel goal."
     ), conclusion=conclusion, head=ci["head_sha"], goal_id=goal["goal_id"],
@@ -656,9 +673,9 @@ def _idle_tick(fence: wakes.Fence, queue: QueueSnapshot, value: dict, config: di
         context = f"Latest bound receipt: {latest['request_id']} ({latest['state']}). "
     if queue.latest_blocker and value.get("blocker_repeats", 0) > 1:
         context += "The same inputs and failure recurred. Diagnose the blocker before changing anything. "
-    _send(fence, value, idle, target, (
+    _send(fence, value, idle, target, queue.goal, (
         "No verified decision has appeared within the continuous goal's idle window. " + context +
-        "Re-read the current goal and operator-control evidence. Choose one scoped next step with an "
+        "Choose one scoped next step with an "
         "acceptance test. Explain the uncertainty it resolves or the correction it verifies. If blocked, "
         "identify the blocker and do not repeat an unchanged action. Claim progress only with evidence. "
         "If complete, show proof and tell the operator to disable continuous mode. Never submit real "

@@ -34,6 +34,18 @@ class BrowserHardeningTests(unittest.TestCase):
     def bind(self):
         return browser.register_project(self.repo, remote_url="https://github.com/example/repo.git", control_branch="operator-control", chat_url=self.target.url)
 
+    def test_passive_probe_never_bootstraps_an_empty_home_or_session(self):
+        with (patch.object(browser, "launch_browser") as launch,
+              patch.object(browser, "wait_for_authenticated") as authenticate,
+              patch.object(cdp, "create_target") as create,
+              patch.object(cdp, "targets") as targets):
+            self.assertIsNone(browser.running_port())
+            self.assertFalse((self.root / "home").exists())
+            launch.assert_not_called()
+            authenticate.assert_not_called()
+            create.assert_not_called()
+            targets.assert_not_called()
+
     def test_missing_bound_tab_never_reuses_other_project(self):
         other = cdp.Target("other", "https://chatgpt.com/c/other", "", "ws://127.0.0.1/other")
         with patch.object(cdp, "targets", return_value=[other]):

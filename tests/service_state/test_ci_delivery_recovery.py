@@ -86,6 +86,26 @@ class CiUncertainDeliveryTests(unittest.TestCase):
     def snapshot(self):
         return json.loads((self.state / "liveness.json").read_text())
 
+    def test_terminal_ci_waits_for_browser_cooldown_then_rechecks_before_dispatch(self):
+        send, _ = self.mocks()
+        with (patch.object(liveness.time, "time", return_value=1000) as clock,
+              patch.object(liveness.browser, "ensure_browser_running", side_effect=TimeoutError) as start,
+              patch.object(liveness, "_github_actions_run", side_effect=[TERMINAL, TERMINAL | {"conclusion": "failure"}]) as probe):
+            self.assertEqual(self.tick(), "recovering")
+            clock.return_value = 1010
+            self.assertEqual(self.tick(), "recovering")
+            start.assert_called_once()
+            probe.assert_called_once()
+            send.assert_not_called()
+            start.side_effect = None
+            start.return_value = {"port": 9223}
+            clock.return_value = 1030
+            self.assertEqual(self.tick(), "recovering")
+            self.assertEqual(probe.call_count, 2)
+        send.assert_called_once()
+        self.assertIn("failure", send.call_args.args[1])
+        self.assertIn(liveness.request_fingerprint(self.request), send.call_args.args[1])
+
     def test_new_run_attempt_is_checked_immediately_during_backoff(self):
         send, _ = self.mocks()
         with patch.object(liveness, "_github_actions_run", return_value={"state": "unavailable"}) as probe:

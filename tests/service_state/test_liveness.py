@@ -114,6 +114,27 @@ class LivenessIntegrationTests(unittest.TestCase):
         self.addCleanup(stack.close)
         return [stack.enter_context(p) for p in self.browser_patches]
 
+    def test_idle_prompt_targets_the_bound_branch_and_goal_without_copying_summary(self):
+        mocks = self._mock_browser()
+        branch = "safe/control"
+        mocks[1].return_value["control_branch"] = branch
+        with (self.repo / "do-again.toml").open("a", encoding="utf-8") as stream:
+            stream.write(f'control_branch = "{branch}"\n')
+        request = dict(request_id="r1", continuation={"goal_id": "goal-1", "summary": "private fixture"})
+        digest = liveness.request_fingerprint(request)
+        stamp = time.time() - 3600
+        for name, record in (("requests", request), ("receipts", dict(request_id="r1", state="succeeded",
+                                                                      request_fingerprint=digest))):
+            path = self.receipts.parent / name / "r1.json"
+            liveness.atomic_json(path, record)
+            os.utime(path, (stamp, stamp))
+        self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "recovering")
+        prompt = mocks[-1].call_args.args[1]
+        for value in (branch, "automation/do_again/requests/r1.json", digest):
+            self.assertIn(value, prompt)
+        self.assertNotIn("operator-control", prompt)
+        self.assertNotIn("private fixture", prompt)
+
     def test_continuation_is_one_shot_across_ticks_and_restarts(self):
         mocks = self._mock_browser()
         send = mocks[-1]

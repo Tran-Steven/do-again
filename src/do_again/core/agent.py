@@ -1211,6 +1211,12 @@ class Agent:
         values.sort()
         return [path for _, _, path in values]
 
+    def _wait_for_poll(self, seconds: float) -> None:
+        while seconds > 0 and not self.stop_requested:
+            pause = min(3.0, seconds)
+            time.sleep(pause)
+            seconds -= pause
+
     def run(self, once: bool = False, *, only_request: tuple[str, str] | None = None) -> int:
         if only_request is not None and (
             not once or not REQUEST_ID_RE.fullmatch(only_request[0]) or not only_request[1]
@@ -1225,6 +1231,7 @@ class Agent:
             self.publish_status("ready")
         except Exception as exc:
             print(f"do-again initial status publish failed: {exc}", file=sys.stderr, flush=True)
+        retry = 0.0
         while not self.stop_requested:
             try:
                 if only_request is not None or self._isolated():
@@ -1244,13 +1251,17 @@ class Agent:
                         did_work = True
                 if once:
                     return 0
+                retry = 0.0
                 if not did_work:
-                    time.sleep(self.poll_seconds)
+                    self._wait_for_poll(self.poll_seconds)
             except Exception as exc:
+                with self._sync_lock:
+                    self._synced_head = None
                 print(f"do-again loop error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 if once:
                     return 1
-                time.sleep(max(3.0, self.poll_seconds))
+                retry = min(max(60.0, self.poll_seconds), max(3.0, self.poll_seconds, retry * 2))
+                self._wait_for_poll(retry)
         try:
             self.publish_status("stopped")
         except Exception:

@@ -38,6 +38,30 @@ class ExecutorTests(unittest.TestCase):
         agent.publish_conflict = Mock(return_value=True)
         return agent
 
+    def test_failed_poll_cannot_authorize_wakes_and_backoff_resets_only_after_a_complete_round(self):
+        failed = OperatorError("unreadable queue")
+        self.agent._synchronize = Mock(return_value="a" * 40)
+        self.agent.request_paths = Mock(side_effect=[failed] * 7 + [[], failed])
+        waits = []
+
+        def pause(seconds):
+            waits.append((seconds, self.agent.synced_control_head()))
+            if len(waits) == 9:
+                self.agent.stop_requested = True
+
+        with patch.object(self.agent, "_wait_for_poll", side_effect=pause), patch("sys.stderr"):
+            self.assertEqual(self.agent.run(), 0)
+        self.assertEqual(waits, [(n, None) for n in (3, 6, 12, 24, 48, 60, 60)] + [(3, "a" * 40), (3, None)])
+        self.agent.executor.execute.assert_not_called()
+
+    def test_shutdown_interrupts_a_long_failed_poll_backoff(self):
+        def stop(seconds):
+            self.agent.stop_requested = True
+
+        with patch("do_again.core.agent.time.sleep", side_effect=stop) as sleep:
+            self.agent._wait_for_poll(60)
+        sleep.assert_called_once_with(3)
+
     def test_request_ttl_is_bounded(self):
         self.request["expires_at_utc"] = (utc_now() + timedelta(hours=2)).isoformat()
         with self.assertRaisesRegex(OperatorError, "TTL exceeds"):
