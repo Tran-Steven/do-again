@@ -15,6 +15,9 @@ const preferred = scoped('#prompt-textarea,[data-testid="prompt-textarea"]');
 const editors = preferred.length ? preferred :
   scoped('textarea[placeholder],div[contenteditable="true"][role="textbox"]');
 const el = editors.length === 1 ? editors[0] : null;
+const submitters = scoped('[data-testid="send-button"],[data-testid="composer-submit-button"],#composer-submit-button,button[aria-label="Send prompt"],button[aria-label="Send message"],button[aria-label="Send"]');
+const submitBlocked = submitters.length > 1 || submitters.some(b =>
+    b.matches(':disabled') || b.getAttribute('aria-disabled') === 'true');
 const value = el ? ('value' in el ? el.value : el.innerText) : null;
 const selected = scoped('[aria-selected="true"],[aria-pressed="true"],[aria-checked="true"]');
 const labels = el => [el.getAttribute('aria-label'), el.innerText].filter(Boolean).map(s => s.trim());
@@ -88,7 +91,7 @@ def _composer_state(target, text: str, *, focus: bool = False) -> dict:
                   + r"""
 return {url:location.href, surfaces, controls, users:users.length,
         last_user_id:turnId(lastUser), matching_users:exactTurns(users, expected),
-        busy, focused:!!el && document.activeElement === el,
+        busy, submit_blocked:submitBlocked, focused:!!el && document.activeElement === el,
         empty:value === '', matches:value === expected,
         accepted:latest === expected};
 })()""")

@@ -103,6 +103,18 @@ class ProjectExchangeTests(unittest.TestCase):
         import os
         os.unlink(path)
 
+    def test_disabled_submit_gets_bounded_observations_without_an_extra_gesture(self):
+        observations = iter([True, True, False, False])
+        self.ui.composer.side_effect = lambda *args, **kw: dict(
+            self.ui.compose(*args, **kw), submit_blocked=next(observations, False))
+        self.deliver()
+        self.ui.enter.assert_called_once()
+        self.ui.composer.side_effect = lambda *args, **kw: dict(self.ui.compose(*args, **kw), submit_blocked=True)
+        with self.assertRaisesRegex(BrowserError, "disabled"):
+            exchange.deliver(self.root, self.ui.target, "new investigation", **dict(self.options, key="next"))
+        self.ui.enter.assert_called_once()
+        self.assertFalse((self.root / "pending.json").exists())
+
     def test_revocation_at_reservation_and_budget_rejection_never_send(self):
         with self.assertRaises(BrowserError):
             exchange.deliver(self.root, self.ui.target, "界" * 12000, **self.options)

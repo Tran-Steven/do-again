@@ -708,16 +708,21 @@ def _guarded_composer(state: dict, route: dict, required: dict | None) -> None:
 
 def _ready_to_dispatch(target, text: str, expected: str, route: dict,
                        required_route: dict | None, before: dict, *, guarded: bool = False) -> dict:
-    ready = _composer_state(target, text)
-    check_destination(expected, ready.get("url", ""))
-    if guarded:
-        _guarded_composer(ready, route, required_route)
-    if (not ready.get("matches") or not ready.get("focused") or ready.get("busy")
-            or ready["users"] != before["users"] or ready.get("last_user_id") != before.get("last_user_id")
-            or ready.get("matching_users") != before.get("matching_users")
-            or observe_route(ready, required_route) != route):
-        raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
-    return ready
+    for attempt in range(9):
+        if attempt:
+            time.sleep(0.25)
+        ready = _composer_state(target, text)
+        check_destination(expected, ready.get("url", ""))
+        if guarded:
+            _guarded_composer(ready, route, required_route)
+        if (not ready.get("matches") or not ready.get("focused") or ready.get("busy")
+                or ready["users"] != before["users"] or ready.get("last_user_id") != before.get("last_user_id")
+                or ready.get("matching_users") != before.get("matching_users")
+                or observe_route(ready, required_route) != route):
+            raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
+        if not ready.get("submit_blocked"):
+            return ready
+    raise BrowserError("ChatGPT send control remains disabled or ambiguous")
 
 
 def send_message(
