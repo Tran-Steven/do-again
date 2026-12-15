@@ -345,7 +345,7 @@ class Review:
             raise BrowserError("invalid project review contract")
         return dict(run=request_fingerprint(self.key), contract=request_fingerprint(vars(self)))
 
-    def verify_completed(self, root: Path, *, render) -> dict:
+    def verify_completed(self, root: Path, *, render, validate=None) -> dict:
         """Check a completed review against a deterministic prompt projection, without a browser or writes."""
         identity = self._identity()
         _private_root(root, observe_only=True)
@@ -354,7 +354,7 @@ class Review:
                 or any(_record(root / name) is not None for name in (
                     "review.owner", "pending.json", identity["run"] + ".unresolved"))):
             raise BrowserSubmissionUncertain("review is missing or unresolved")
-        return self._history(root, identity, render, completed=True)
+        return self._history(root, identity, render, completed=True, validate=validate)
 
     def advance(self, root: Path, target, *, guard: Callable[[], bool], render, interpret, fence=None) -> dict:
         """One observation or submission per call. Only the project can interpret a decision."""
@@ -478,7 +478,7 @@ class Review:
         self._check_event(root, key, event, parent, index, spent, prompt, previous)
         return self._result(event, spent + size)
 
-    def _history(self, root, identity, render, *, completed=False):
+    def _history(self, root, identity, render, *, completed=False, validate=None):
         run = identity["run"]
         history, spent, parent = [], 0, identity["contract"]
         tail, previous = [], None
@@ -493,6 +493,8 @@ class Review:
                 raise BrowserSubmissionUncertain("missing approved prompt projection")
             key = f"review:{run}:{index}"
             previous, turn = self._check_event(root, key, event, parent, index, spent, prompt, previous)
+            if validate is not None and validate(event["decision"], tuple(history)) is not True:
+                raise BrowserSubmissionUncertain("project policy rejected the saved decision")
             tail.append(turn)
             spent += event["prompt_bytes"]
             if event["decision"]["action"] != "continue" or index == self.turns:

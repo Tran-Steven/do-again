@@ -218,7 +218,14 @@ class ProjectExchangeTests(unittest.TestCase):
             return {p.name: p.read_bytes() for p in self.root.iterdir() if p.is_file()}
         before = files()
         with patch.object(runtime, "_answer_state", side_effect=AssertionError("verification reopened browser")):
-            self.assertEqual(review.verify_completed(self.root, render=self.render), final)
+            checked = []
+            def accept(decision, history):
+                checked.append((decision["seen"], len(history)))
+                return True
+            self.assertEqual(review.verify_completed(self.root, render=self.render, validate=accept), final)
+            self.assertEqual(checked, [(1, 0), (2, 1)])
+            with self.assertRaisesRegex(BrowserSubmissionUncertain, "project policy"):
+                review.verify_completed(self.root, render=self.render, validate=lambda row, prior: not prior)
             with self.assertRaises(BrowserSubmissionUncertain):
                 review.verify_completed(self.root, render=lambda history: self.render(history).replace("#8", "#9"))
         self.assertEqual(files(), before)
