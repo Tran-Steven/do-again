@@ -7,16 +7,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from do_again.core import control
 from do_again.core.agent import Agent
 from do_again.core.schema import OperatorError
 from do_again.platforms.base import PlatformInfo
 from do_again.service import daemon, liveness, runtime
 from do_again.service.runtime import (
     ServiceError,
-    _config_branch,
-    _config_browser_enabled,
-    _config_policy_source,
-    _config_remote,
     _default_policy,
     _launchd_plist,
     _posix_launcher_text,
@@ -210,7 +207,7 @@ class ServiceRuntimeTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ServiceError, "unsafe control branch"):
-                _config_branch(repo)
+                runtime_layout(repo)
 
     def test_browser_flag_is_explicit_and_boolean(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -219,12 +216,12 @@ class ServiceRuntimeTests(unittest.TestCase):
             (repo / "do-again.toml").write_text(
                 '[do_again]\nbrowser = true\n', encoding="utf-8"
             )
-            self.assertTrue(_config_browser_enabled(repo))
+            self.assertTrue(runtime_layout(repo).browser_enabled)
             (repo / "do-again.toml").write_text(
                 '[do_again]\nbrowser = "yes"\n', encoding="utf-8"
             )
             with self.assertRaisesRegex(ServiceError, "browser must be true or false"):
-                _config_browser_enabled(repo)
+                runtime_layout(repo)
 
     def test_custom_remote_is_read_from_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -236,7 +233,41 @@ class ServiceRuntimeTests(unittest.TestCase):
                 'remote = "automation"\n',
                 encoding="utf-8",
             )
-            self.assertEqual(_config_remote(repo), "automation")
+            self.assertEqual(runtime_layout(repo).remote, "automation")
+
+    def test_project_layout_cannot_mix_two_edits_and_wakes_read_the_next_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            path = repo / "do-again.toml"
+            path.write_text('[do_again]\ncontrol_branch="first"\nremote="alpha"\nbrowser=false\n')
+            read = control.read_record_bytes
+
+            def change(file):
+                raw = read(file)
+                path.write_text('[do_again]\ncontrol_branch="second"\nremote="beta"\nbrowser=true\n')
+                return raw
+
+            with patch.object(control, "read_record_bytes", side_effect=change) as reads:
+                layout = runtime_layout(repo)
+            reads.assert_called_once_with(path)
+            self.assertEqual((layout.branch, layout.remote, layout.browser_enabled), ("first", "alpha", False))
+            current = liveness._settings(repo)
+            self.assertEqual((current["control_branch"], current["remote"], current["browser"]), ("second", "beta", True))
+
+    def test_indirect_or_invalid_settings_never_default_to_another_control_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            path = repo / "do-again.toml"
+            for raw in ('[do_again]\nremote=1', '[do_again]\ncontrol_branch=false', '[do_again]\nbrowser=1'):
+                path.write_text(raw)
+                with self.subTest(raw=raw), self.assertRaises(ServiceError):
+                    runtime_layout(repo)
+                with self.assertRaises(OperatorError):
+                    liveness._settings(repo)
+            path.unlink()
+            path.mkdir()
+            with self.assertRaises(ServiceError):
+                runtime_layout(repo)
 
     def test_invalid_remote_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -249,7 +280,7 @@ class ServiceRuntimeTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ServiceError, "invalid Git remote"):
-                _config_remote(repo)
+                runtime_layout(repo)
 
     def test_custom_policy_source_is_project_scoped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,7 +294,7 @@ class ServiceRuntimeTests(unittest.TestCase):
                 'policy = "policy.json"\n',
                 encoding="utf-8",
             )
-            self.assertEqual(_config_policy_source(repo), policy.resolve())
+            self.assertEqual(runtime_layout(repo).policy_source, policy.resolve())
 
     def test_custom_policy_cannot_escape_repository(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -279,7 +310,7 @@ class ServiceRuntimeTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ServiceError, "inside the repository"):
-                _config_policy_source(repo)
+                runtime_layout(repo)
 
     def test_runtime_layout_is_stable_and_project_scoped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

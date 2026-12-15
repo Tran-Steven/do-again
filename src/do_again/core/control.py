@@ -10,6 +10,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import tomllib
 from urllib.parse import urlsplit
 
 from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint, unique_object
@@ -163,6 +164,38 @@ def read_record_bytes(path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> bytes
 
 def read_record(path: Path, *, limit: int = CONTROL_RECORD_BYTES) -> dict:
     return decode_record(read_record_bytes(path, limit=limit))
+
+
+def project_settings(repo: Path) -> dict:
+    """Read one coherent snapshot for layout, wake and handoff decisions."""
+    path = repo / "do-again.toml"
+    try:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            raw = b""
+        else:
+            raw = read_record_bytes(path)
+    except OSError as exc:
+        raise OperatorError("unreadable Do Again config") from exc
+    try:
+        settings = tomllib.loads(raw.decode("utf-8")).get("do_again", {})
+    except (ValueError, RecursionError) as exc:
+        raise OperatorError("invalid Do Again config") from exc
+    if not isinstance(settings, dict):
+        raise OperatorError("invalid [do_again] config section")
+    for key, default, error in (
+        ("control_branch", "operator-control", "invalid or unsafe control branch"),
+        ("remote", "origin", "invalid Git remote"),
+    ):
+        value = settings.get(key, default)
+        if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._/][A-Za-z0-9._/-]{0,119}", value.strip())
+                or ".." in value or key == "control_branch" and value.strip() in {"main", "master", "trunk"}):
+            raise OperatorError(error)
+        settings[key] = value.strip()
+    if type(settings.setdefault("browser", False)) is not bool:
+        raise OperatorError("browser must be true or false in [do_again]")
+    return settings
 
 
 def read_journal(path: Path, label: str, *, limit: int = CONTROL_RECORD_BYTES) -> dict:

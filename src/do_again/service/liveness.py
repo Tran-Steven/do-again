@@ -5,13 +5,13 @@ import json
 import re
 import subprocess
 import time
-import tomllib
 from pathlib import Path
 from typing import Any
 
 from ..browser import cdp
 from ..browser import runtime as browser
 from ..core.agent import Agent
+from ..core.control import project_settings
 from ..core.progress import STOP_STATES, QueueSnapshot, queue_snapshot, read_record, reviewed_progress
 from ..core.persistence import reserve_bytes
 from ..core.schema import OperatorError, atomic_json, canonical_json, checked_ci, request_fingerprint, unique_object
@@ -19,13 +19,7 @@ from . import wakes
 
 
 def _settings(repo: Path) -> dict[str, Any]:
-    path = repo / "do-again.toml"
-    if not path.is_file():
-        return {"continuous": False}
-    content = tomllib.loads(path.read_text(encoding="utf-8"))
-    section = content.get("do_again", {})
-    if not isinstance(section, dict):
-        raise ValueError("invalid do-again configuration")
+    section = project_settings(repo)
     enabled = section.get("continuous", False)
     report = section.get("report_stalls", False)
     if not isinstance(enabled, bool) or not isinstance(report, bool):
@@ -39,9 +33,9 @@ def _settings(repo: Path) -> dict[str, Any]:
         raise ValueError("liveness intervals must be at least 60 seconds")
     return {
         "continuous": enabled,
-        "browser": section.get("browser", False),
-        "control_branch": str(section.get("control_branch", "operator-control")).strip(),
-        "remote": str(section.get("remote", "origin")).strip(),
+        "browser": section["browser"],
+        "control_branch": section["control_branch"],
+        "remote": section["remote"],
         "report_stalls": report,
         "issue_repo": issue_repo,
         "idle_seconds": idle_seconds,

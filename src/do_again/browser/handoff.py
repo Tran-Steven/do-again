@@ -7,13 +7,12 @@ from pathlib import Path
 import re
 import subprocess
 import time
-import tomllib
 from typing import Callable
 from urllib.parse import urlsplit
 
 from ..core.control import (
     CONTROL_STATUS, clean_control_head, control_git, decode_record, queue_stamps, read_record_bytes,
-    verified_control_address,
+    project_settings, verified_control_address,
 )
 from ..core.progress import STOP_STATES, cancellation_records, latest_goal, ordered_requests, receipt_status, receipt_time
 from ..core.schema import OperatorError, checked_ci, checked_review_notice, ordinary_summary, request_fingerprint
@@ -140,15 +139,11 @@ def _git(repo, *args):
 def rollover_head(repo: Path, control: Path, record: dict, poll_head: PollHead | None) -> str:
     """Require the bound linked worktree and a clean, positively identified control tip."""
     try:
-        path = repo / "do-again.toml"
-        config = tomllib.loads(path.read_text(encoding="utf-8")).get("do_again", {}) if path.is_file() else {}
-        if not isinstance(config, dict):
-            raise BrowserError("invalid rollover configuration")
-        branch = str(config.get("control_branch", "operator-control")).strip()
-        remote = str(config.get("remote", "origin")).strip()
+        config = project_settings(repo)
+        branch, remote = config["control_branch"], config["remote"]
         current = _git(repo, "branch", "--show-current")
         if (record.get("repo") != str(repo.resolve()) or record.get("control_branch") != branch
-                or current is None or branch in ("main", "master", "trunk", current)
+                or current is None or branch == current
                 or _git(repo, "check-ref-format", "--branch", branch) != branch
                 or verified_control_address(repo, control, remote) != record.get("remote_url")):
             raise BrowserError("rollover control does not match the bound project")

@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import time
-import tomllib
 from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
@@ -26,7 +25,9 @@ from ..browser import (
     stop_if_unused,
 )
 from ..core.agent import Agent
-from ..core.control import CONTROL_STATUS, clean_control_head, origin_address, read_record_bytes, verified_control_address
+from ..core.control import (
+    CONTROL_STATUS, clean_control_head, origin_address, project_settings, read_record_bytes, verified_control_address,
+)
 from ..core.schema import OperatorError
 from ..supervisor.admission import reject_legacy_runtime
 from ..platforms.detect import detect_platform
@@ -91,61 +92,17 @@ def find_repo(path: str | Path = ".") -> Path:
     return Path(proc.stdout.strip()).resolve()
 
 
-def _project_config(repo: Path) -> dict[str, Any]:
-    config = repo / "do-again.toml"
-    if not config.is_file():
-        return {}
-    try:
-        value = tomllib.loads(config.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ServiceError(f"invalid Do Again config: {config}: {exc}") from exc
-    section = value.get("do_again", {})
-    if not isinstance(section, dict):
-        raise ServiceError(f"invalid [do_again] config section: {config}")
-    return section
-
-
-def _config_branch(repo: Path) -> str:
-    section = _project_config(repo)
-    branch = str(section.get("control_branch", "operator-control")).strip()
-    if (
-        not re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", branch)
-        or branch.startswith("-")
-        or ".." in branch
-        or branch in {"main", "master", "trunk"}
-    ):
-        raise ServiceError(f"invalid or unsafe control branch: {branch!r}")
-
+def _config_branch(repo: Path, branch: str) -> str:
     check = _run(["git", "check-ref-format", "--branch", branch], check=False)
     if check.returncode != 0:
-        raise ServiceError(f"invalid control branch: {branch!r}")
-
-    current = _run(
-        ["git", "-C", str(repo), "branch", "--show-current"],
-        check=False,
-    )
+        raise ServiceError("invalid control branch")
+    current = _run(["git", "-C", str(repo), "branch", "--show-current"], check=False)
     if current.returncode == 0 and current.stdout.strip() == branch:
-        raise ServiceError(
-            f"control branch must be dedicated and cannot be the checked-out branch: {branch!r}"
-        )
+        raise ServiceError("control branch must be dedicated and cannot be the checked-out branch")
     return branch
 
 
-def _config_remote(repo: Path) -> str:
-    section = _project_config(repo)
-    remote = str(section.get("remote", "origin")).strip()
-    if (
-        not remote
-        or remote.startswith("-")
-        or not re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", remote)
-        or ".." in remote
-    ):
-        raise ServiceError(f"invalid Git remote: {remote!r}")
-    return remote
-
-
-def _config_policy_source(repo: Path) -> Path | None:
-    section = _project_config(repo)
+def _config_policy_source(repo: Path, section: dict) -> Path | None:
     raw = section.get("policy")
     if raw is None or not str(raw).strip():
         return None
@@ -161,20 +118,17 @@ def _config_policy_source(repo: Path) -> Path | None:
         raise ServiceError(f"configured policy does not exist: {source}")
     return source
 
-def _config_browser_enabled(repo: Path) -> bool:
-    section = _project_config(repo)
-    raw = section.get("browser", False)
-    if isinstance(raw, bool):
-        return raw
-    raise ServiceError("browser must be true or false in [do_again]")
-
 
 def runtime_layout(repo: Path) -> RuntimeLayout:
     repo = repo.resolve()
-    branch = _config_branch(repo)
-    remote = _config_remote(repo)
-    policy_source = _config_policy_source(repo)
-    browser_enabled = _config_browser_enabled(repo)
+    try:
+        section = project_settings(repo)
+    except OperatorError as exc:
+        raise ServiceError(str(exc)) from exc
+    branch = _config_branch(repo, section["control_branch"])
+    remote = section["remote"]
+    policy_source = _config_policy_source(repo, section)
+    browser_enabled = section["browser"]
     key = hashlib.sha256(str(repo).encode("utf-8")).hexdigest()[:12]
     label = f"io.github.tran-steven.do-again.{key}"
     home = Path(os.environ.get("DO_AGAIN_HOME", str(Path.home() / ".do_again"))).expanduser().resolve()
