@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 
-TOOL = Path(__file__).resolve().parents[1] / "tools" / "agent_soak.py"
+TOOL = Path(__file__).resolve().parents[2] / "tools" / "agent_soak.py"
 SPEC = importlib.util.spec_from_file_location("agent_soak", TOOL)
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)

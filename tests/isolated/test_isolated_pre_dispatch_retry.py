@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-import test_isolated_planner as planner_fixtures
+from . import test_isolated_planner as planner_fixtures
 from receipt_fixture import isolated_sender
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain

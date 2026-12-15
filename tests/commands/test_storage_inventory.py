@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "storage_inventory.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "storage_inventory.py"
 SPEC = importlib.util.spec_from_file_location("storage_inventory", SCRIPT)
 assert SPEC and SPEC.loader
 module = importlib.util.module_from_spec(SPEC)

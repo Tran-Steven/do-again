@@ -119,7 +119,7 @@ class DependencyBrokerTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         package = self.root/'install/current/package/do_again'
-        shutil.copytree(Path(__file__).resolve().parents[1]/'src/do_again',package,
+        shutil.copytree(Path(__file__).resolve().parents[2]/'src/do_again',package,
                         ignore=shutil.ignore_patterns('__pycache__'))
         self.repo = self.root/'worktree';self.repo.mkdir()
         self.content, self.artifact = wheel_fixture()

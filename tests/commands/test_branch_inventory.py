@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "branch_inventory.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "branch_inventory.py"
 SPEC = importlib.util.spec_from_file_location("branch_inventory", SCRIPT)
 assert SPEC and SPEC.loader
 inventory_module = importlib.util.module_from_spec(SPEC)

@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 from do_again.core.executor import LocalExecutor
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now, validate_request
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def git(repo: Path, *args: str) -> None:

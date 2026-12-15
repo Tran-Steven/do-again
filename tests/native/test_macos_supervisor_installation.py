@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 @unittest.skipUnless(os.name=='posix','macOS installer uses POSIX identity modules')
 class InstallationTests(unittest.TestCase):
     def setUp(self):
-        spec=importlib.util.spec_from_file_location('installer',Path(__file__).resolve().parents[1]/'tools/macos_supervisor_install.py')
+        spec=importlib.util.spec_from_file_location('installer',Path(__file__).resolve().parents[2]/'tools/macos_supervisor_install.py')
         self.module=importlib.util.module_from_spec(spec);spec.loader.exec_module(self.module)
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name)
@@ -58,7 +58,7 @@ class InstallationTests(unittest.TestCase):
             chown.assert_not_called()
 
     def test_preparation_refuses_dirty_source_before_runtime_or_identity_mutation(self):
-        spec=importlib.util.spec_from_file_location('preparer',Path(__file__).resolve().parents[1]/'tools/prepare_macos_supervisor.py')
+        spec=importlib.util.spec_from_file_location('preparer',Path(__file__).resolve().parents[2]/'tools/prepare_macos_supervisor.py')
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         with patch.object(module,'git',return_value=' M preserved-file'),patch.object(module,'seal_runtime') as runtime:
             with self.assertRaisesRegex(ValueError,'commit and validate'):
@@ -67,7 +67,7 @@ class InstallationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform=='darwin','Apple-signed Git packaging is macOS-only')
     def test_failed_git_signature_removes_unverified_copy(self):
-        spec=importlib.util.spec_from_file_location('failed_git_preparer',Path(__file__).resolve().parents[1]/'tools/prepare_macos_supervisor.py')
+        spec=importlib.util.spec_from_file_location('failed_git_preparer',Path(__file__).resolve().parents[2]/'tools/prepare_macos_supervisor.py')
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         with patch.object(module.subprocess,'run',side_effect=ValueError('signature rejected')):
             with self.assertRaisesRegex(ValueError,'signature rejected'):
@@ -77,7 +77,7 @@ class InstallationTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform=='darwin','Apple-signed Git packaging is macOS-only')
     def test_sealed_git_runs_without_developer_tool_launcher(self):
         import subprocess
-        spec=importlib.util.spec_from_file_location('git_preparer',Path(__file__).resolve().parents[1]/'tools/prepare_macos_supervisor.py')
+        spec=importlib.util.spec_from_file_location('git_preparer',Path(__file__).resolve().parents[2]/'tools/prepare_macos_supervisor.py')
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         sealed=module.seal_git(self.root)
         binary=self.root/'runtimes/git/bin/git'
@@ -135,7 +135,7 @@ class InstallationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform=='darwin','native relocation requires macOS tools')
     def test_sealed_runtime_does_not_import_host_packages_or_framework(self):
-        spec=importlib.util.spec_from_file_location('preparer',Path(__file__).resolve().parents[1]/'tools/prepare_macos_supervisor.py')
+        spec=importlib.util.spec_from_file_location('preparer',Path(__file__).resolve().parents[2]/'tools/prepare_macos_supervisor.py')
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         # CI setup-python commonly uses a non-framework distribution. The
         # production builder rejects it; relocation runs on supported frameworks.

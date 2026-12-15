@@ -23,7 +23,7 @@ from do_again.supervisor.authority import AuthorityRegistry
 from do_again.supervisor.macos_server import worktree_authority
 from receipt_fixture import ReceiptSurface
 
-SOURCE = Path(__file__).resolve().parents[1]
+SOURCE = Path(__file__).resolve().parents[2]
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX fixture packaging")
