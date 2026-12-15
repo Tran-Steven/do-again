@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from do_again.core.executor import LocalExecutor
 
+import json
 import subprocess
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from do_again.core.agent import Agent
-from do_again.core.schema import atomic_json
+from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -63,7 +64,6 @@ class AgentSyncTests(unittest.TestCase):
         return [call.args[0] for call in spy.call_args_list]
 
     def test_isolated_observation_cannot_publish_a_local_only_commit(self):
-        from do_again.core.schema import OperatorError
         self.agent.policy["allowed_operations"] = ["isolated_patch"]
         git(self.seed, "commit", "--allow-empty", "-m", "remote progress")
         git(self.seed, "push", "relay", "operator-control")
@@ -79,6 +79,95 @@ class AgentSyncTests(unittest.TestCase):
         self.assertNotIn("rebase", self.commands(spy))
         self.assertEqual(git(self.control, "rev-parse", "HEAD"), local_head)
         self.assertEqual(git(self.bare, "rev-parse", "operator-control"), remote_head)
+
+    def test_isolated_staging_after_sync_is_left_alone(self):
+        self.agent.policy["allowed_operations"] = ["isolated_patch"]
+        base = git(self.bare, "rev-parse", "operator-control")
+        target = Path("automation/do_again/agent_status.json")
+        sync = self.agent.sync
+
+        def concurrent_staging():
+            confirmed = sync()
+            (self.control / "foreign.txt").write_text("other work\n")
+            git(self.control, "add", "foreign.txt")
+            return confirmed
+
+        with patch.object(self.agent, "sync", side_effect=concurrent_staging), self.assertRaises(OperatorError):
+            self.agent.publish_json(target, {"state": "ready"}, "isolated status")
+        self.assertEqual(git(self.bare, "rev-parse", "operator-control"), base)
+        self.assertEqual(git(self.control, "diff", "--cached", "--name-only"), "foreign.txt")
+        self.assertFalse((self.control / target).exists())
+
+    def test_isolated_push_cannot_publish_a_concurrent_local_commit(self):
+        self.agent.policy["allowed_operations"] = ["isolated_patch"]
+        base = git(self.bare, "rev-parse", "operator-control")
+        target = Path("automation/do_again/agent_status.json")
+        run = self.agent.git
+
+        def race(*args, **kwargs):
+            if args[0] == "push":
+                (self.control / "foreign.txt").write_text("local only\n")
+                git(self.control, "add", "foreign.txt")
+                git(self.control, "commit", "-qm", "unrelated commit")
+            return run(*args, **kwargs)
+
+        with patch.object(self.agent, "git", side_effect=race) as spy, self.assertRaises(OperatorError):
+            self.agent.publish_json(target, {"state": "ready"}, "isolated status")
+        remote = git(self.bare, "rev-parse", "operator-control")
+        self.assertEqual(git(self.bare, "rev-parse", remote + "^"), base)
+        self.assertEqual(git(self.bare, "diff", "--name-only", base, remote), target.as_posix())
+        self.assertEqual(json.loads(git(self.bare, "show", f"{remote}:{target.as_posix()}")), {"state": "ready"})
+        self.assertEqual(git(self.control, "log", "-1", "--format=%s"), "unrelated commit")
+        self.assertEqual((self.control / "foreign.txt").read_text(), "local only\n")
+        self.assertNotIn("reset", self.commands(spy))
+        self.assertEqual(self.commands(spy).count("push"), 1)
+
+    def test_lost_isolated_push_response_is_proved_from_remote_without_second_push(self):
+        self.agent.policy["allowed_operations"] = ["isolated_patch"]
+        run = self.agent.git
+
+        def lose_response(*args, **kwargs):
+            result = run(*args, **kwargs)
+            if args[0] == "push":
+                raise subprocess.TimeoutExpired("git push", timeout=90)
+            return result
+
+        path = Path("automation/do_again/agent_status.json")
+        with patch.object(self.agent, "git", side_effect=lose_response) as spy:
+            self.agent.publish_json(path, {"state": "ready"}, "isolated status")
+            self.agent.publish_json(path, {"state": "ready"}, "isolated status")
+        self.assertEqual(self.commands(spy).count("push"), 1)
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), git(self.bare, "rev-parse", "operator-control"))
+        self.assertEqual(json.loads((self.control / path).read_bytes()), {"state": "ready"})
+
+    def test_isolated_claim_loser_observes_winner_without_reset_or_retry(self):
+        self.agent.policy["allowed_operations"] = ["isolated_patch"]
+        rid = "isolated-" + "a" * 24
+        request = dict(request_id=rid, operation="isolated_patch", schema_version=1, args={"manifest": {}})
+        queued = Path("automation/do_again/requests") / (rid + ".json")
+        atomic_json(self.seed / queued, request)
+        git(self.seed, "add", str(queued))
+        git(self.seed, "commit", "-qm", "queue request")
+        git(self.seed, "push", "relay", "operator-control")
+        claim = self.agent.claim_relative(rid)
+        winner = dict(schema_version=1, request_id=rid, request_fingerprint=request_fingerprint(request),
+                      agent_instance_id="winner", host="fixture", pid=123, claimed_at_utc=utc_now().isoformat())
+        run = self.agent.git
+
+        def race(*args, **kwargs):
+            if args[0] == "push":
+                atomic_json(self.seed / claim, winner)
+                git(self.seed, "add", str(claim))
+                git(self.seed, "commit", "-qm", "rival claim")
+                git(self.seed, "push", "relay", "operator-control")
+            return run(*args, **kwargs)
+
+        with patch.object(self.agent, "git", side_effect=race) as spy:
+            self.assertFalse(self.agent.acquire_remote_claim(request))
+        self.assertEqual(self.agent.claim_payload(rid), winner)
+        self.assertEqual(git(self.control, "rev-parse", "HEAD"), git(self.seed, "rev-parse", "HEAD"))
+        self.assertNotIn("reset", self.commands(spy))
+        self.assertEqual(self.commands(spy).count("push"), 1)
 
     def test_idle_sync_skips_fetch_and_push(self):
         with patch.object(self.agent, "git", wraps=self.agent.git) as spy:

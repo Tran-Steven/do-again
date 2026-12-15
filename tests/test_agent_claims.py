@@ -93,8 +93,8 @@ class IsolatedControlEvidenceTests(unittest.TestCase):
         self.assertEqual(self.agent.receipt_payload(self.rid), self.receipt)
 
     def test_publication_cannot_overwrite_changed_or_malformed_evidence(self):
+        self.agent.sync.return_value = "a" * 40
         atomic_json(self.receipt_path, self.receipt)
-        self.agent.publish_receipt(self.receipt)
         with patch("do_again.core.agent.time.sleep"), self.assertRaises(OperatorError):
             self.agent.publish_receipt(dict(self.receipt, state="failed"))
         self.assertEqual(self.agent.receipt_payload(self.rid), self.receipt)

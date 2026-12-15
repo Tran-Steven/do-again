@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import uuid
@@ -20,7 +21,6 @@ from typing import Any, Callable
 
 from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
-from .persistence import reserve_bytes
 from .schema import (
     OperatorError,
     REQUEST_ID_RE,
@@ -173,7 +173,7 @@ class Agent:
                 )
         return proc.stdout
 
-    def sync(self) -> None:
+    def sync(self) -> str | None:
         status = self.require_git("status", "--porcelain")
         if status.strip():
             raise OperatorError("operator control worktree is dirty")
@@ -188,14 +188,20 @@ class Agent:
             raise OperatorError(f"control branch {self.branch!r} is missing from remote {self.remote!r}")
         local_head = self.require_git("rev-parse", "HEAD").strip()
         if matches[0] == local_head:
-            return
-        self.require_git("fetch", "--quiet", self.remote, self.branch)
-        fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
+            return local_head if self._isolated() else None
         if self._isolated():
+            self.require_git("fetch", "--quiet", "--no-tags", self.remote, remote_ref)
+            fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
+            if fetched_head != matches[0]:
+                raise OperatorError("isolated control changed during synchronization")
             if self.git("merge-base", "--is-ancestor", local_head, fetched_head).returncode:
                 raise OperatorError("isolated control contains local-only commits; reconcile before publishing")
-            self.require_git("merge", "--ff-only", "--no-edit", fetched_head)
-            return
+            self.require_git("merge", "--ff-only", "--no-edit", "--no-autostash", "--no-overwrite-ignore", fetched_head)
+            if self.require_git("rev-parse", "HEAD").strip() != fetched_head:
+                raise OperatorError("isolated control changed during fast-forward")
+            return fetched_head
+        self.require_git("fetch", "--quiet", self.remote, self.branch)
+        fetched_head = self.require_git("rev-parse", "FETCH_HEAD").strip()
         self.require_git("rebase", fetched_head)
         if self.require_git("rev-parse", "HEAD").strip() == fetched_head:
             return
@@ -206,12 +212,14 @@ class Agent:
             self.require_git("push", self.remote, f"HEAD:{self.branch}", timeout=90)
 
     def publish_json(self, relative: Path, value: dict[str, Any], message: str) -> None:
+        if self._isolated():
+            self._publish_isolated(self.sync(), relative, value, message)
+            return
         for attempt in range(4):
             try:
                 self.sync()
                 target = self.control_worktree / relative
-                if not self._write_control(target, value):
-                    return
+                atomic_json(target, value)
                 self.require_git("add", str(relative))
                 commit = self.git("commit", "-m", message, timeout=60)
                 if commit.returncode != 0:
@@ -327,19 +335,64 @@ class Agent:
             raise OperatorError("invalid isolated receipt")
         return value
 
-    def _write_control(self, target: Path, value: dict) -> bool:
-        if self._isolated():
-            existing = self._control_stat(target)
-            if target.parent in {self.requests_dir, self.receipts_dir, self.claims_dir}:
-                if existing is not None:
-                    if request_fingerprint(self._isolated_record(target)) == request_fingerprint(value):
-                        return False
-                    raise OperatorError("isolated control evidence already exists with different contents")
-                raw = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-                reserve_bytes(target, raw.replace("\n", os.linesep).encode("utf-8"))
+    def _publish_isolated(self, base: str, relative: Path, value: dict, message: str) -> bool:
+        """Build a single-path child of the observed remote tip without staging anyone's work."""
+        name = relative.as_posix()
+        if (not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base)
+                or not re.fullmatch(r"automation/do_again/[\w./-]+[.]json", name) or ".." in relative.parts):
+            raise OperatorError("invalid isolated publication scope")
+        target = self.control_worktree / relative
+        existing = self._control_stat(target)
+        immutable = target.parent in {self.requests_dir, self.receipts_dir, self.claims_dir}
+        if immutable and existing is not None:
+            if request_fingerprint(self._isolated_record(target)) != request_fingerprint(value):
+                raise OperatorError("isolated control evidence already exists with different contents")
+        raw = (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
+        with tempfile.TemporaryDirectory(prefix="do-again-index-") as directory:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"), GIT_NO_REPLACE_OBJECTS="1",
+                       GIT_NO_LAZY_FETCH="1")
+
+            def git(*args, data=None):
+                result = subprocess.run(["git", "-C", str(self.control_worktree), *args], input=data,
+                                        env=env, capture_output=True, timeout=60)
+                if result.returncode:
+                    raise OperatorError(f"isolated publication failed during {args[0]}")
+                return result.stdout
+
+            blob = git("hash-object", "-w", "--stdin", data=raw).decode().strip()
+            expected = f"100644 blob {blob}\t{name}\0".encode()
+            entry = git("ls-tree", "-z", base, "--", name)
+            if entry == expected:
                 return True
-        atomic_json(target, value)
-        return True
+            if immutable and (existing is not None or entry):
+                raise OperatorError("isolated control evidence differs from the synchronized commit")
+            git("read-tree", base)
+            git("update-index", "--add", "--cacheinfo", "100644", blob, name)
+            tree = git("write-tree").decode().strip()
+            commit = git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
+            if (git("rev-list", "--parents", "-1", commit).split() != [commit.encode(), base.encode()]
+                    or git("diff-tree", "-r", "--no-renames", "--name-only", "--no-commit-id", "-z",
+                           base, commit) != name.encode() + b"\0"
+                    or git("ls-tree", "-z", commit, "--", name) != expected
+                    or git("cat-file", "blob", f"{commit}:{name}") != raw):
+                raise OperatorError("isolated publication does not match its reservation")
+
+        if (self.require_git("rev-parse", "HEAD").strip() != base
+                or self.require_git("status", "--porcelain").strip()):
+            raise OperatorError("isolated control changed before publication")
+        try:
+            self.git("push", "--no-follow-tags", self.remote, f"{commit}:refs/heads/{self.branch}", timeout=90)
+        except subprocess.TimeoutExpired:
+            pass
+        observed = self.sync()
+        if observed == commit:
+            return True
+        if target.parent == self.claims_dir:
+            owner = self.claim_payload(target.stem)
+            if (owner and owner["request_fingerprint"] == value["request_fingerprint"]
+                    and owner["agent_instance_id"] != self.instance_id):
+                return False
+        raise OperatorError("isolated publication is uncertain; inspect the remote control branch")
 
     def receipt_exists(self, request_id: str) -> bool:
         if self._isolated():
@@ -396,7 +449,7 @@ class Agent:
         relative = self.claim_relative(request_id)
 
         for attempt in range(5):
-            self.sync()
+            base = self.sync()
             if self._isolated():
                 current = self._isolated_record(self.requests_dir / f"{request_id}.json")
                 if request_fingerprint(current) != fingerprint:
@@ -426,9 +479,10 @@ class Agent:
                 "pid": os.getpid(),
                 "claimed_at_utc": utc_now().isoformat(),
             }
+            if self._isolated():
+                return self._publish_isolated(base, relative, payload, f"Do Again claim {request_id}")
             target = self.control_worktree / relative
-            if not self._write_control(target, payload):
-                return True
+            atomic_json(target, payload)
             self.require_git("add", str(relative))
             commit = self.git(
                 "commit",
