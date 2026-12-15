@@ -128,6 +128,7 @@ class ReceiptSurface:
     def compose(self, target, text, *, focus=False):
         return {
             "url": self.url, "users": 4 + len(self.messages), "last_user_id": f"question-{4+len(self.messages)}",
+            "assistants": 4 + len(self.messages), "last_assistant_id": f"reply-{4+len(self.messages)}",
             "empty": not self.draft, "focused": True, "busy": False, "matches": self.draft == text,
             "surfaces": ["Chat"], "controls": ["GPT-6.2 High"], "matching_users": self.messages.count(text),
             "accepted": self.messages and self.messages[-1] == text,

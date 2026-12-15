@@ -721,6 +721,8 @@ def _ready_to_dispatch(target, text: str, expected: str, route: dict,
         if (not ready.get("matches") or not ready.get("focused") or ready.get("busy")
                 or ready["users"] != before["users"] or ready.get("last_user_id") != before.get("last_user_id")
                 or ready.get("matching_users") != before.get("matching_users")
+                or ready.get("assistants") != before.get("assistants")
+                or ready.get("last_assistant_id") != before.get("last_assistant_id")
                 or observe_route(ready, required_route) != route):
             raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
         if not ready.get("submit_blocked"):
@@ -741,6 +743,7 @@ def send_message(
     evidence: dict | None = None,
     verify_reservation: bool = False,
     dispatch_fence=None,
+    predecessor: dict | None = None,
 ) -> dict[str, Any]:
     if dispatch_fence is not None and (not verify_reservation or before_press is None):
         raise BrowserError("a dispatch fence requires a checked reservation")
@@ -765,6 +768,13 @@ def send_message(
         if before_dispatch is None or evidence is None or not valid_turn_id(getattr(target, "id", None)):
             raise BrowserError("guarded dispatch requires a reservation and evidence")
         _guarded_composer(before, route, required_route)
+    if predecessor is not None and (
+            not verify_reservation or before["users"] != predecessor["prior_user_turns"]
+            or before.get("last_user_id") != predecessor["prior_user_id"]
+            or before.get("assistants") != baseline["count"]
+            or baseline["count"] != predecessor["prior_assistant_turns"]
+            or before.get("last_assistant_id") != predecessor["prior_assistant_id"]):
+        raise BrowserSubmissionUncertain("another turn intervened in this project review")
     if not before.get("empty") or not before.get("focused") or before.get("busy"):
         raise BrowserError("ChatGPT composer is unavailable or contains an existing draft")
     if expected == CHATGPT_URL and (before["users"] or baseline.get("count")):
@@ -779,6 +789,8 @@ def send_message(
                      prior_assistant_turns=baseline.get("count"),
                      prior_user_id=ready.get("last_user_id"), prior_matches=ready.get("matching_users"),
                      required_route=required_route, observed_route=route, prior_user_turns=ready["users"])
+        if predecessor is not None:
+            proof["prior_assistant_id"] = ready["last_assistant_id"]
         if evidence is not None:
             evidence.update(proof)
         if before_dispatch is not None:

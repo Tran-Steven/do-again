@@ -224,6 +224,24 @@ class ProjectExchangeTests(unittest.TestCase):
             self.step(review)
         self.assertEqual(self.ui.enter.call_count, 2)
 
+    def test_review_will_not_continue_on_a_revised_answer_or_interleaved_turn(self):
+        review = self.review()
+        self.assertEqual(self.step(review)["state"], "submitted")
+        self.assertEqual(self.step(review)["state"], "ready")
+        for changes in (dict(latest="edited"), dict(user_id="other"), dict(assistant_id="regenerated")):
+            self.ui.answers.return_value = self.response | changes
+            with self.assertRaisesRegex(BrowserSubmissionUncertain, "no longer current"):
+                self.step(review)
+        self.ui.answers.return_value = self.response
+        for fields in (dict(last_user_id="intervening"), dict(last_assistant_id="regenerated"),
+                       dict(users=6), dict(assistants=6)):
+            before = self.ui.compose(self.ui.target, "")
+            with patch.object(runtime, "_composer_state", return_value=before | fields):
+                with self.assertRaisesRegex(BrowserSubmissionUncertain, "intervened"):
+                    self.step(review)
+        self.ui.enter.assert_called_once()
+        self.assertFalse(self.ui.draft)
+
     def test_loss_of_acceptance_or_active_file_cannot_open_another_submission(self):
         self.deliver()
         next(self.root.glob("*.json")).unlink()

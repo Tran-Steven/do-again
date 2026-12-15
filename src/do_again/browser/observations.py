@@ -89,7 +89,9 @@ def _composer_state(target, text: str, *, focus: bool = False) -> dict:
                   + "const expected = " + json.dumps(text) + ";"
                   + ("if (el && value === '') el.focus({preventScroll:true});" if focus else "")
                   + r"""
+const assistants = messageNodes('assistant');
 return {url:location.href, surfaces, controls, users:users.length,
+        assistants:assistants.length, last_assistant_id:turnId(assistants[assistants.length-1]),
         last_user_id:turnId(lastUser), matching_users:exactTurns(users, expected),
         busy, submit_blocked:submitBlocked, focused:!!el && document.activeElement === el,
         empty:value === '', matches:value === expected,

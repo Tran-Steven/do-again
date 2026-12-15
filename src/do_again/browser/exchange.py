@@ -103,7 +103,7 @@ def _receipt(root: Path, key: str) -> Path:
 
 
 def deliver(root: Path, target, prompt: str, *, key: str, destination: str, route: dict,
-            guard: Callable[[], bool], observe_only: bool = False, fence=None) -> dict:
+            guard: Callable[[], bool], observe_only: bool = False, fence=None, predecessor=None) -> dict:
     """Use one private root per project and one stable key per authorized operation."""
     if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,180}", key)
             or not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > PROMPT_LIMIT
@@ -116,7 +116,7 @@ def deliver(root: Path, target, prompt: str, *, key: str, destination: str, rout
     with exclusive_guard(root / "writer.lock", time.monotonic() + 2) as acquired:
         if not acquired:
             raise BrowserError("project delivery already in progress")
-        return _deliver(root, target, prompt, request, guard, observe_only, fence)
+        return _deliver(root, target, prompt, request, guard, observe_only, fence, predecessor)
 
 
 def _private_root(root, observe_only=False):
@@ -187,7 +187,7 @@ def _accepted_receipt(path):
     return saved
 
 
-def _deliver(root, target, prompt, request, guard, observe_only, fence):
+def _deliver(root, target, prompt, request, guard, observe_only, fence, predecessor):
     owner = _record(root / "review.owner")
     if owner is not None and not request["key"].startswith(f"review:{owner.get('run')}:"):
         raise BrowserSubmissionUncertain("another review still owns this conversation")
@@ -247,7 +247,8 @@ def _deliver(root, target, prompt, request, guard, observe_only, fence):
         result = runtime.send_message(target, prompt, expected_chat_url=request["destination"],
                                       required_route=request["route"], wait_for_response=False,
                                       verify_reservation=True, before_dispatch=reserve, before_press=authorized,
-                                      evidence=proof, dispatch_fence=(lambda: fence(request, proof)) if fence else None)
+                                      evidence=proof, predecessor=predecessor,
+                                      dispatch_fence=(lambda: fence(request, proof)) if fence else None)
         user_id, url = result.get("user_id"), result.get("chat_url")
     current = _record(active)
     if (not current or current.get("request") != request or current.get("dispatch") != proof
@@ -436,7 +437,10 @@ class Review:
         receipt = _accepted_receipt(receipt_path)
         if receipt is None:
             try:
-                deliver(root, target, prompt, fence=fence, **options)
+                previous = None
+                if history and _record(root / "pending.json") is None:
+                    previous = self._previous(root, key, index, target, render(tuple(history[:-1])))
+                deliver(root, target, prompt, predecessor=previous, fence=fence, **options)
             except BrowserSubmissionUncertain:
                 pending = _record(root / "pending.json")
                 if (not pending or pending.get("request", {}).get("key") != key
@@ -488,6 +492,23 @@ class Review:
             history.append(event["decision"])
             parent = request_fingerprint(event)
 
+    @staticmethod
+    def _previous(root, key, index, target=None, prompt=None):
+        path = _receipt(root, f"{key.rsplit(':', 1)[0]}:{index-1}")
+        saved, proof = _accepted_receipt(path), _record(path.with_suffix(".reply"))
+        if not saved or not proof or proof.get("receipt_sha256") != request_fingerprint(saved):
+            raise BrowserSubmissionUncertain("review predecessor is missing")
+        dispatch = saved["dispatch"]
+        if target is not None:
+            observed = stable_reply(target, saved["chat_url"], dispatch, prompt)
+            if (observed is None or observed.user_id != saved["user_id"]
+                    or observed.assistant_id != proof["assistant_id"]
+                    or hashlib.sha256(observed.text.encode()).hexdigest() != proof["reply_sha256"]):
+                raise BrowserSubmissionUncertain("the last reviewed answer is no longer current")
+        return dict(prior_user_turns=dispatch["prior_user_turns"] + 1, prior_user_id=saved["user_id"],
+                    prior_assistant_turns=dispatch["prior_assistant_turns"] + 1,
+                    prior_assistant_id=proof["assistant_id"])
+
     def _check_event(self, root, key, event, parent, index, spent, prompt):
         receipt = _accepted_receipt(_receipt(root, key))
         proof = _record(_receipt(root, key).with_suffix(".reply"))
@@ -514,6 +535,9 @@ class Review:
             raw = prompt.encode()
             expected.update(prompt_bytes=len(raw), prompt_sha256=hashlib.sha256(raw).hexdigest())
         _accepted(receipt, expected)
+        if index > 1 and any(receipt["dispatch"].get(k) != v
+                             for k, v in self._previous(root, key, index).items()):
+            raise BrowserSubmissionUncertain("successive review turns are unrelated")
 
     def _result(self, event, spent):
         index, action = event["index"], event["decision"]["action"]
