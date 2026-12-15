@@ -6,12 +6,11 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
 import socket
 import subprocess
 import sys
 import time
-from contextlib import closing, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
@@ -1000,7 +999,8 @@ def browser_self_test(*, target: cdp.Target | None = None) -> dict[str, Any]:
 
 def _project_browser_dir(repo: Path) -> Path:
     path = browser_paths().root / "project_state" / _project_key(repo)
-    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.parent.is_symlink():
+        raise BrowserError("indirect Chat history directory")
     return path
 
 
@@ -1126,6 +1126,8 @@ def _record_owned_chat(
     *,
     created_reason: str,
     handoff_token: str | None = None,
+    verified_from: str | None = None,
+    history: list[str] | None = None,
 ) -> dict[str, Any]:
     registry = _transition_record(_owned_chat_registry_path(repo))
     owned = archive.owned(registry, repo, _project_key(repo))
@@ -1147,6 +1149,8 @@ def _record_owned_chat(
         if handoff_token:
             existing["handoff_token"] = handoff_token
         chats.append(existing)
+    if verified_from is not None:
+        existing.update(verified_from=verified_from, historical_evidence=history, verified_utc=_utc_now())
     registry = {"schema_version": 1, "chats": chats, "updated_utc": _utc_now()}
     _atomic_json(_owned_chat_registry_path(repo), registry)
     return existing
@@ -1185,47 +1189,10 @@ def _candidate_receipt_evidence(repo: Path, chat_id: str) -> list[dict[str, Any]
     return archive.receipt_index(receipts, {chat_id}).get(chat_id, [])
 
 
-def _dedicated_browser_history_chat_ids() -> list[str]:
-    history = browser_paths().profile / "Default" / "History"
-    if not history.is_file():
-        return []
-    try:
-        with closing(sqlite3.connect(f"{history.as_uri()}?immutable=1", uri=True)) as connection:
-            urls = connection.execute(
-                "SELECT url FROM urls WHERE url LIKE ? ORDER BY last_visit_time DESC LIMIT 5000",
-                ("https://chatgpt.com/c/%",),
-            ).fetchall()
-    except (sqlite3.Error, OSError, ValueError):
-        return []
-    return list(dict.fromkeys(
-        chat_id for (url,) in urls if (chat_id := _chat_id(str(url)))
-    ))
-
-
 def _historical_chat_evidence(repo: Path) -> dict[str, list[str]]:
-    repo = repo.resolve()
-    evidence: dict[str, list[str]] = {}
-
-    def record(url: object, source: str) -> None:
-        chat_id = _chat_id(str(url or ""))
-        if chat_id and source not in evidence.setdefault(chat_id, []):
-            evidence[chat_id].append(source)
-
-    record(project_record(repo).get("previous_chat_url"), "project_previous_chat")
-    record(
-        _read_json(_rollover_transaction_path(repo)).get("predecessor_chat_url"),
-        "rollover_predecessor",
-    )
-    for path in sorted((_project_browser_dir(repo) / "checkpoints").glob("*.json")):
-        try:
-            checkpoint = _read_json(path)
-        except BrowserError:
-            continue
-        if checkpoint.get("repo") == str(repo):
-            record(checkpoint.get("active_chat_url"), f"checkpoint:{path.name}")
-    for chat_id in _dedicated_browser_history_chat_ids():
-        record(f"https://chatgpt.com/c/{chat_id}", "dedicated_browser_history")
-    return evidence
+    return archive.history(repo, project_record(repo).get("previous_chat_url"),
+                           _transition_record(_rollover_transaction_path(repo)).get("predecessor_chat_url"),
+                           _project_browser_dir(repo), browser_paths().profile)
 
 
 def chat_cleanup_inventory(
@@ -1244,54 +1211,9 @@ def chat_cleanup_inventory(
             _check_transitions(repo)
         except BrowserError:
             settled = False
-    rows = []
-    for chat_id, chat in owned.items():
-        active = chat_id in bound
-        archived = chat["archive_state"] == "archived"
-        rows.append({
-            "chat_id": chat_id, "chat_url": chat["chat_url"], "provenance": "owned_registry",
-            "ownership_verified": True, "active_bound": active, "archive_state": chat["archive_state"],
-            "eligible": settled and not active and not archived and (candidate_ids is None or chat_id in selected),
-            "reason": ("currently_bound" if active else "already_archived" if archived else
-                       "unresolved_chat_transition" if not settled else
-                       "outside_selection" if candidate_ids is not None and chat_id not in selected else "verified_owned_inactive"),
-        })
     historical = {} if candidate_ids is not None and selected <= owned.keys() else _historical_chat_evidence(repo)
-    ids = historical if candidate_ids is None else candidate_ids
-    unknown = [identity for identity in dict.fromkeys(ids) if identity not in owned]
     directory = _control_worktree_for_repo(repo) / "automation/do_again/receipts"
-    index = archive.receipt_index(directory, set(unknown))
-    for chat_id in unknown:
-        evidence = index.get(chat_id, [])
-        history = historical.get(chat_id, [])
-        active = chat_id in bound
-        rows.append(
-            {
-                "chat_id": chat_id,
-                "chat_url": f"https://chatgpt.com/c/{chat_id}",
-                "provenance": "historical_candidate",
-                "ownership_verified": False,
-                "active_bound": active,
-                "archive_state": "unverified",
-                "eligible": False,
-                "reason": (
-                    "currently_bound"
-                    if active
-                    else "needs_content_verification"
-                    if evidence or history
-                    else "no_corroborating_receipts"
-                ),
-                "evidence": evidence,
-                "historical_evidence": history,
-            }
-        )
-    return {
-        "schema_version": 1,
-        "repo": str(repo),
-        "active_bound_chat_ids": sorted(bound),
-        "candidates": rows,
-        "generated_utc": _utc_now(),
-    }
+    return archive.inventory(repo, bound, owned, settled, candidate_ids, historical, directory)
 
 
 def archive_queue_status(repo: Path) -> dict[str, Any]:
@@ -1323,55 +1245,17 @@ def queue_verified_archives(
     ):
         raise BrowserError("a predecessor fingerprint requires a single archive target")
     inventory = chat_cleanup_inventory(repo, candidate_ids=candidate_ids)
-    eligible = [row for row in inventory["candidates"] if row.get("eligible")]
+    eligible = {row["chat_id"]: row["chat_url"] for row in inventory["candidates"] if row["eligible"]}
     queue = archive_queue_status(repo)
-    items = list(queue["items"])
-    existing = {str(item.get("chat_id") or ""): item for item in items}
-    queued: list[str] = []
-
+    queued = []
     if apply:
-        for row in eligible:
-            chat_id = str(row["chat_id"])
-            prior = existing.get(chat_id)
-            if prior and prior.get("state") not in {"blocked_active", "blocked_unowned"}:
-                if (predecessor_sha256 is not None and prior.get("state") in {"pending", "retry"}
-                        and "predecessor_sha256" not in prior):
-                    prior["predecessor_sha256"] = predecessor_sha256
-                    queued.append(chat_id)
-                continue
-            item = {
-                "chat_id": chat_id,
-                "chat_url": row.get("chat_url"),
-                "project_key": _project_key(repo),
-                "state": "pending",
-                "attempts": prior.get("attempts", 0) if prior else 0,
-                "queued_utc": _utc_now(),
-                "last_error": None,
-            }
-            if prior and "predecessor_sha256" in prior:
-                item["predecessor_sha256"] = prior["predecessor_sha256"]
-            elif predecessor_sha256 is not None:
-                item["predecessor_sha256"] = predecessor_sha256
-            if prior:
-                items[items.index(prior)] = item
-            else:
-                items.append(item)
-            existing[chat_id] = item
-            queued.append(chat_id)
+        items, queued = archive.enqueue(queue["items"], eligible, _project_key(repo), predecessor_sha256)
         if queued:
             _check_transitions(repo)
-            _atomic_json(
-                _archive_queue_path(repo),
-                {"schema_version": 1, "items": items, "updated_utc": _utc_now()},
-            )
-
-    return {
-        "dry_run": not apply,
-        "eligible_chat_ids": [str(row["chat_id"]) for row in eligible],
-        "queued_chat_ids": queued,
-        "inventory": inventory,
-        "queue": archive_queue_status(repo),
-    }
+            _atomic_json(_archive_queue_path(repo), dict(schema_version=1, items=items, updated_utc=_utc_now()))
+            queue = archive_queue_status(repo)
+    return dict(dry_run=not apply, eligible_chat_ids=list(eligible), queued_chat_ids=queued,
+                inventory=inventory, queue=queue)
 
 
 def _chat_has_bootstrap_markers(
@@ -1386,6 +1270,30 @@ def _chat_has_bootstrap_markers(
     return _bootstrap_acknowledged(target, _bootstrap_header(repo, remote_url, control_branch))
 
 
+@contextmanager
+def _project_tab(repo, record, port, url, *, temporary=False):
+    from .exchange import finish_target, reserve_target
+
+    target = _find_chatgpt_target(port, url)
+    opening = None
+    if target is None:
+        revision = request_fingerprint(handoff.binding_fields(record))
+        try:
+            opening = reserve_target(_project_browser_dir(repo), record["key"], revision, url)
+            target = cdp.create_target(port, url, background=True)
+        except Exception as exc:
+            raise BrowserSubmissionUncertain("inspect the pending project tab opening") from exc
+    live, _ = wait_for_authenticated(port, chat_url=url, timeout=30.0, target=target)
+    check_destination(url, live.url)
+    if live.id != target.id or live.websocket_url != target.websocket_url or project_record(repo) != record:
+        raise BrowserSubmissionUncertain("project tab or binding changed")
+    yield live
+    if opening is not None:
+        if temporary and cdp.close_target(port, live.id) is not True:
+            raise BrowserSubmissionUncertain("inspect the historical Chat tab before retrying")
+        finish_target(*opening)
+
+
 def _verify_historical_chat_ownership(
     repo: Path,
     chat_url: str,
@@ -1397,32 +1305,10 @@ def _verify_historical_chat_ownership(
     control_branch = str(record.get("control_branch") or "operator-control")
     if not remote_url:
         raise BrowserError("project browser record is missing remote_url")
-    target = _find_chatgpt_target(port, chat_url)
-    created = False
-    if target is None:
-        target = cdp.create_target(port, chat_url, background=True)
-        created = True
-    try:
-        live, _ = wait_for_authenticated(
-            port, chat_url=chat_url, timeout=30.0, target=target
-        )
-        check_destination(chat_url, live.url)
-        if live.id != target.id:
-            raise BrowserError("historical Chat tab changed")
-        owned = _chat_has_bootstrap_markers(
-            live,
-            repo=repo,
-            remote_url=remote_url,
-            control_branch=control_branch,
-        )
-        return {
-            "owned": owned,
-            "chat_url": chat_url,
-            "evidence": "bootstrap_markers" if owned else "bootstrap_markers_missing",
-        }
-    finally:
-        if created:
-            cdp.close_target(port, target.id)
+    with _project_tab(repo, record, port, chat_url, temporary=True) as live:
+        owned = _chat_has_bootstrap_markers(live, repo=repo, remote_url=remote_url, control_branch=control_branch)
+        return {"owned": owned, "chat_url": chat_url,
+                "evidence": "bootstrap_markers" if owned else "bootstrap_markers_missing"}
 
 
 @_project_operation
@@ -1460,34 +1346,12 @@ def verify_candidate_chat(
             "receipt_evidence": evidence,
             "historical_evidence": history,
         }
-    _record_owned_chat(
-        repo,
-        f"https://chatgpt.com/c/{chat_id}",
-        created_reason="historical_verified",
-    )
-    registry = _read_json(_owned_chat_registry_path(repo))
-    chats = registry.get("chats") if isinstance(registry.get("chats"), list) else []
-    for row in chats:
-        if str(row.get("chat_id") or "") == chat_id:
-            row["verified_from"] = (
-                "bootstrap_markers_and_receipts" if evidence
-                else "bootstrap_markers_and_history"
-            )
-            row["historical_evidence"] = history
-            row["verified_utc"] = _utc_now()
-            break
-    registry["updated_utc"] = _utc_now()
-    _atomic_json(_owned_chat_registry_path(repo), registry)
-    return {
-        "chat_id": chat_id,
-        "verified": True,
-        "reason": (
-            "bootstrap_markers_and_receipts" if evidence
-            else "bootstrap_markers_and_history"
-        ),
-        "receipt_evidence": evidence,
-        "historical_evidence": history,
-    }
+    if chat_id in _all_bound_chat_ids():
+        raise BrowserError("historical Chat became active during verification")
+    reason = "bootstrap_markers_and_receipts" if evidence else "bootstrap_markers_and_history"
+    _record_owned_chat(repo, f"https://chatgpt.com/c/{chat_id}", created_reason="historical_verified",
+                       verified_from=reason, history=history)
+    return dict(chat_id=chat_id, verified=True, reason=reason, receipt_evidence=evidence, historical_evidence=history)
 
 
 class _PredecessorChanged(BrowserError):
@@ -1558,10 +1422,12 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
                 if port is None:
                     port = int(ensure_browser_running(verify_auth=True)["port"])
                 url = row["chat_url"]
+                item.update(state="opening", last_error=None)
+                persist()
                 created = cdp.create_target(port, url, background=True)
                 live, _ = wait_for_authenticated(port, chat_url=url, timeout=30.0, target=created)
                 check_destination(url, live.url)
-                if live.id != created.id:
+                if live.id != created.id or live.websocket_url != created.websocket_url:
                     raise BrowserError("archive target tab changed")
                 target = live
                 recheck()
@@ -1577,10 +1443,13 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
                 item.update(state="blocked_changed", last_error=str(exc))
             except BrowserSubmissionUncertain:
                 item.update(state="archive_uncertain", last_error="inspect the original archive action before retrying")
-            except BrowserError as exc:
-                item.update(state="retry", last_error=str(exc)[:512])
             except Exception as exc:
-                state = "archive_uncertain" if item.get("state") == "dispatching" else "retry"
+                if item["state"] == "opening" and target is None:
+                    state = "opening_uncertain"
+                elif item["state"] == "dispatching" and not isinstance(exc, BrowserError):
+                    state = "archive_uncertain"
+                else:
+                    state = "retry"
                 item.update(state=state, last_error=type(exc).__name__)
             else:
                 when = _utc_now()
@@ -1590,7 +1459,9 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
                 _atomic_json(registry_path, registry)
             finally:
                 if target is not None and item.get("state") not in {"dispatching", "archive_uncertain"}:
-                    cdp.close_target(port, target.id)
+                    closed = cdp.close_target(port, target.id)
+                    if item["state"] == "retry" and closed is not True:
+                        item.update(state="opening_uncertain", last_error="archive helper tab was not closed")
         persist()
     return archive_queue_status(repo)
 
@@ -1968,25 +1839,8 @@ def ensure_project_chat(
     port = int(ensure_browser_running(verify_auth=True)["port"])
     if not chat_url:
         return _bootstrap_new_chat(repo, record, port)
-    target = _find_chatgpt_target(port, chat_url)
-    opening = None
-    if target is None:
-        from .exchange import reserve_target
-
-        revision = request_fingerprint(handoff.binding_fields(record))
-        try:
-            opening = reserve_target(_project_browser_dir(repo), record["key"], revision, chat_url)
-            target = cdp.create_target(port, chat_url, background=True)
-        except Exception as exc:
-            raise BrowserSubmissionUncertain("inspect the pending project tab opening") from exc
-    live, _ = wait_for_authenticated(port, chat_url=chat_url, timeout=30.0, target=target)
-    check_destination(chat_url, live.url)
-    if target.id != live.id or _check_transitions(repo)[0] != record:
-        raise BrowserSubmissionUncertain("project tab or binding changed during setup")
-    if opening is not None:
-        from .exchange import finish_target
-
-        finish_target(*opening)
+    with _project_tab(repo, record, port, chat_url):
+        _check_transitions(repo)
     return record
 
 

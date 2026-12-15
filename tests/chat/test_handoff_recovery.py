@@ -48,7 +48,7 @@ class RolloverControlTests(unittest.TestCase):
         new = cdp.Target("new", browser.CHATGPT_URL, "", "offline")
         self.create = self.enterContext(patch.object(cdp, "create_target", return_value=new))
         self.enterContext(patch.object(browser, "wait_for_authenticated", return_value=(new, {})))
-        self.enterContext(patch.object(cdp, "close_target"))
+        self.enterContext(patch.object(cdp, "close_target", return_value=True))
         self.enterContext(patch.object(browser.secrets, "token_hex", return_value="fixed-token"))
         self.send = self.enterContext(patch.object(browser, "send_message",
                                       side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixed-token")))
@@ -648,7 +648,7 @@ class HandoffRecoveryTests(unittest.TestCase):
             patch.object(cdp, "create_target", return_value=self.new),
             patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
             patch.object(browser, "send_message", side_effect=send),
-            patch.object(cdp, "close_target"),
+            patch.object(cdp, "close_target", return_value=True),
         ):
             browser._rollover_project_chat(self.repo, record, port=9224)
 

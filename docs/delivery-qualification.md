@@ -87,7 +87,7 @@ Release retires the verified owner directory by rename, checks the owner again a
 
 [Discovery](../src/do_again/browser/archive.py) indexes local receipt candidates in one pass. A substring or historical URL cannot authorize an archive. Verification of a historical conversation requires its original bootstrap or handoff and matching acknowledgment. A selected cleanup never widens to other owned conversations. An empty explicit selection means none.
 
-Before a click, recheck the binding, ownership, queue and target tab. A busy, missing or changed rollover predecessor stays protected. A failure before dispatch can retry. A persisted archive intent with no reliable outcome stays unresolved. Require fresh confirmation before marking the registry and queue archived. Never repeat the successor prompt to fix a failed archive.
+Before a click, recheck the binding, ownership, queue and target tab. A busy, missing or changed rollover predecessor stays protected. The queue persists an opening before requesting a helper tab. A lost response, a redirected target or an unconfirmed close leaves that opening for inspection. A pre-click failure can retry after a verified close. A persisted archive intent with no reliable outcome stays unresolved. Require fresh confirmation before marking the registry and queue archived. Never repeat the successor prompt to fix a failed archive.
 
 ### Claim, cancellation and retry
 

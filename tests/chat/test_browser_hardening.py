@@ -1009,6 +1009,32 @@ class BrowserHardeningTests(unittest.TestCase):
         self.assertFalse(candidate["eligible"])
         self.assertEqual(candidate["reason"], "needs_content_verification")
 
+    def test_inspecting_an_empty_project_creates_no_browser_state(self):
+        self.assertEqual(browser.chat_cleanup_inventory(self.repo)["candidates"], [])
+        self.assertEqual(browser.archive_queue_status(self.repo)["items"], [])
+        self.assertFalse(browser.browser_paths().root.exists())
+
+    def test_lost_archive_tab_opening_cannot_repeat_on_queue_reentry(self):
+        self.bind()
+        for expected, failure in (("opening", SystemExit("crash")), ("opening_uncertain", cdp.CdpError("lost"))):
+            tab = self.archive_tab(expected)
+            scope = dict(candidate_ids=[tab.id])
+            browser.queue_verified_archives(self.repo, apply=True, **scope)
+            with (
+                patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+                patch.object(cdp, "create_target", side_effect=failure) as create,
+                patch.object(browser, "_archive_chat_via_ui") as archive,
+            ):
+                if isinstance(failure, SystemExit):
+                    with self.assertRaises(SystemExit):
+                        browser.process_archive_queue(self.repo, **scope)
+                for _ in range(2):
+                    browser.queue_verified_archives(self.repo, apply=True, **scope)
+                    item = browser.process_archive_queue(self.repo, **scope)["items"][-1]
+                    self.assertEqual((item["state"], item["attempts"]), (expected, 1))
+                create.assert_called_once()
+                archive.assert_not_called()
+
     def test_cleanup_dry_run_never_writes_queue(self):
         self.bind()
         old = "https://chatgpt.com/c/old-owned"
@@ -1181,7 +1207,7 @@ class BrowserHardeningTests(unittest.TestCase):
         ):
             queue = browser.process_archive_queue(self.repo)
         self.assertEqual({row["chat_id"]: row["state"] for row in queue["items"]},
-                         {first.id: "blocked_changed", second.id: "retry"})
+                         {first.id: "blocked_changed", second.id: "opening_uncertain"})
         create.assert_called_once_with(1, second.url, background=True)
         close.assert_not_called()
         archive.assert_not_called()
@@ -1232,7 +1258,7 @@ class BrowserHardeningTests(unittest.TestCase):
             cdp, "create_target", return_value=target
         ), patch.object(browser, "wait_for_authenticated", return_value=(target, {})), patch.object(
             browser, "_archive_chat_via_ui", side_effect=browser.BrowserError("ui changed")
-        ), patch.object(cdp, "close_target"):
+        ), patch.object(cdp, "close_target", return_value=True):
             failed = browser.process_archive_queue(self.repo)
         self.assertEqual(failed["items"][0]["state"], "retry")
         self.assertEqual(failed["items"][0]["attempts"], 1)
