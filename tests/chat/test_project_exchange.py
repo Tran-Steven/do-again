@@ -72,6 +72,19 @@ class ProjectExchangeTests(unittest.TestCase):
             self.receive()
         self.ui.enter.assert_called_once()
 
+    def test_reopened_conversation_uses_the_original_destination_and_message(self):
+        options = {k:v for k,v in self.options.items() if k != "destination"}
+        self.deliver()
+        read = exchange.recover_reply
+        recovered = read(self.root, self.ui.target, self.prompt, **options)
+        self.assertEqual(recovered.user_id, "question-5")
+        self.assertEqual(recovered.assistant_id, "reply-5")
+        with self.assertRaises(BrowserSubmissionUncertain):
+            read(self.root, self.ui.target, self.prompt + " edited", **options)
+        with self.assertRaises(BrowserError):
+            read(self.root, replace(self.ui.target, url=self.ui.url+"-other"), self.prompt, **options)
+        self.ui.enter.assert_called_once()
+
     def test_reconciliation_alone_never_creates_a_dispatch(self):
         with self.assertRaises(BrowserSubmissionUncertain):
             self.receive()

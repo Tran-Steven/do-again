@@ -216,6 +216,17 @@ def _deliver(root, target, prompt, request, guard, observe_only):
     return saved
 
 
+def recover_reply(root: Path, target, prompt: str, *, key: str, route: dict, guard: Callable[[], bool]):
+    """Reopen a prior turn after navigation, using only its original destination and dispatch proof."""
+    _private_root(root, observe_only=True)
+    saved = _accepted_receipt(_receipt(root, key)) or _record(root / "pending.json")
+    request = (saved or {}).get("request") or {}
+    if (request.get("key") != key or request.get("route") != route
+            or request.get("prompt_sha256") != hashlib.sha256(prompt.encode()).hexdigest()):
+        raise BrowserSubmissionUncertain("missing original request for this prompt and route")
+    return receive(root, target, prompt, key=key, destination=request["destination"], route=route, guard=guard)
+
+
 def receive(root: Path, target, prompt: str, *, key: str, destination: str, route: dict,
             guard: Callable[[], bool], bind: Callable[[str], dict] | None = None) -> Reply | None:
     """Never dispatch when looking for a delayed response, including after a restart."""
