@@ -106,6 +106,35 @@ class ProjectExchangeTests(unittest.TestCase):
             with self.assertRaisesRegex(BrowserError, "embedded"):
                 runtime.register_project(repo, chat_url=self.ui.url)
 
+    def test_recovery_never_closes_an_existing_tab_or_reloads_a_draft(self):
+        def refresh():
+            return exchange.reopen(self.root, 9223, self.ui.url, project="test", revision="round-2",
+                                   guard=self.guard, failed_target_id=self.ui.target.id)
+        with patch.object(runtime.cdp, "targets", return_value=[self.ui.target]), patch.object(
+                runtime.cdp, "target_call") as reload, patch.object(runtime.cdp, "close_target") as close:
+            with patch.object(runtime, "_composer_state", return_value=dict(url=self.ui.url, empty=False, busy=False)):
+                with self.assertRaisesRegex(BrowserError, "draft"):
+                    refresh()
+            reload.assert_not_called()
+            with patch.object(runtime, "_composer_state", return_value=dict(url=self.ui.url, empty=True, busy=False)):
+                self.assertIs(refresh(), self.ui.target)
+            reload.assert_called_once_with(self.ui.target, "Page.reload", {"ignoreCache":False}, timeout=10)
+            close.assert_not_called()
+
+    def test_unconfirmed_tab_open_cannot_create_a_second_tab(self):
+        def recover():
+            return exchange.reopen(self.root, 9223, self.ui.url, project="test", revision="round-1",
+                                   guard=self.guard)
+        with patch.object(runtime.cdp, "targets", return_value=[]) as tabs, patch.object(
+                runtime.cdp, "create_target", side_effect=TimeoutError("lost")) as create:
+            with self.assertRaises(TimeoutError):
+                recover()
+            with self.assertRaisesRegex(BrowserError, "previous target"):
+                recover()
+            tabs.return_value = [self.ui.target]
+            self.assertIs(recover(), self.ui.target)
+            create.assert_called_once_with(9223, self.ui.url, background=True)
+
     def test_reconciliation_alone_never_creates_a_dispatch(self):
         with self.assertRaises(BrowserSubmissionUncertain):
             self.receive()

@@ -93,6 +93,8 @@ return {url:location.href, surfaces, controls, users:users.length,
         last_user_id:turnId(lastUser), matching_users:exactTurns(users, expected),
         busy, submit_blocked:submitBlocked, focused:!!el && document.activeElement === el,
         empty:value === '', matches:value === expected,
+        no_editor:document.readyState === 'complete' && !editors.length &&
+            !document.querySelector('textarea,input:not([type="hidden"]),[contenteditable="true"]'),
         accepted:latest === expected};
 })()""")
     state = cdp.evaluate(target, expression, timeout=10, user_gesture=focus)

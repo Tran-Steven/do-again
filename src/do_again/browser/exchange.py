@@ -131,6 +131,41 @@ def _private_root(root, observe_only=False):
         raise BrowserError("project journal must be private")
 
 
+def target_path(state: Path, project: str, revision: str, url: str) -> Path:
+    return state / "target-open" / (request_fingerprint([project, revision, url]) + ".json")
+
+
+def reserve_target(state: Path, project: str, revision: str, url: str) -> None:
+    path = target_path(state, project, revision, url)
+    try:
+        reserve_bytes(path, canonical_json({"opened_for": path.stem, "reserved_at": time.time()}))
+    except FileExistsError:
+        raise BrowserError("reconcile the previous target opening") from None
+
+
+def reopen(root, port, destination, *, project, revision, guard, failed_target_id=None):
+    """Recover one exact destination. An unanswered open can only be observed again."""
+    if not chat_id(destination):
+        raise BrowserError("recovery requires an exact conversation")
+    _private_root(root)
+    with exclusive_guard(root / "writer.lock", time.monotonic() + 2) as acquired:
+        if not acquired or _record(root / "pending.json") is not None:
+            raise BrowserSubmissionUncertain("a delivery still owns the original target")
+        _admit(guard)
+        target = runtime._find_chatgpt_target(port, destination)
+        if target is not None:
+            if target.id == failed_target_id:
+                if _record(root / "review.owner") is not None:
+                    raise BrowserSubmissionUncertain("preserve the outstanding review")
+                runtime._check_predecessor(target, destination, refresh=True)
+                _admit(guard)
+                runtime.cdp.target_call(target, "Page.reload", {"ignoreCache": False}, timeout=10)
+            return target
+        reserve_target(root, project, revision, destination)
+        _admit(guard)
+        return runtime.cdp.create_target(port, destination, background=True)
+
+
 def check_predecessor(root: Path, target, destination: str):
     """Refuse navigation while a review, delivery, response or draft still owns the tab."""
     if root.exists() or root.is_symlink():

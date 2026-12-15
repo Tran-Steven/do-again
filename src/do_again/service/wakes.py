@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from ..browser import runtime
+from ..browser.exchange import reserve_target, target_path
 from ..browser.dispatch import check_destination, verified_dispatch as verified_turn
 from ..browser.errors import BrowserError
 from ..core.agent import Agent
@@ -166,18 +167,6 @@ def generation(status: dict) -> tuple[str, int]:
             or type(status.get("epoch")) is not int or status["epoch"] < 1):
         raise BrowserError("missing accepted goal or operator epoch")
     return revision, status["epoch"]
-
-
-def target_path(state: Path, project: str, revision: str, url: str) -> Path:
-    return state / "target-open" / (request_fingerprint([project, revision, url]) + ".json")
-
-
-def reserve_target(state: Path, project: str, revision: str, url: str) -> None:
-    path = target_path(state, project, revision, url)
-    try:
-        reserve_bytes(path, canonical_json({"opened_for": path.stem, "reserved_at": time.time()}))
-    except FileExistsError:
-        raise BrowserError("reconcile the previous target opening") from None
 
 
 def authority(repo: Path) -> dict:

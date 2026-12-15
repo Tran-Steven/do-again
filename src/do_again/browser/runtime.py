@@ -1657,11 +1657,12 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
         ) from exc
 
 
-def _check_predecessor(target, previous):
+def _check_predecessor(target, previous, *, refresh=False):
     check_destination(previous, target.url)
     state = _composer_state(target, "")
     check_destination(previous, state.get("url"))
-    if state.get("busy") is not False or state.get("empty") is not True:
+    clear = state.get("empty") is True or refresh and state.get("no_editor") is True
+    if state.get("busy") is not False or not clear:
         raise BrowserError("rollover requires an idle predecessor with no draft")
     return state
 
