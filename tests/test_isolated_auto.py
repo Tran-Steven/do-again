@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from receipt_fixture import offline_pass
+from receipt_fixture import isolated_sender, offline_pass
 
 from do_again.browser.errors import BrowserSubmissionUncertain
 from do_again.core.schema import OperatorError
@@ -97,7 +97,7 @@ class BoundedAutoTests(unittest.TestCase):
             return {
                 "chat_url": self.chat,
                 "response": json.dumps({
-                    "request_id": body["request_id"], "acknowledged": True,
+                    "request_id": body["request_id"], "receipt_sha256": body["receipt_sha256"], "acknowledged": True,
                 }),
             }
         return answer
@@ -121,11 +121,61 @@ class BoundedAutoTests(unittest.TestCase):
             "do_again.browser.runtime.wait_for_authenticated",
             return_value=(self.target, {})))
         sent = stack.enter_context(patch(
-            "do_again.browser.runtime.send_message", side_effect=sender))
+            "do_again.browser.runtime.send_message", side_effect=isolated_sender(sender)))
         tested = stack.enter_context(patch(
             "do_again.service.isolated_cycle._docker_test",
             side_effect=offline_pass))
         return sent, tested
+
+    def test_crash_before_ref_update_recovers_exact_index_without_new_dispatch(self):
+        from do_again.service.isolated_sandbox import _git
+        sent, tested = self.browser(self.sender())
+        task = dict(self.task, cycles=1)
+
+        def stop_before_ref(repo, *args, **kwargs):
+            if args[0] == "update-ref":
+                raise InterruptedError("crash after preparing the private commit")
+            return _git(repo, *args, **kwargs)
+
+        with patch("do_again.service.isolated_sandbox._git", side_effect=stop_before_ref):
+            with self.assertRaises(InterruptedError):
+                run_isolated_auto(**task)
+        progress = next((self.state / "isolated-advances").glob("*.json"))
+        prepared = json.loads(progress.read_text())
+        self.assertEqual(prepared["state"], "commit_prepared")
+        path = self.state / "isolated-source" / "app.py"
+        contents = path.read_bytes()
+        path.write_bytes(b"unexpected\n")
+        with self.assertRaisesRegex(OperatorError, "tree changed"):
+            run_isolated_auto(**task)
+        self.assertEqual(path.read_bytes(), b"unexpected\n")
+        path.write_bytes(contents)
+        finished = run_isolated_auto(**task)
+        self.assertEqual(finished["sandbox_head"], prepared["sandbox_commit"])
+        self.assertTrue(json.loads(progress.read_text())["recovered_before_ref_update"])
+        self.assertEqual(sent.call_count, 2)
+        tested.assert_called_once()
+
+    def test_unproven_existing_progress_cannot_claim_completion_or_retry(self):
+        sent, tested = self.browser(self.sender())
+        task = dict(self.task, cycles=1)
+        run_isolated_auto(**task)
+        path = self.state / "isolated-auto.json"
+        ledger = json.loads(path.read_text())
+        for mutation in ({"completed_cycles": True}, {"state": "model_declared_complete"},
+                         {"requests": ["isolated-" + "f" * 24]}, {"identity": dict(ledger["identity"], cycles=True)}):
+            path.write_text(json.dumps(dict(ledger, **mutation)))
+            with self.subTest(mutation=mutation), self.assertRaises(OperatorError):
+                run_isolated_auto(**task)
+        path.write_text(json.dumps(ledger))
+        with self.assertRaisesRegex(OperatorError, "configuration"):
+            run_isolated_auto(**dict(task, control_worktree=self.state / "unrelated"))
+        ack = next((self.state / "receipt-reports").glob("*.json"))
+        ack.write_text(json.dumps(dict(json.loads(ack.read_text()), dispatch={})))
+        with self.assertRaisesRegex(OperatorError, "attest"):
+            run_isolated_auto(**task)
+        self.assertEqual(sent.call_count, 2)
+        tested.assert_called_once()
 
     def test_interrupted_advance_recovers_the_exact_commit_then_continues(self):
         from do_again.core.schema import atomic_json
@@ -157,6 +207,15 @@ class BoundedAutoTests(unittest.TestCase):
         self.assertEqual(result["state"], "completed_bounded_cycles")
         self.assertEqual(result["completed_cycles"], 2)
         self.assertEqual(len(result["commits"]), 2)
+        original, first_feedback, next_prompt, _ = (json.loads(item.args[1]) for item in sent.call_args_list)
+        self.assertNotIn("verified_predecessor", original)
+        prior = next_prompt["verified_predecessor"]
+        self.assertEqual(prior["request_id"], first_feedback["request_id"])
+        self.assertEqual(prior["receipt_sha256"], first_feedback["receipt_sha256"])
+        self.assertEqual(prior["applied_head"], result["commits"][0])
+        self.assertEqual(prior["test_report"]["passed"], 1)
+        self.assertEqual(prior["scope"], "offline_patch_only")
+        self.assertNotIn("content", json.dumps(prior))
         self.assertEqual(sent.call_count, 4)
         self.assertEqual(tested.call_count, 2)
         self.assertEqual(
@@ -222,6 +281,10 @@ class BoundedAutoTests(unittest.TestCase):
         self.assertEqual(ledger["state"], "model_declared_complete")
         repeat = run_isolated_auto(**self.task)
         self.assertEqual(repeat["state"], "model_declared_complete")
+        terminal = self.state / "planning-intents" / (repeat["request_id"] + ".json")
+        terminal.write_text(json.dumps(dict(json.loads(terminal.read_text()), response_sha256="c"*64)))
+        with self.assertRaisesRegex(OperatorError, "unverified"):
+            run_isolated_auto(**self.task)
         self.assertEqual(sent.call_count, 3)
         tested.assert_called_once()
 

@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-from ..core.schema import OperatorError, atomic_json
+from ..core.schema import OperatorError, atomic_json, request_fingerprint
 
 IMAGE_RE = re.compile(r"[a-z0-9._/-]+@sha256:[a-f0-9]{64}\Z")
 HEAD_RE = re.compile(r"[a-f0-9]{40,64}\Z")
@@ -355,6 +355,7 @@ def run_isolated_cycle(repo: Path, manifest: dict, *, image: str, output_dir: Pa
             stream.write(patch)
         receipt = {
             "state": "verified_isolated_patch", "source_head": manifest["expected_head"],
+            "manifest_sha256": request_fingerprint(manifest),
             "candidate_commit": commit, "patch_sha256": hashlib.sha256(patch).hexdigest(),
             "patch_file": patch_path.name, "tested_offline": True,
             "test_report": report, "image_sha256": image.rsplit(":", 1)[-1],

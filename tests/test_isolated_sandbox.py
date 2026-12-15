@@ -7,7 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from receipt_fixture import offline_pass
+from receipt_fixture import offline_pass, planning_turn
 
 from do_again.core.schema import OperatorError, utc_now
 from do_again.service.isolated_sandbox import (
@@ -103,8 +103,17 @@ class IsolatedSandboxTests(unittest.TestCase):
         ).hexdigest()
         folder = self.state / "receipt-reports"
         folder.mkdir(mode=0o700, exist_ok=True)
+        from do_again.service.isolated_planner import _execution_context
+        context = _execution_context(self.control, self.agent.branch, self.agent.executor.image, self.source)
+        shared = dict(planning_turn("https://chatgpt.com/c/isolated"),
+                      request_fingerprint=receipt["request_fingerprint"],
+                      execution_context_sha256=context, request_id=self.request_id)
+        intent = self.state / "planning-intents" / (self.request_id + ".json")
+        intent.parent.mkdir(mode=0o700, exist_ok=True)
+        intent.write_text(json.dumps(dict(shared, state="published", published_at_utc="2026-01-01T00:00:02Z",
+                                          source_head=receipt["result"]["result"]["isolated_patch"]["source_head"])))
         (folder / (self.request_id + ".json")).write_text(json.dumps({
-            "state": "acknowledged",
+            **shared, "state": "acknowledged", "acknowledged_at_utc": "2026-01-01T00:00:03Z",
             "request_id": self.request_id,
             "receipt_sha256": digest,
         }))

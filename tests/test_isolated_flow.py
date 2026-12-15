@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from receipt_fixture import offline_pass
+from receipt_fixture import isolated_sender, offline_pass
 
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain
@@ -78,7 +78,7 @@ class IsolatedFullCycleTests(unittest.TestCase):
             "do_again.browser.runtime.wait_for_authenticated",
             return_value=(target, {})))
         sent = stack.enter_context(patch(
-            "do_again.browser.runtime.send_message", side_effect=callback))
+            "do_again.browser.runtime.send_message", side_effect=isolated_sender(callback)))
         tested = stack.enter_context(patch(
             "do_again.service.isolated_cycle._docker_test", side_effect=offline_pass))
         return sent, tested
@@ -113,7 +113,7 @@ class IsolatedFullCycleTests(unittest.TestCase):
                 "chat_url": chat,
                 "response": json.dumps({
                     "request_id": body["request_id"],
-                    "acknowledged": True,
+                    "receipt_sha256": body["receipt_sha256"], "acknowledged": True,
                 }),
             }
         return answer
@@ -140,7 +140,8 @@ class IsolatedFullCycleTests(unittest.TestCase):
         result = run_isolated_once(**task)
         self.assertTrue(result["planning_reused"])
         self.assertTrue(result["chatgpt_acknowledged"])
-        self.assertEqual(run_isolated_once(**task)["state"], "completed")
+        with patch("do_again.core.agent.Agent.run", side_effect=AssertionError("repeated worker")):
+            self.assertEqual(run_isolated_once(**task)["state"], "completed")
         self.assertEqual([x.get("receipt_state") for x in accepted], [None, "succeeded"])
         self.assertEqual(sent.call_count, 3)
         tested.assert_called_once()
@@ -191,7 +192,10 @@ class IsolatedFullCycleTests(unittest.TestCase):
         actual = json.loads(journal.read_text())
         for field, value in (("receipt_sha256", "0"*64), ("conversation_id", "different"),
                              ("request_fingerprint", "1"*64), ("execution_context_sha256", "2"*64),
-                             ("required_chat_route", {"surface": "Work"}), ("dispatched_at_utc", None)):
+                             ("required_chat_route", {"surface": "Work"}), ("response_sha256", "a" * 64),
+                             ("dispatch", {}), ("dispatch", dict(actual["dispatch"], accepted_user_turns=7)),
+                             ("dispatch", dict(actual["dispatch"], prompt_sha256="e" * 64)),
+                             ("dispatched_at_utc", "wrong"), ("dispatched_at_utc", None)):
             journal.write_text(json.dumps({**actual, field: value}))
             with self.assertRaisesRegex(OperatorError, "uncertain"):
                 run_isolated_once(**task)

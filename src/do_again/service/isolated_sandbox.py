@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
 from ..core.schema import OperatorError, atomic_json, utc_now
-from .isolated_cycle import _export, _git
-from .isolated_receipts import _load_verified_receipt, _receipt_digest
+from .isolated_cycle import HEAD_RE, _export, _git
+from .isolated_planner import _ack_matches_plan, _execution_context, _receipt_digest
+from .isolated_worker import _journal, _load_verified_receipt
 
 
 def _private_state(state_dir: Path) -> None:
@@ -29,13 +29,13 @@ def _sandbox_record(state_dir: Path) -> tuple[Path, dict]:
     record_file = state_dir / "isolated-sandbox.json"
     if record_file.is_symlink() or not record_file.is_file():
         raise OperatorError("isolated source marker is missing or aliased")
-    try:
-        marker = json.loads(record_file.read_text(encoding="utf-8"))
-    except (ValueError, OSError) as exc:
-        raise OperatorError("isolated source marker is unreadable") from exc
+    marker = _journal(record_file, "isolated source marker")
     workspace = _sandbox_path(state_dir)
     if (not isinstance(marker, dict)
-            or marker.get("schema_version") != 1
+            or type(marker.get("schema_version")) is not int or marker["schema_version"] != 1
+            or marker.get("remote_push_enabled") is not False
+            or not all(isinstance(marker.get(k), str) and HEAD_RE.fullmatch(marker[k])
+                       for k in ("initial_head", "original_head"))
             or marker.get("workspace") != str(workspace)
             or not workspace.is_dir()
             or not (workspace / ".git").is_dir()):
@@ -98,62 +98,80 @@ def create_isolated_sandbox(*, source_repo: Path, state_dir: Path) -> dict:
     }
 
 
-def advance_isolated_sandbox(agent, *, request_id: str) -> dict:
-    state_dir = Path(agent.state_dir).resolve()
-    workspace, marker = _sandbox_record(state_dir)
-    if Path(agent.repo).resolve() != workspace:
-        raise OperatorError("worker source is not the isolated development workspace")
-    receipt = _load_verified_receipt(agent, request_id)
+def _verified_advance_inputs(agent, marker: dict, request_id: str, *, refresh: bool):
+    state_dir = agent.state_dir
+    receipt = _load_verified_receipt(agent, request_id, refresh=refresh)
     if receipt is None or receipt.get("state") != "succeeded":
         raise OperatorError("cannot advance without a successful isolated coding receipt")
     report = state_dir / "receipt-reports" / (request_id + ".json")
     if report.is_symlink() or not report.is_file():
         raise OperatorError("ChatGPT has not acknowledged the verified receipt")
-    try:
-        acknowledged = json.loads(report.read_text(encoding="utf-8"))
-    except (ValueError, OSError) as exc:
-        raise OperatorError("receipt acknowledgment journal is unreadable") from exc
+    acknowledged = _journal(report, "receipt acknowledgment")
     receipt_digest = _receipt_digest(receipt)
-    if (not isinstance(acknowledged, dict)
-            or acknowledged.get("state") != "acknowledged"
-            or acknowledged.get("request_id") != request_id
-            or acknowledged.get("receipt_sha256") != receipt_digest):
+    if acknowledged.get("receipt_sha256") != receipt_digest:
         raise OperatorError("acknowledgment does not attest this exact receipt")
     patch = receipt["result"]["result"]["isolated_patch"]
+    intent = _journal(state_dir / "planning-intents" / (request_id + ".json"), "published planning intent")
+    context = _execution_context(agent.control_worktree, agent.branch, agent.executor.image,
+                                 Path(marker["original_repo"]))
+    if (intent.get("source_head") != patch["source_head"] or intent.get("execution_context_sha256") != context
+            or not _ack_matches_plan(acknowledged, intent, receipt)):
+        raise OperatorError("acknowledgment does not attest the tested plan, route and receipt")
+    return patch, receipt_digest, intent
+
+
+def _verify_advance_commit(workspace, previous, patch, receipt_digest, request_id):
+    commit = previous.get("sandbox_commit")
+    if (previous.get("state") not in {"completed", "commit_prepared"}
+            or previous.get("receipt_sha256") != receipt_digest
+            or previous.get("request_id") != request_id or previous.get("source_head") != patch["source_head"]
+            or previous.get("patch_sha256") != patch["patch_sha256"]
+            or not isinstance(commit, str) or not HEAD_RE.fullmatch(commit)):
+        raise OperatorError("prior isolated advancement is uncertain or changed")
+    actual = _git(workspace, "show", "-s", "--format=%P%n%T", commit).stdout.decode().splitlines()
+    if actual != [patch["source_head"], previous.get("sandbox_tree")]:
+        raise OperatorError("advanced commit differs from the journal")
+    return commit
+
+
+def _recover_advance(workspace, journal, previous, patch, receipt_digest, request_id, head):
+    commit = _verify_advance_commit(workspace, previous, patch, receipt_digest, request_id)
+    prepared = previous["state"] == "commit_prepared"
+    if prepared and head == patch["source_head"]:
+        if (_git(workspace, "diff", "--name-only").stdout
+                or _git(workspace, "ls-files", "--others", "--exclude-standard").stdout
+                or _git(workspace, "write-tree").stdout.decode().strip() != previous["sandbox_tree"]):
+            raise OperatorError("prepared isolated tree changed before recovery")
+        _git(workspace, "update-ref", "HEAD", commit, head)
+        previous["recovered_before_ref_update"] = True
+    elif head != commit:
+        raise OperatorError("prior isolated advancement is uncertain or changed")
+    elif prepared:
+        previous["recovered_after_ref_update"] = True
+    if _git(workspace, "status", "--porcelain", "--untracked-files=all").stdout.strip():
+        raise OperatorError("advanced workspace is dirty")
+    if prepared:
+        previous.update(state="completed", completed_at_utc=utc_now().isoformat())
+        atomic_json(journal, previous)
+    return {"state": "already_advanced", "request_id": request_id,
+            "sandbox_commit": commit, "original_repo_unchanged": True,
+            "production_deployed": False, "automatic_merge": False}
+
+
+def advance_isolated_sandbox(agent, *, request_id: str) -> dict:
+    state_dir = Path(agent.state_dir).resolve()
+    workspace, marker = _sandbox_record(state_dir)
+    if Path(agent.repo).resolve() != workspace:
+        raise OperatorError("worker source is not the isolated development workspace")
+    patch, receipt_digest, _ = _verified_advance_inputs(agent, marker, request_id, refresh=True)
     output = state_dir / "isolated-advances"
+    if output.is_symlink():
+        raise OperatorError("indirect isolated advancement")
     journal = output / (request_id + ".json")
     head = _git(workspace, "rev-parse", "HEAD").stdout.decode().strip()
     if journal.exists() or journal.is_symlink():
-        if journal.is_symlink() or not journal.is_file():
-            raise OperatorError("isolated advancement journal is unsafe")
-        try:
-            previous = json.loads(journal.read_text(encoding="utf-8"))
-        except (ValueError, OSError) as exc:
-            raise OperatorError("isolated advancement journal is unreadable") from exc
-        if (not isinstance(previous, dict)
-                or previous.get("state") not in {"completed", "commit_prepared"}
-                or previous.get("receipt_sha256") != receipt_digest
-                or previous.get("request_id") != request_id
-                or previous.get("source_head") != patch["source_head"]
-                or previous.get("patch_sha256") != patch["patch_sha256"]
-                or previous.get("sandbox_commit") != head):
-            raise OperatorError("prior isolated advancement is uncertain or changed")
-        if _git(workspace, "status", "--porcelain", "--untracked-files=all").stdout.strip():
-            raise OperatorError("advanced workspace is dirty")
-        if previous["state"] == "commit_prepared":
-            # The ref already points to the object we journaled. Never apply or
-            # commit again. A different ref, tree, parent or receipt is ambiguous.
-            actual = _git(workspace, "show", "-s", "--format=%P%n%T", "HEAD").stdout.decode().splitlines()
-            if actual != [patch["source_head"], previous.get("sandbox_tree")]:
-                raise OperatorError("advanced commit differs from the journal")
-            previous.update(state="completed", completed_at_utc=utc_now().isoformat(),
-                            recovered_after_ref_update=True)
-            atomic_json(journal, previous)
-        return {
-            "state": "already_advanced", "request_id": request_id,
-            "sandbox_commit": head, "original_repo_unchanged": True,
-            "production_deployed": False, "automatic_merge": False,
-        }
+        previous = _journal(journal, "isolated advancement")
+        return _recover_advance(workspace, journal, previous, patch, receipt_digest, request_id, head)
     if head != patch["source_head"]:
         raise OperatorError("isolated source HEAD differs from tested patch base")
     if _git(workspace, "status", "--porcelain", "--untracked-files=all").stdout.strip():

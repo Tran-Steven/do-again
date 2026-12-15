@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from receipt_fixture import offline_pass
+from receipt_fixture import isolated_sender, offline_pass
 
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain
@@ -72,7 +72,7 @@ class IsolatedPlannerTests(unittest.TestCase):
             "do_again.browser.runtime.wait_for_authenticated",
             return_value=(self.target, {})))
         sender = stack.enter_context(patch(
-            "do_again.browser.runtime.send_message", side_effect=send))
+            "do_again.browser.runtime.send_message", side_effect=isolated_sender(send)))
         return sender, create
 
     def test_planner_auto_restores_only_bound_tab_and_publishes_scoped_git_request(self):
@@ -236,7 +236,7 @@ class IsolatedPlannerTests(unittest.TestCase):
              patch("do_again.browser.runtime.wait_for_authenticated",
                    return_value=(self.target, {})), \
              patch("do_again.browser.runtime.send_message",
-                   side_effect=fake_send) as send, \
+                   side_effect=isolated_sender(fake_send)) as send, \
              patch("do_again.service.isolated_cycle._docker_test",
                    side_effect=offline_pass) as tested:
             plan = plan_isolated_request(**task)
@@ -256,6 +256,79 @@ class IsolatedPlannerTests(unittest.TestCase):
         self.assertEqual(git("rev-parse", "HEAD"), self.head)
         self.assertEqual((self.repo / "app.py").read_text(),
                          "def answer():\n    return 1\n")
+
+    def test_five_files_are_batched_once_and_only_committed_content_is_read(self):
+        from do_again.service import isolated_planner as planner
+        paths = ["app.py"] + [f"other-{i}.py" for i in range(4)]
+        for name in paths[1:]:
+            (self.repo / name).write_text("data = 2\n")
+        planner._git(self.repo, "add", "--", *paths)
+        planner._git(self.repo, "commit", "-qm", "other fixtures")
+        planner._git(self.repo, "update-index", "--assume-unchanged", "app.py")
+        (self.repo / "app.py").write_text("private unstaged data")
+        with patch.object(planner, "_git", wraps=planner._git) as commands:
+            _, rows = planner._read_source(self.repo, paths[::-1])
+        self.assertEqual([r["path"] for r in rows], paths[::-1])
+        self.assertEqual(rows[-1]["before_sha256"], self.before)
+        self.assertNotIn("private unstaged", json.dumps(rows))
+        self.assertEqual(commands.call_count, 4)
+        for alias in ("./app.py", "a/../app.py", "app*.py"):
+            with self.subTest(alias=alias), self.assertRaises(OperatorError):
+                planner._read_source(self.repo, [alias])
+
+    def test_large_sources_rejected_by_tree_size_before_blob_read(self):
+        from do_again.service import isolated_planner as planner
+        (self.repo / "app.py").write_bytes(b"x" * 10001)
+        planner._git(self.repo, "commit", "-qam", "oversized")
+        with patch.object(planner, "_git", wraps=planner._git) as git:
+            with self.assertRaisesRegex(OperatorError, "budget"):
+                planner._read_source(self.repo, ["app.py"])
+        self.assertFalse(any("cat-file" in item.args for item in git.call_args_list))
+
+    def test_changed_workspace_after_composition_blocks_dispatch(self):
+        def change(target, prompt, *, before_dispatch, **kwargs):
+            (self.repo / "app.py").write_text("private change")
+            before_dispatch()
+            self.fail("submitted despite a dirty source")
+
+        sent, _ = self.mocks(change)
+        with self.assertRaisesRegex(OperatorError, "clean"):
+            plan_isolated_request(**self.task)
+        self.worker.publish_json.assert_not_called()
+        sent.assert_called_once()
+
+    def test_conflicting_json_and_noop_replies_cannot_create_a_verified_cycle(self):
+        from do_again.service.isolated_planner import _validate_plan
+        source = [{"path": "app.py", "before_sha256": self.before}]
+        args = dict(call_id="fixture", head=self.head, source=source, command=self.task["test_command"])
+        with self.assertRaisesRegex(OperatorError, "one JSON object"):
+            _validate_plan('{"call_id":"fixture","status":"unknown","status":"goal_complete"}', **args)
+        manifest = dict(expected_head=self.head, test_command=self.task["test_command"],
+                        changes=[dict(source[0], content=(self.repo / "app.py").read_text())])
+        with self.assertRaisesRegex(OperatorError, "unapproved"):
+            _validate_plan(json.dumps({"call_id": "fixture", "manifest": manifest}), **args)
+
+    def test_history_checked_before_one_sync_even_when_many_plans_exist(self):
+        from do_again.service import isolated_planner as planner
+        from receipt_fixture import planning_turn
+        directory = self.state / "planning-intents"
+        directory.mkdir()
+        self.worker.receipt_exists.return_value = True
+        for index in range(8):
+            request = f"isolated-{index:024x}"
+            journal = dict(planning_turn(self.bound), request_id=request, execution_context_sha256="test",
+                           state="published", published_at_utc="2026-01-01T00:00:02Z")
+            (directory / (request + ".json")).write_text(json.dumps(journal))
+        unresolved = directory / ("isolated-" + "f"*24 + ".json")
+        unresolved.write_text(json.dumps(dict(request_id=unresolved.stem, state="reserved")))
+        with self.assertRaisesRegex(OperatorError, "uncertain"):
+            planner._history(self.worker, "next", "test", resume=False)
+        self.worker.sync.assert_not_called()
+        unresolved.unlink()
+        with patch.object(planner, "_require_prior_ack") as ack:
+            planner._history(self.worker, "next", "test", resume=False)
+        self.worker.sync.assert_called_once()
+        self.assertEqual(ack.call_count, 8)
 
     def test_dirty_source_fails_without_opening_browser(self):
         (self.repo / "app.py").write_text("unsaved change")

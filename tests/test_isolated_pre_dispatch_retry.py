@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import test_isolated_planner as planner_fixtures
+from receipt_fixture import isolated_sender
 from do_again.browser import runtime
 from do_again.browser.errors import BrowserSubmissionUncertain
 from do_again.core.schema import OperatorError
@@ -40,7 +41,7 @@ class IsolatedPreDispatchRetryTests(unittest.TestCase):
             enter.assert_not_called()
         _, before = self._intent()
         self.assertEqual(before["state"], "pre_dispatch_failed")
-        sender.side_effect = self._completed
+        sender.side_effect = isolated_sender(self._completed)
         self.assertEqual(
             run_isolated_once(**self.fixture.task)["state"], "model_declared_complete"
         )
@@ -130,10 +131,29 @@ class IsolatedPreDispatchRetryTests(unittest.TestCase):
         path, record = self._intent()
         for delta in ({"dispatch": {"target_id": "possible-send"}},
                       {"response_sha256": "a"*64}, {"pre_dispatch_error": "OSError"},
+                      {"recovered_publication_head": "b"*40}, {"request_fingerprint": "d"*64},
+                      {"published_at_utc": "2026-01-01T00:00:02Z"}, {"receipt_sha256": "e"*64},
                       {"dispatch_hook_version": True}):
             path.write_text(json.dumps({**record, **delta}))
             with self.subTest(delta=delta), self.assertRaisesRegex(OperatorError, "uncertain"):
                 plan_isolated_request(**self.fixture.task)
+        sender.assert_called_once()
+
+    def test_changed_attempt_during_browser_preparation_is_not_overwritten(self):
+        sender, _ = self.fixture.mocks(runtime.BrowserError("not ready"))
+        with self.assertRaises(runtime.BrowserError):
+            plan_isolated_request(**self.fixture.task)
+        path, previous = self._intent()
+        changed = dict(previous, state="dispatch_started")
+
+        def switch(*args, **kwargs):
+            path.write_text(json.dumps(changed))
+            return self.fixture.target, {}
+
+        with patch.object(runtime, "wait_for_authenticated", side_effect=switch):
+            with self.assertRaisesRegex(OperatorError, "changed during"):
+                plan_isolated_request(**self.fixture.task)
+        self.assertEqual(json.loads(path.read_text()), changed)
         sender.assert_called_once()
 
     def test_pre_dispatch_retry_cannot_switch_conversations(self):
