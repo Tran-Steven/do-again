@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from do_again.core.executor import LocalExecutor
-
 import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from do_again.core.agent import Agent
 from do_again.core.schema import atomic_json, request_fingerprint
@@ -91,7 +90,7 @@ class TerminalConflictRegressionTests(unittest.TestCase):
                 return Agent(
                     repo=repo, control_worktree=control, branch="operator-control",
                     policy_path=policy, state_dir=state,
-                    executor=LocalExecutor(repo=repo, policy_path=policy, state_dir=state),
+                    executor=Mock(),
                 )
 
             agent = new_agent()
@@ -101,6 +100,8 @@ class TerminalConflictRegressionTests(unittest.TestCase):
             second_agent = new_agent()
             observed_after_restart = [second_agent.process_path(path) for _ in range(100)]
             self.assertEqual(sum(bool(x) for x in observed_after_restart), 0)
+            agent.executor.execute.assert_not_called()
+            second_agent.executor.execute.assert_not_called()
             self.assertEqual(
                 int(git(control, "rev-list", "--count", "HEAD")), int(initial_commit) + 1
             )
@@ -126,7 +127,7 @@ class TerminalConflictRegressionTests(unittest.TestCase):
             agent = Agent(
                 repo=repo, control_worktree=root / "control", branch="operator-control",
                 policy_path=policy, state_dir=root / "state",
-                executor=LocalExecutor(repo=repo, policy_path=policy, state_dir=root / "state"),
+                executor=Mock(),
             )
             control = agent.control_worktree
             control.mkdir()

@@ -905,6 +905,8 @@ class Agent:
 
     def result_succeeded(self, payload: dict[str, Any]) -> bool:
         result = payload.get("result")
+        if isinstance(result, dict) and "restart_after_receipt" in result:
+            return False
         if payload.get("operation") == "git_publication_reconcile":
             return (isinstance(result, dict)
                     and result.get("state") == "succeeded"
@@ -973,23 +975,6 @@ class Agent:
                     "recorded_at_utc": utc_now().isoformat(),
                 },
             )
-
-    def schedule_self_restart(self) -> None:
-        label = str(
-            self.policy.get("agent_launchd_label", "io.github.tran-steven.do-again")
-        ).strip()
-        prefixes = tuple(str(value) for value in self.policy.get("launchctl_label_prefixes", []))
-        if not prefixes or not label.startswith(prefixes):
-            raise OperatorError("agent launchd label is not approved")
-        target = f"gui/{os.getuid()}/{label}"
-        subprocess.Popen(
-            ["/bin/launchctl", "kickstart", "-k", target],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
 
     def process_path(self, path: Path, *, expected_fingerprint: str | None = None) -> bool:
         if path.parent != self.requests_dir and path.absolute().parent == self._configured_requests:
@@ -1188,14 +1173,6 @@ class Agent:
                 )
             except Exception:
                 pass
-            payload_result = receipt.get("result")
-            if (
-                receipt.get("state") == "succeeded"
-                and isinstance(payload_result, dict)
-                and isinstance(payload_result.get("result"), dict)
-                and payload_result["result"].get("restart_after_receipt") is True
-            ):
-                self.schedule_self_restart()
             return True
         finally:
             self.release_request_lock(request_id)

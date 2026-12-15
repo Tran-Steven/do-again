@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from do_again.core.executor import LocalExecutor
-
 import json
 import subprocess
 import tempfile
@@ -59,7 +57,7 @@ class AgentSyncTests(unittest.TestCase):
             remote="relay",
             policy_path=self.policy,
             state_dir=root / "state",
-            executor=LocalExecutor(repo=self.seed, policy_path=self.policy, state_dir=root / "state"),
+            executor=object(),
         )
 
     def commands(self, spy):

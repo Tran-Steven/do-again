@@ -44,6 +44,14 @@ class BrokerExecutionTests(unittest.TestCase):
         agent = Agent(repo=self.repo, control_worktree=self.repo, branch='operator-control', policy_path=self.policy, state_dir=self.repo/'state')
         self.assertIsInstance(agent.executor, BrokerExecutor)
 
+    def test_retired_host_executor_refuses_before_reading_policy_or_creating_state(self):
+        from do_again.core.executor import LocalExecutor
+
+        state = self.repo / "retired"
+        with self.assertRaisesRegex(OperatorError, "retired"):
+            LocalExecutor(repo=self.repo, policy_path=self.repo / "absent", state_dir=state)
+        self.assertFalse(state.exists())
+
     def test_broker_preserves_identity_and_confines_interpreter(self):
         with patch('do_again.core.broker_executor.sys.platform','darwin'), patch('do_again.core.broker_executor.broker_request', side_effect=[self.status, {'returncode':0}, self.status]) as broker, patch('subprocess.Popen') as spawn:
             result = self.executor.execute(self.request)

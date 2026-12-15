@@ -215,19 +215,3 @@ def validate_request(
     if normalized_continuation is not None:
         normalized["continuation"] = normalized_continuation
     return normalized
-
-
-def expand_path(value: str, *, repo: Path) -> Path:
-    text = str(value).replace("$REPO", str(repo)).replace("$HOME", str(Path.home()))
-    return Path(os.path.expanduser(text)).resolve()
-
-
-def path_within(path: Path, roots: list[Path]) -> bool:
-    resolved = path.resolve()
-    for root in roots:
-        try:
-            resolved.relative_to(root.resolve())
-            return True
-        except ValueError:
-            continue
-    return False

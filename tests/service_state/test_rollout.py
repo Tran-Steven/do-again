@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from do_again.core.executor import LocalExecutor
-
 import json
 import os
 import subprocess
@@ -69,7 +67,7 @@ class StagedRuntimeRolloutTests(unittest.TestCase):
         policy.write_text('{"allowed_operations": []}')
         agent = Agent(repo=self.repo, control_worktree=self.layout.control_worktree,
                       branch="operator-control", policy_path=policy,
-                      state_dir=self.layout.state_dir, executor=LocalExecutor(repo=self.repo, policy_path=policy, state_dir=self.layout.state_dir), )
+                      state_dir=self.layout.state_dir, executor=object())
         agent.write_ledger(request_id, {"state": state})
 
     def test_staging_refuses_an_existing_partial_package(self):

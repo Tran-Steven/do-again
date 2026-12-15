@@ -12,7 +12,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from do_again.core.executor import LocalExecutor
+from .legacy_executor import LocalExecutor
 from do_again.core.schema import OperatorError, atomic_json, request_fingerprint, utc_now, validate_request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -754,7 +754,7 @@ class ExecutorTests(unittest.TestCase):
             },
         )
         snapshot = self.executor.authority_snapshot()
-        with patch("do_again.core.executor.Path.home", return_value=home), \
+        with patch.object(Path, "home", return_value=home), \
              patch.object(self.executor, "authority_snapshot", return_value=snapshot), \
              patch.object(self.executor, "_capture") as capture:
             capture.return_value = {"returncode": 0, "stdout": "", "stderr": ""}
@@ -852,7 +852,7 @@ class ExecutorTests(unittest.TestCase):
         with self.assertRaisesRegex(OperatorError, "clean repository"):
             self.executor.execute(request)
 
-    def test_successful_self_update_schedules_restart_after_receipt(self):
+    def test_legacy_restart_instruction_cannot_launch_or_restart_a_service(self):
         agent_module = load_agent_module()
         control = self.root / "control-restart"
         (control / "automation/do_again/requests").mkdir(parents=True)
@@ -874,7 +874,7 @@ class ExecutorTests(unittest.TestCase):
         )
         payload = {
             "operation": "self_update",
-            "request_fingerprint": "x",
+            "request_fingerprint": request_fingerprint(request),
             "authority_before": {},
             "authority_after": {},
             "result": {"returncode": 0, "restart_after_receipt": True},
@@ -884,10 +884,10 @@ class ExecutorTests(unittest.TestCase):
         agent.publish_status = lambda *args, **kwargs: None
         with patch.object(agent.executor, "execute", return_value=payload), \
              patch.object(agent, "acquire_remote_claim", return_value=True), \
-             patch.object(agent, "schedule_self_restart") as restart:
+             patch.object(subprocess, "Popen") as spawn:
             self.assertTrue(agent.process_path(request_path))
-        self.assertEqual(published[0]["state"], "succeeded")
-        restart.assert_called_once_with()
+        self.assertEqual(published[0]["state"], "failed")
+        spawn.assert_not_called()
 
     def test_ambiguous_started_request_is_not_replayed(self):
         agent_module = load_agent_module()

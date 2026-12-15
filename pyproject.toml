@@ -38,3 +38,6 @@ do-again = "do_again.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/do_again"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/tests"]

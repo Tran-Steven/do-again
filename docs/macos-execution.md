@@ -58,8 +58,14 @@ This is partial production integration. The sealed production gate remains false
 Immutable engineering-daemon deployment, atomic
 claim/publication admission and browser delivery/rollover/archive admission are
 still required. These source changes do not upgrade a legacy installed daemon.
-Legacy protocol regression fixtures explicitly inject their executor dependency;
-no configuration or environment switch enables that dependency in production.
+The package keeps a refusal for callers importing `LocalExecutor`. Construction
+fails before any policy read or local write. Only [offline protocol checks](../tests/git_control/test_executor.py)
+inject a [test fixture](../tests/git_control/legacy_executor.py). The fixture omits
+host inventory, service restart, signal and self-update execution. The source
+archive excludes the test tree. Use a checkout for regression work.
+For historical inspection, recover the [pre-retirement source](https://github.com/Tran-Steven/do-again/tree/7164a2ee46f230538857dfdb54cb30f7faf00bc4)
+and its tests together in an isolated checkout. Keep that version out of installed
+services. Preserve launch state and journals through any rollback.
 Native installed isolation proofs and unit protocol fixtures are separate evidence.
 
 
