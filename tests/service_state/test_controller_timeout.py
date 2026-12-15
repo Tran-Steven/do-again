@@ -115,7 +115,8 @@ class ControllerTimeoutTests(unittest.TestCase):
                 stop.is_set.side_effect = [False, True]
                 work = Mock()
                 with patch.object(daemon, "_drain_browser_outbox", side_effect=exc):
-                    daemon._browser_monitor(repo=repo, state_dir=Path(tmp), stop_event=stop, work_event=work)
+                    daemon._browser_monitor(agent=Mock(), repo=repo, state_dir=Path(tmp), stop_event=stop,
+                                            work_event=work)
                 saved = json.loads((Path(tmp) / "browser_status.json").read_text())
                 self.assertEqual(saved["state"], state)
                 self.assertIn("timed out" if state == "browser_unresponsive" else "unknown", saved["error"])

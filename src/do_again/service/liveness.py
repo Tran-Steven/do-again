@@ -11,6 +11,7 @@ from typing import Any
 
 from ..browser import cdp
 from ..browser import runtime as browser
+from ..core.agent import Agent
 from ..core.progress import STOP_STATES, QueueSnapshot, queue_snapshot, read_record, reviewed_progress
 from ..core.persistence import reserve_bytes
 from ..core.schema import OperatorError, atomic_json, canonical_json, checked_ci, request_fingerprint, unique_object
@@ -38,6 +39,9 @@ def _settings(repo: Path) -> dict[str, Any]:
         raise ValueError("liveness intervals must be at least 60 seconds")
     return {
         "continuous": enabled,
+        "browser": section.get("browser", False),
+        "control_branch": str(section.get("control_branch", "operator-control")).strip(),
+        "remote": str(section.get("remote", "origin")).strip(),
         "report_stalls": report,
         "issue_repo": issue_repo,
         "idle_seconds": idle_seconds,
@@ -590,10 +594,11 @@ def _idle_tick(fence: wakes.Fence, queue: QueueSnapshot, value: dict, config: di
     ))
 
 
-def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
+def check_liveness(repo: Path, control: Path, state_dir: Path, *, agent: Agent | None = None) -> str:
     config = _settings(repo)
     if not config["continuous"]:
         return "disabled"
+    checkout_unchanged = wakes.checkout_guard(agent, repo, control, state_dir, config)
     path = state_dir / "liveness.json"
     value = _read_state(path)
     _legacy_ci_history(value, state_dir)
@@ -615,8 +620,11 @@ def check_liveness(repo: Path, control: Path, state_dir: Path) -> str:
                 value["state"] = "stalled_pending"
                 _report_stall(repo, config, value, reason="pending")
         else:
-            fence = wakes.Fence(repo, control, state_dir, revision, wakes.authority(repo),
-                                lambda: _settings(repo) == config)
+            binding = wakes.authority(repo)
+            if binding["branch"] != config["control_branch"]:
+                raise browser.BrowserError("wake destination and control branch differ")
+            fence = wakes.Fence(repo, control, state_dir, revision, binding,
+                                lambda: _settings(repo) == config and checkout_unchanged())
             if action == "ci":
                 _ci_tick(fence, queue.goal, value, config)
             else:

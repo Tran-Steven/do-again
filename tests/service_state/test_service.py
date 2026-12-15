@@ -5,10 +5,12 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from do_again.core.agent import Agent
+from do_again.core.schema import OperatorError
 from do_again.platforms.base import PlatformInfo
-from do_again.service import runtime
+from do_again.service import daemon, liveness, runtime
 from do_again.service.runtime import (
     ServiceError,
     _config_branch,
@@ -46,6 +48,80 @@ class ServiceRuntimeTests(unittest.TestCase):
         git("push", "origin", "main")
         git("commit", "--allow-empty", "-qm", "intended starting commit")
         return runtime_layout(repo), git
+
+    def _wake_setup(self):
+        layout, git = self._control_setup()
+        (layout.repo / "do-again.toml").write_text("[do_again]\nbrowser=true\ncontinuous=true\n")
+        layout = runtime_layout(layout.repo)
+        head = runtime._ensure_remote_control_branch(layout)
+        runtime._ensure_control_worktree(layout, head=head)
+        layout.state_dir.mkdir()
+        layout.policy_path.write_text("{}")
+        (layout.state_dir / "liveness.json").write_text('{"progress_at": 1}')
+        agent = Agent(repo=layout.repo, control_worktree=layout.control_worktree, branch=layout.branch,
+                      state_dir=layout.state_dir, policy_path=layout.policy_path, executor=Mock())
+        self.enterContext(patch.object(liveness.wakes, "authority", return_value={
+            "project": str(layout.repo), "goal_revision": "fixture", "branch": layout.branch,
+            "chat_url": "https://chatgpt.com/c/fixture", "route": None,
+        }))
+        self.enterContext(patch.object(liveness, "_ready_target", return_value=Mock()))
+        send = self.enterContext(patch.object(liveness.browser, "send_message"))
+        return agent, git, send
+
+    def test_idle_monitor_requires_a_live_poll_and_the_same_project_worktree(self):
+        agent, git, send = self._wake_setup()
+        paths = agent.repo, agent.control_worktree, agent.state_dir
+        with self.assertRaises(daemon.BrowserError):
+            liveness.check_liveness(*paths)
+        with self.assertRaises(daemon.BrowserError):
+            liveness.check_liveness(*paths, agent=agent)
+        agent._pinned_head()
+        with patch.object(agent, "_remote_tip", side_effect=OperatorError("offline")), self.assertRaises(OperatorError):
+            agent._pinned_head()
+        with self.assertRaises(daemon.BrowserError):
+            liveness.check_liveness(*paths, agent=agent)
+        agent._pinned_head()
+        moved = agent.control_worktree.rename(agent.control_worktree.with_name("moved"))
+        with self.assertRaises(daemon.BrowserError):
+            liveness.check_liveness(*paths, agent=agent)
+        git("init", str(agent.control_worktree))
+        with self.assertRaisesRegex(daemon.BrowserError, "unrelated"):
+            liveness.check_liveness(*paths, agent=agent)
+        send.assert_not_called()
+        self.assertFalse((agent.state_dir / "wake-history").exists())
+        agent.control_worktree.rename(agent.control_worktree.with_name("other"))
+        moved.rename(agent.control_worktree)
+        self.assertEqual(liveness.check_liveness(*paths, agent=agent), "recovering")
+        send.assert_called_once()
+
+    def test_idle_monitor_rechecks_git_even_when_queue_files_did_not_change(self):
+        agent, git, send = self._wake_setup()
+        agent._pinned_head()
+        args = agent.repo, agent.control_worktree, agent.state_dir
+        with patch.object(liveness, "_ready_target", side_effect=lambda *_: agent._pinned_head()):
+            def drift(*args, **kwargs):
+                git("-C", str(agent.control_worktree), "switch", "-c", "wrong")
+                kwargs["before_dispatch"]()
+
+            send.side_effect = drift
+            with self.assertRaisesRegex(daemon.BrowserError, "control checkout changed"):
+                liveness.check_liveness(*args, agent=agent)
+        send.assert_called_once()
+        with self.assertRaisesRegex(daemon.BrowserError, "control checkout changed"):
+            liveness.check_liveness(*args, agent=agent)
+        send.assert_called_once()
+
+    def test_continuous_browser_monitor_rejects_alternate_control_and_state_before_starting(self):
+        layout, _ = self._control_setup()
+        (layout.repo / "do-again.toml").write_text("[do_again]\nbrowser=true\ncontinuous=true\n")
+        command = runtime._agent_argv(layout)[3:]
+        with patch.object(daemon.admission, "require_active"), patch.object(daemon, "Agent") as create:
+            for option in ("--control-worktree", "--state-dir", "--branch", "--remote"):
+                args = command.copy()
+                args[args.index(option) + 1] = "alternate"
+                with self.subTest(option=option), self.assertRaisesRegex(OperatorError, "configured control"):
+                    daemon.main(args)
+            create.assert_not_called()
 
     def test_control_creation_never_advances_an_intervening_branch(self):
         layout, git = self._control_setup()

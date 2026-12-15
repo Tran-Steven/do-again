@@ -5,12 +5,16 @@ from dataclasses import dataclass
 import hashlib
 import math
 from pathlib import Path
+import subprocess
 from typing import Callable, Iterator
 
 from ..browser import runtime
 from ..browser.dispatch import check_destination, verified_chat_route
 from ..browser.errors import BrowserError
-from ..core.control import queue_stamps, read_record, record_stamp as _stamp
+from ..core.agent import Agent
+from ..core.control import (
+    CONTROL_STATUS, clean_control_head, control_git, queue_stamps, read_record, record_stamp as _stamp,
+)
 from ..core.persistence import reserve_bytes
 from ..core.schema import OperatorError, REQUEST_ID_RE, atomic_json, canonical_json, request_fingerprint
 from ..supervisor.admission import require_active
@@ -30,6 +34,58 @@ def transition(prior: dict | None, now: float, recovery_seconds: int) -> str:
     if now < since or now - since >= recovery_seconds:
         return "stall"
     return "observe"
+
+
+def _checkout_git(root: Path, *args: str) -> str:
+    try:
+        result = control_git(root, "--no-optional-locks", *args, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        raise BrowserError("unavailable control checkout") from exc
+    if result.returncode:
+        raise BrowserError("unavailable control checkout")
+    return result.stdout
+
+
+def _common_dir(root: Path) -> Path:
+    paths = _checkout_git(root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+    rows = paths.splitlines()
+    if len(rows) != 2 or Path(rows[0]).resolve() != root:
+        raise BrowserError("control monitor requires a Git worktree root")
+    return Path(rows[1]).resolve()
+
+
+def checkout_guard(agent: Agent | None, repo: Path, control: Path, state: Path, config: dict) -> Callable[[], bool]:
+    """Bind this tick to the poller's last clean remote observation, outside durable wake identities."""
+    if (agent is None or agent.stop_requested or agent.repo != repo or agent.state_dir != state
+            or agent.control_worktree != control or control == repo or config["browser"] is not True
+            or agent.branch != config["control_branch"] or agent.remote != config["remote"]):
+        raise BrowserError("wake requires the configured control poller")
+    head = agent.synced_control_head()
+    if not head:
+        raise BrowserError("waiting for a successful control synchronization")
+
+    def identity() -> tuple:
+        try:
+            return _stamp(control)[:2], _stamp(control / ".git")
+        except (OSError, OperatorError) as exc:
+            raise BrowserError("indirect control checkout") from exc
+
+    source = identity()
+    if not all(source) or _common_dir(control) != _common_dir(repo):
+        raise BrowserError("missing or unrelated control checkout")
+
+    def unchanged() -> bool:
+        if identity() != source:
+            return False
+        try:
+            clean_control_head(_checkout_git(control, *CONTROL_STATUS), agent.branch, head)
+        except OperatorError as exc:
+            raise BrowserError("control checkout changed before wake") from exc
+        return agent.synced_control_head() == head and identity() == source and not agent.stop_requested
+
+    if not unchanged():
+        raise BrowserError("control checkout changed during wake preparation")
+    return unchanged
 
 
 def queue_revision(control: Path, state: Path) -> str | None:

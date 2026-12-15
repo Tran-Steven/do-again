@@ -65,6 +65,7 @@ class LivenessDecisionTests(unittest.TestCase):
 
 class LivenessIntegrationTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(liveness.wakes, "checkout_guard", return_value=lambda: True))
         self.admission = self.enterContext(patch.object(liveness.wakes, "require_active", return_value={
             "epoch": 1, "goal_revision": "v1", "unresolved_executions": [],
         }))
@@ -517,6 +518,7 @@ class LivenessIntegrationTests(unittest.TestCase):
 
 class CiGoalLifecycleTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(liveness.wakes, "checkout_guard", return_value=lambda: True))
         self.admission = self.enterContext(patch.object(liveness.wakes, "require_active", return_value={
             "epoch": 1, "goal_revision": "v1", "unresolved_executions": [],
         }))

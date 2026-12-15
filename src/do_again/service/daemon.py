@@ -499,6 +499,7 @@ def _drain_browser_outbox_locked(repo: Path, state_dir: Path) -> int:
 
 def _browser_monitor(
     *,
+    agent: Agent,
     repo: Path,
     state_dir: Path,
     stop_event: threading.Event,
@@ -508,7 +509,7 @@ def _browser_monitor(
         try:
             delivered = _drain_browser_outbox(repo, state_dir)
             if not delivered and not _pending_outbox(state_dir):
-                check_liveness(repo, runtime_layout(repo).control_worktree, state_dir)
+                check_liveness(repo, agent.control_worktree, state_dir, agent=agent)
             delay = 3.0 if delivered else 30.0
         except BrowserSubmissionUncertain as exc:
             _record_browser_state(state_dir, "submission_uncertain", error=str(exc))
@@ -555,6 +556,11 @@ def main(argv: list[str] | None = None) -> int:
     if canary.reserved(state_dir) or (isinstance(layout.state_dir, Path) and canary.reserved(layout.state_dir)):
         return 2
     browser_enabled = layout.browser_enabled
+    if browser_enabled and not args.once and (
+        Path(args.control_worktree).resolve() != layout.control_worktree
+        or state_dir != layout.state_dir or args.branch != layout.branch or args.remote != layout.remote
+    ):
+        raise OperatorError("browser monitor requires the configured control checkout, state, branch and remote")
 
     browser_monitor_stop = threading.Event()
     browser_work = threading.Event()
@@ -603,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
         browser_thread = threading.Thread(
             target=_browser_monitor,
             kwargs={
+                "agent": agent,
                 "repo": repo,
                 "state_dir": state_dir,
                 "stop_event": browser_monitor_stop,
@@ -633,6 +640,7 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         return result
     finally:
+        agent.stop_requested = True
         browser_monitor_stop.set()
         browser_work.set()
         if browser_thread is not None:

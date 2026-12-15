@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -55,6 +56,8 @@ class Agent:
         self.control_worktree = control_worktree.resolve()
         self.branch = branch
         self.remote = remote
+        self._sync_lock = threading.Lock()
+        self._synced_head: str | None = None
         self.receipt_callback = receipt_callback
         self.policy_path = policy_path.resolve()
         self.state_dir = state_dir.resolve()
@@ -217,7 +220,22 @@ class Agent:
         blob = control_git(self.control_worktree, "cat-file", "blob", f"{local}:{relative.as_posix()}")
         return None if blob.returncode else (relative, blob.stdout)
 
+    def synced_control_head(self) -> str | None:
+        """Wait briefly for an overlapping poll rather than trusting an older success."""
+        if not self._sync_lock.acquire(timeout=3):
+            return None
+        try:
+            return self._synced_head
+        finally:
+            self._sync_lock.release()
+
     def _sync_control(self, *, fast_forward_only: bool, recover_receipt: bool = False) -> str | None:
+        with self._sync_lock:
+            self._synced_head = None
+            self._synced_head = self._synchronize(fast_forward_only, recover_receipt)
+            return self._synced_head if fast_forward_only else None
+
+    def _synchronize(self, fast_forward_only: bool, recover_receipt: bool) -> str:
         local_head = self.require_git("rev-parse", "HEAD").strip()
         remote = self._remote_tip()
         if local_head != remote:
@@ -237,10 +255,9 @@ class Agent:
                 if self._remote_tip() != local_head:
                     raise OperatorError("publication is uncertain; inspect the remote control branch")
             else:
-                target = self._fast_forward(local_head, remote)
-                return target if fast_forward_only else None
+                return self._fast_forward(local_head, remote)
         self._require_clean_head(local_head)
-        return local_head if fast_forward_only else None
+        return local_head
 
     def publish_json(self, relative: Path, value: dict[str, Any], message: str) -> None:
         self._publish_pinned(self._pinned_head(), relative, value, message)
