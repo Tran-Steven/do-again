@@ -1,11 +1,13 @@
 """Fail closed on an ambiguous project destination, draft, or required UI selection."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 from urllib.parse import urlsplit
 
 from ..core.schema import unique_object
@@ -51,12 +53,52 @@ def verified_chat_route(proof: dict, required: dict | None) -> bool:
             and (required is None or proof["observed_route"] == required))
 
 
+def _committed_pin(path: Path) -> str | None:
+    repo = path.parent
+    try:
+        (repo / ".git").lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BrowserError("unavailable project Git metadata") from exc
+
+    def inspect(*args):
+        return subprocess.run(
+            ["git", "--no-lazy-fetch", "--no-replace-objects", "-C", str(repo), *args],
+            capture_output=True, timeout=5,
+            env={k: v for k, v in os.environ.items() if k not in {
+                "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE",
+            }},
+        )
+
+    try:
+        entry = inspect("ls-tree", "-z", "HEAD", "--", path.name)
+        if entry.returncode:
+            if (inspect("rev-parse", "--quiet", "--verify", "HEAD").returncode == 1
+                    and inspect("symbolic-ref", "--quiet", "HEAD").returncode == 0):
+                return None
+            raise BrowserError("unavailable committed project Chat route")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BrowserError("cannot verify committed project Chat route") from exc
+    if not entry.stdout:
+        return None
+    match = re.fullmatch(rb"100(?:644|755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t" + re.escape(path.name.encode())
+                         + rb"\0", entry.stdout)
+    if not match:
+        raise BrowserError("unsafe committed project Chat route")
+    return match[1].decode()
+
+
 def project_route(repo: Path) -> dict | None:
     """A pin can restrict a send. It never enables service, browser or execution access."""
     path = Path(repo) / "do-again-chat-route.json"
+    committed = _committed_pin(path)
     try:
         original = path.lstat()
     except FileNotFoundError:
+        if committed:
+            raise BrowserError("committed project Chat route pin was removed")
         return None
     except OSError as exc:
         raise BrowserError("unavailable project Chat route pin") from exc
@@ -70,6 +112,10 @@ def project_route(repo: Path) -> dict | None:
         if (not os.path.samestat(original, opened) or not os.path.samestat(opened, after)
                 or original.st_mtime_ns != after.st_mtime_ns or len(raw) != original.st_size):
             raise BrowserError("project Chat route pin changed while reading")
+        if committed:
+            digest = hashlib.sha1 if len(committed) == 40 else hashlib.sha256
+            if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != committed:
+                raise BrowserError("committed project Chat route pin was changed")
         policy = json.loads(raw, object_pairs_hook=unique_object)
     except (OSError, ValueError, RecursionError) as exc:
         raise BrowserError("unreadable project Chat route pin") from exc
@@ -90,7 +136,7 @@ def observe_route(state: dict, required: dict | None) -> dict:
         if re.search(r"\b(Work|Pro|Codex)\b", text, re.I):
             raise BrowserError("unexpected composer route")
         label = " ".join(text.strip().split())
-        if re.search(r"\b(Latest|Auto)\b", label, re.I) and required:
+        if re.search(r"\b(Latest|Auto)\b", label, re.I):
             raise BrowserError("automatic model selection does not establish the required model")
         match = re.fullmatch(
             r"(?:(?:Model|Switch model|Current model)[,: ]+)?(?:GPT[- ]?)?"
@@ -103,7 +149,7 @@ def observe_route(state: dict, required: dict | None) -> dict:
         match = re.fullmatch(r"(?:(?:Reasoning effort|Effort)[,: ]+)?(Low|Medium|High|Extra High)", label, re.I)
         if match:
             efforts.add(match[1].title())
-        elif required and re.search(r"GPT|\d+\.\d+|\b(Low|Medium|High)\b", label, re.I):
+        elif re.search(r"GPT|\d+\.\d+|\b(Low|Medium|High)\b", label, re.I):
             raise BrowserError("unrecognized composer selection conflicts with a required route")
     observed = {key: next(iter(values)) if len(values) == 1 else None
                 for key, values in (("surface", surfaces), ("model", models), ("effort", efforts))}

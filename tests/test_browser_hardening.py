@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from do_again.browser import cdp
 from do_again.browser import runtime as browser
 from do_again.service import daemon
-from receipt_fixture import ReceiptSurface, terminal
+from receipt_fixture import ReceiptSurface, terminal, transition_sender
 
 
 class BrowserHardeningTests(unittest.TestCase):
@@ -228,15 +228,14 @@ class BrowserHardeningTests(unittest.TestCase):
             repo = self.repo / str(index)
             repo.mkdir()
 
-            def send(target, prompt, **kwargs):
-                kwargs["before_dispatch"]()
+            def check_journal(proof):
                 journal = browser._read_json(browser._bootstrap_transaction_path(repo))
                 self.assertEqual(journal["state"], "dispatching")
                 self.assertEqual(journal["successor_target_id"], new.id)
                 if reply is None:
                     raise browser.BrowserSubmissionUncertain("lost")
-                return {"chat_url": "https://chatgpt.com/c/unknown", "response": reply}
 
+            send = transition_sender(reply, "https://chatgpt.com/c/unknown", after_reserve=check_journal)
             with (
                 patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
                 patch.object(browser, "wait_for_authenticated", return_value=(new, {})),
@@ -261,13 +260,7 @@ class BrowserHardeningTests(unittest.TestCase):
                 raise SystemExit("power loss")
             write(filename, value)
 
-        def send(target, prompt, **kwargs):
-            proof = kwargs["evidence"]
-            proof.update(target_id=new.id, prior_user_turns=0, required_route=None,
-                         prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
-            kwargs["before_dispatch"]()
-            proof.update(accepted_user_turns=1, reply_sha256=hashlib.sha256(b"DO_AGAIN_PROJECT_READY").hexdigest())
-            return {"chat_url": url, "response": "DO_AGAIN_PROJECT_READY"}
+        send = transition_sender("DO_AGAIN_PROJECT_READY", url)
 
         def setup():
             return browser.ensure_project_chat(self.repo, remote_url="example", control_branch="control")
@@ -297,6 +290,150 @@ class BrowserHardeningTests(unittest.TestCase):
                 setup()
             create.assert_called_once()
 
+    def test_transition_requires_a_matching_durable_reservation_and_final_dispatch(self):
+        new = cdp.Target("fresh", browser.CHATGPT_URL, "", "offline")
+        for rollover in (False, True):
+            for fault in ("no_callback", "lost_reservation", "different_route", "other_chat", "no_dispatch"):
+                repo = self.repo / f"{rollover}-{fault}"
+                repo.mkdir()
+                record = browser.register_project(repo, remote_url="example", control_branch="control",
+                                                  chat_url=self.target.url if rollover else None)
+                path = (browser._rollover_transaction_path if rollover else browser._bootstrap_transaction_path)(repo)
+                marker = "DO_AGAIN_HANDOFF_READY token" if rollover else "DO_AGAIN_PROJECT_READY"
+
+                def send(target, message, **options):
+                    if fault == "no_callback":
+                        return dict(response=marker, chat_url="https://chatgpt.com/c/new")
+                    reply = transition_sender(marker)(target, message, **options)
+                    if fault == "lost_reservation":
+                        path.unlink()
+                    elif fault == "different_route":
+                        options["evidence"]["observed_route"]["effort"] = "Low"
+                    elif fault == "other_chat":
+                        reply["chat_url"] = "https://chatgpt.com/c/unrelated"
+                    else:
+                        del reply["dispatch"]
+                    return reply
+
+                with (
+                    self.subTest(rollover=rollover, fault=fault),
+                    patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+                    patch.object(browser, "wait_for_authenticated", return_value=(new, {})),
+                    patch.object(browser.secrets, "token_hex", return_value="token"),
+                    patch.object(cdp, "create_target", return_value=new) as create,
+                    patch.object(browser, "send_message", side_effect=send) as sent,
+                    patch.object(cdp, "close_target"),
+                ):
+                    for _ in range(2):
+                        with self.assertRaises(browser.BrowserSubmissionUncertain):
+                            if rollover:
+                                browser._rollover_project_chat(repo, record, port=1, old_target=self.target)
+                            else:
+                                browser.ensure_project_chat(repo, remote_url="example", control_branch="control")
+                        path.unlink(missing_ok=True)
+                    self.assertEqual(browser.project_record(repo).get("chat_url"), record.get("chat_url"))
+                    self.assertEqual((create.call_count, sent.call_count), (1, 1))
+
+    def test_bootstrap_records_real_send_proof_and_blocks_changed_or_missing_binding(self):
+        home = cdp.Target("fresh", browser.CHATGPT_URL, "", "offline")
+        url = "https://chatgpt.com/c/continued"
+        pin = dict(surface="Chat", model="GPT-6.2", effort="High")
+        (self.repo / "do-again-chat-route.json").write_text(json.dumps(pin))
+        before = dict(url=home.url, users=0, empty=True, focused=True, busy=False,
+                      matching_users=0, surfaces=["Chat"], controls=["GPT-6.2 High"])
+        ready = dict(before, empty=False, matches=True)
+        accepted = dict(before, users=1, accepted=True, url=url, matching_users=1)
+        reply = dict(accepted, following=1, count=1, latest="DO_AGAIN_PROJECT_READY")
+        tx_path = browser._bootstrap_transaction_path(self.repo)
+        record_path = browser._project_record_path(self.repo)
+
+        def at_enter(target):
+            tx = browser._read_json(tx_path)
+            self.assertEqual(tx["state"], "dispatching")
+            self.assertEqual(tx["handoff_token"], browser.project_record(self.repo)["pending_handoff_token"])
+            self.assertEqual(tx["dispatch"]["observed_route"], pin)
+
+        def setup():
+            return browser.ensure_project_chat(self.repo, remote_url="example", control_branch="control")
+
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 1}) as start,
+            patch.object(browser, "wait_for_authenticated", return_value=(home, {})),
+            patch.object(browser, "_assistant_snapshot", return_value={"busy": False, "count": 0}),
+            patch.object(browser, "_context_limit_warning", return_value=""),
+            patch.object(browser.time, "sleep"),
+            patch.object(cdp, "create_target", return_value=home) as create,
+            patch.object(cdp, "evaluate", side_effect=[before, ready, ready, accepted, reply, reply]),
+            patch.object(cdp, "insert_text"),
+            patch.object(cdp, "press_enter", side_effect=at_enter) as enter,
+        ):
+            record = setup()
+            tx = browser._read_json(tx_path)
+            self.assertEqual(browser.project_route(self.repo), pin)
+            self.assertEqual(tx["dispatch"]["accepted_chat_url"], url)
+            for path, damaged in (
+                (record_path, dict(record, chat_url="https://chatgpt.com/c/other", required_chat_route=None)),
+                (tx_path, dict(tx, dispatch=dict(tx["dispatch"], observed_route=None))),
+                (tx_path, dict(tx, reply_sha256="a" * 64)),
+                (tx_path, None),
+                (browser._owned_chat_registry_path(self.repo), None),
+            ):
+                previous = path.read_bytes()
+                if damaged is None:
+                    path.unlink()
+                else:
+                    browser._atomic_json(path, damaged)
+                with self.assertRaises(browser.BrowserSubmissionUncertain):
+                    setup()
+                path.write_bytes(previous)
+            self.assertEqual((start.call_count, create.call_count, enter.call_count), (1, 1, 1))
+            record_path.unlink()
+            tx_path.unlink()
+            with self.assertRaises(browser.BrowserSubmissionUncertain):
+                setup()
+            create.assert_called_once()
+
+    def test_later_rollover_checks_current_successor_and_keeps_previous_proof_until_reservation(self):
+        home = cdp.Target("fresh", browser.CHATGPT_URL, "", "offline")
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 1}),
+            patch.object(cdp, "create_target", return_value=home) as create,
+            patch.object(browser, "wait_for_authenticated", return_value=(home, {})),
+            patch.object(browser, "queue_verified_archives"),
+            patch.object(browser, "process_archive_queue", return_value={"items": []}),
+            patch.object(cdp, "close_target"),
+            patch.object(browser, "send_message", side_effect=transition_sender("DO_AGAIN_PROJECT_READY")) as send,
+        ):
+            record = browser.ensure_project_chat(self.repo, remote_url="example", control_branch="control")
+            for token in ("second", "third"):
+                url = f"https://chatgpt.com/c/{token}"
+                send.side_effect = transition_sender("DO_AGAIN_HANDOFF_READY " + token, url)
+                with patch.object(browser.secrets, "token_hex", return_value=token):
+                    _, record = browser._rollover_project_chat(self.repo, record, port=1)
+                browser.check_project_target(self.repo, url, None)
+                self.assertEqual(set(record["transition_proofs"]), {"bootstrap", "rollover"})
+            path = browser._rollover_transaction_path(self.repo)
+            before = path.read_bytes()
+            send.side_effect = browser.BrowserError("idle check failed")
+            with self.assertRaisesRegex(browser.BrowserError, "idle check"):
+                browser._rollover_project_chat(self.repo, record, port=1)
+            self.assertEqual(path.read_bytes(), before)
+            browser.check_project_target(self.repo, url, None)
+            Path(record["last_checkpoint_path"]).write_bytes(b"changed")
+            with self.assertRaises(browser.BrowserSubmissionUncertain):
+                browser.ensure_project_chat(self.repo, remote_url="example", control_branch="control")
+            self.assertEqual((create.call_count, send.call_count), (4, 4))
+
+    def test_bootstrap_exposes_only_the_safe_github_repository_identity(self):
+        for remote in ("https://user:fake_password@github.com/Example/repo.git?fake_query#fake_fragment",
+                       "git@github.com:Example/repo.git?fake_query#fake_fragment",
+                       "ssh://user:fake_password@github.com/Example/repo.git?fake_query#fake_fragment"):
+            prompt = browser._bootstrap_prompt(self.repo, remote, "control")
+            self.assertIn("Repository: https://github.com/Example/repo.git\n", prompt)
+            self.assertNotIn("fake_", prompt)
+        for remote in ("https://fake_token@example.invalid/repo", "https://github.com/unsafe/path/fake_token"):
+            self.assertNotIn("fake_", browser._bootstrap_prompt(self.repo, remote, "control"))
+
     def test_pinned_chat_cannot_silently_lose_its_route_or_change_control(self):
         route = self.repo / "do-again-chat-route.json"
         selected = dict(surface="Chat", model="GPT-6.2", effort="High")
@@ -318,9 +455,7 @@ class BrowserHardeningTests(unittest.TestCase):
         record = self.bind()
         new = cdp.Target("fresh", browser.CHATGPT_URL, "", "offline")
 
-        def reject(target, message, **kwargs):
-            kwargs["before_dispatch"]()
-            return {"chat_url": "https://chatgpt.com/c/rejected", "response": "unverified"}
+        reject = transition_sender("unverified", "https://chatgpt.com/c/rejected")
 
         with (
             patch.object(cdp, "create_target", return_value=new) as create,
@@ -339,7 +474,7 @@ class BrowserHardeningTests(unittest.TestCase):
     def test_failed_rollover_preserves_old_chat_binding(self):
         record = self.bind()
         new = cdp.Target("new", browser.CHATGPT_URL, "", "ws://127.0.0.1/new")
-        with patch.object(cdp, "evaluate", return_value=[]), patch.object(cdp, "create_target", return_value=new), patch.object(browser, "wait_for_authenticated", return_value=(new, {})), patch.object(browser, "send_message", return_value={"response": "unready", "chat_url": "https://chatgpt.com/c/new"}), patch.object(cdp, "close_target") as close:
+        with patch.object(cdp, "evaluate", return_value=[]), patch.object(cdp, "create_target", return_value=new), patch.object(browser, "wait_for_authenticated", return_value=(new, {})), patch.object(browser, "send_message", side_effect=transition_sender("unready")), patch.object(cdp, "close_target") as close:
             with self.assertRaises(browser.BrowserError):
                 browser._rollover_project_chat(self.repo, record, port=9223, old_target=self.target)
         self.assertEqual(browser.project_record(self.repo)["chat_url"], self.target.url)
@@ -434,7 +569,7 @@ class BrowserHardeningTests(unittest.TestCase):
             browser, "wait_for_authenticated", return_value=(new, {})
         ), patch.object(
             browser, "send_message",
-            return_value={"response": "wrong marker", "chat_url": "https://chatgpt.com/c/new"}
+            side_effect=transition_sender("wrong marker")
         ), patch.object(cdp, "close_target") as close:
             with self.assertRaisesRegex(browser.BrowserError, "handoff token"):
                 browser._rollover_project_chat(self.repo, record, port=9223, old_target=self.target)
@@ -458,10 +593,7 @@ class BrowserHardeningTests(unittest.TestCase):
             browser, "wait_for_authenticated", return_value=(new, {})
         ), patch.object(
             browser, "send_message",
-            return_value={
-                "response": "DO_AGAIN_HANDOFF_READY fixedtoken",
-                "chat_url": "https://chatgpt.com/c/new"
-            }
+            side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixedtoken")
         ), patch.object(browser, "process_archive_queue", return_value={"items": []}), patch.object(cdp, "close_target"):
             _, updated = browser._rollover_project_chat(
                 self.repo, record, port=9223, old_target=self.target
@@ -527,10 +659,7 @@ class BrowserHardeningTests(unittest.TestCase):
             browser, "wait_for_authenticated", return_value=(new, {})
         ), patch.object(
             browser, "send_message",
-            return_value={
-                "response": "prefix DO_AGAIN_HANDOFF_READY fixedtoken suffix",
-                "chat_url": "https://chatgpt.com/c/new"
-            }
+            side_effect=transition_sender("prefix DO_AGAIN_HANDOFF_READY fixedtoken suffix")
         ), patch.object(cdp, "close_target"):
             with self.assertRaisesRegex(browser.BrowserError, "handoff token"):
                 browser._rollover_project_chat(self.repo, record, port=9223, old_target=self.target)
@@ -545,7 +674,7 @@ class BrowserHardeningTests(unittest.TestCase):
         captured = {}
         def send(target, prompt, **kwargs):
             captured["prompt"] = prompt
-            return {"response": "DO_AGAIN_HANDOFF_READY fixedtoken", "chat_url": "https://chatgpt.com/c/new"}
+            return transition_sender("DO_AGAIN_HANDOFF_READY fixedtoken")(target, prompt, **kwargs)
         with patch.object(browser, "_build_rollover_checkpoint", return_value=checkpoint), patch.object(
             browser.secrets, "token_hex", return_value="fixedtoken"
         ), patch.object(cdp, "create_target", return_value=new), patch.object(
@@ -591,7 +720,7 @@ class BrowserHardeningTests(unittest.TestCase):
             browser, "wait_for_authenticated", return_value=(new, {})
         ), patch.object(
             browser, "send_message",
-            return_value={"response": "DO_AGAIN_HANDOFF_READY fixedtoken", "chat_url": "https://chatgpt.com/c/new"}
+            side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixedtoken")
         ), patch.object(browser, "queue_verified_archives"), patch.object(
             browser, "process_archive_queue", side_effect=browser.BrowserError("archive ui changed")
         ), patch.object(cdp, "close_target"):

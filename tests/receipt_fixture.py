@@ -14,6 +14,34 @@ from do_again.service import daemon
 PIN = {"surface": "Chat", "model": "GPT-6.2", "effort": "High"}
 
 
+def planning_turn(chat, prompt="synthetic request", answer="synthetic answer", required=None):
+    proof = dict(target_id="synthetic-tab", chat_url=chat, prior_matches=0, prior_user_turns=2,
+                 prior_assistant_turns=2, prior_user_id="user-2", accepted_user_turns=3,
+                 observed_route=required or PIN, required_route=required,
+                 prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                 reply_sha256=hashlib.sha256(answer.encode()).hexdigest())
+    return dict(dispatch=proof, prompt_sha256=proof["prompt_sha256"], response_sha256=proof["reply_sha256"],
+                required_chat_route=required, dispatched_at_utc="2026-01-01T00:00:01Z",
+                recorded_at_utc="2026-01-01T00:00:00Z", conversation_id=browser._chat_id(chat))
+
+
+def isolated_sender(callback):
+    if not callable(callback) or callback is browser.send_message:
+        return callback
+
+    def send(target, prompt, *, before_dispatch, evidence, **kwargs):
+        def reserve():
+            proof = planning_turn(target.url, prompt, required=kwargs.get("required_route"))["dispatch"]
+            evidence.update({k: v for k, v in proof.items() if k not in {"accepted_user_turns", "reply_sha256"}})
+            before_dispatch()
+
+        value = callback(target, prompt, before_dispatch=reserve, evidence=evidence, **kwargs)
+        if evidence and isinstance(value, dict) and isinstance(value.get("response"), str):
+            evidence.update(accepted_user_turns=3, reply_sha256=hashlib.sha256(value["response"].encode()).hexdigest())
+        return value
+
+    return send
+
 def offline_pass(workspace, image, argv):
     from do_again.service.isolated_cycle import _test_report
     return _test_report(argv, b"Ran 1 test in 0.001s\n\nOK\n", 1)
@@ -104,3 +132,20 @@ class ReceiptSurface:
         if self.reply is False:
             raise browser.BrowserError("reply missing")
         return answer(prompt, self.receipts, self.url, prior=users - 1) | (self.reply or {})
+
+
+def transition_sender(response, url="https://chatgpt.com/c/new", *, after_reserve=None):
+    def send(target, prompt, **options):
+        proof = options["evidence"]
+        proof.update(chat_url=options["expected_chat_url"], target_id=target.id,
+                     prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                     required_route=options["required_route"], observed_route=PIN.copy(),
+                     prior_user_turns=0, prior_assistant_turns=0, prior_matches=0, prior_user_id=None)
+        options["before_dispatch"]()
+        if after_reserve:
+            after_reserve(proof)
+        proof.update(accepted_chat_url=url, accepted_user_turns=1,
+                     reply_sha256=hashlib.sha256(response.encode()).hexdigest())
+        return {"dispatch": proof.copy(), "response": response, "chat_url": url}
+
+    return send

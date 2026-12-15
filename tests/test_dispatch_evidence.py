@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+import subprocess
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
@@ -143,3 +145,52 @@ class DispatchEvidenceTests(unittest.TestCase):
             self.send(dict(self.before, matching_users=1), dict(self.ready, matching_users=1),
                       dict(self.post, matching_users=1))
         self.enter.assert_called_once()
+
+    def test_guarded_unpinned_send_requires_unambiguous_controls_and_raw_idle_evidence(self):
+        before = dict(self.before, busy=False, matching_users=0)
+        ready = dict(before, empty=False, matches=True)
+        callbacks = []
+
+        def run(*samples):
+            self.evaluate.side_effect = samples
+            return runtime.send_message(self.tab, "test", wait_for_response=False, evidence={},
+                                        before_dispatch=lambda: callbacks.append(1), verify_reservation=True)
+
+        for delta in (dict(controls=[], surfaces=[]), dict(busy=0), dict(matching_users=1),
+                      dict(matching_users=False), dict(controls=["GPT-6.2 High", "Auto"]),
+                      dict(controls=["GPT-6.2 High", "Latest"]),
+                      dict(controls=["GPT-6.2 High", "Model: GPT-6.3 Enterprise"])):
+            with self.subTest(delta=delta), self.assertRaises(BrowserError):
+                run(dict(before, **delta))
+        self.insert.assert_not_called()
+        self.assertEqual(callbacks, [])
+        with self.assertRaises(BrowserError):
+            run(before, ready, dict(ready, busy=0))
+        self.assertEqual(callbacks, [1])
+        self.enter.assert_not_called()
+
+    def test_first_activation_checks_route_bytes_against_head_without_a_prior_record(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"DO_AGAIN_HOME": tmp}):
+            repo = Path(tmp) / "project"
+            repo.mkdir()
+
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "-c", "commit.gpgSign=false", *args], cwd=repo, check=True, capture_output=True)
+
+            git("init", "-q")
+            self.assertIsNone(project_route(repo))
+            path = repo / "do-again-chat-route.json"
+            original = json.dumps(self.pin)
+            path.write_text(original)
+            git("add", path.name)
+            git("commit", "-qm", "Register synthetic Chat route")
+            path.unlink()
+            for change in (None, json.dumps(dict(self.pin, effort="Low")), original + "\n"):
+                if change is not None:
+                    path.write_text(change)
+                with self.subTest(change=change), self.assertRaisesRegex(BrowserError, "committed"):
+                    runtime.activate_project(repo)
+                self.assertFalse(runtime.project_record(repo))
+            path.write_text(original)
+            self.assertEqual(runtime.register_project(repo)["required_chat_route"], self.pin)

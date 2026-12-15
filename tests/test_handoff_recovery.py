@@ -13,7 +13,7 @@ from do_again.browser import cdp
 from do_again.browser import runtime as browser
 from do_again.browser.errors import BrowserAuthRequired, BrowserSubmissionUncertain
 from do_again.service import daemon
-from receipt_fixture import ReceiptSurface, answer, terminal
+from receipt_fixture import ReceiptSurface, answer, terminal, transition_sender
 
 
 class SimulatedCrash(BaseException):
@@ -71,7 +71,7 @@ class HandoffRecoveryTests(unittest.TestCase):
         contains = stack.enter_context(patch.object(browser, "_page_contains", return_value=False))
         stack.enter_context(patch.object(cdp, "evaluate", side_effect=lambda tab, js, **kw: dict(
             url=tab.url, users=0, focused=True, empty=kw["user_gesture"], matches=not kw["user_gesture"],
-            surfaces=["Chat"], controls=["GPT-6.2 High"], matching_users=0,
+            surfaces=["Chat"], controls=["GPT-6.2 High"], matching_users=0, busy=False,
         )))
         insert = stack.enter_context(patch.object(cdp, "insert_text"))
         stack.enter_context(patch.object(browser.time, "sleep"))
@@ -290,9 +290,7 @@ class HandoffRecoveryTests(unittest.TestCase):
             patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
             patch.object(cdp, "create_target", return_value=self.new),
             patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
-            patch.object(browser, "send_message", return_value={
-                "response": "DO_AGAIN_HANDOFF_READY fixed-token", "chat_url": self.new.url,
-            }) as send,
+            patch.object(browser, "send_message", side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixed-token", self.new.url)) as send,
             patch.object(cdp, "close_target"),
         ):
             browser._rollover_project_chat(self.repo, record, port=9224, old_target=self.old)
@@ -394,11 +392,10 @@ class HandoffRecoveryTests(unittest.TestCase):
             "pending_request_ids": [], "receipts": {},
         }
 
-        def uncertain_bootstrap(target, message, **kwargs):
-            before_dispatch = kwargs.get("before_dispatch")
-            if before_dispatch is not None:
-                before_dispatch()
+        def interrupt(proof):
             raise failure
+
+        uncertain_bootstrap = transition_sender("unused", after_reserve=interrupt)
 
         with (
             patch.object(daemon, "activate_project"),
@@ -455,9 +452,7 @@ class HandoffRecoveryTests(unittest.TestCase):
                 failed = True
                 raise failure
 
-        def acknowledge(target, message, **kwargs):
-            kwargs["before_dispatch"]()
-            return {"response": "DO_AGAIN_HANDOFF_READY fixed-token", "chat_url": self.new.url}
+        acknowledge = transition_sender("DO_AGAIN_HANDOFF_READY fixed-token", self.new.url)
 
         with (
             patch.object(daemon, "activate_project"),

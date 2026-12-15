@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -18,13 +19,17 @@ from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from ..core.persistence import replace_bytes
 from ..core.schema import request_fingerprint, unique_object
 from ..platforms.process import pid_alive
 from . import cdp, handoff
 from .handoff import transfer_view as _checkpoint_transfer_view
-from .dispatch import COMPOSER_JS, chat_id as _chat_id, check_destination, observe_route, project_route as _route_file
+from .dispatch import (
+    COMPOSER_JS, chat_id as _chat_id, check_destination, observe_route,
+    project_route as _route_file, verified_chat_route,
+)
 from .errors import BrowserAuthRequired, BrowserError, BrowserSubmissionUncertain
 from .notifications import challenge, compatibility, marker_for
 
@@ -850,10 +855,19 @@ return {url:location.href, surfaces, controls, users:users.length, accepted,
     return state
 
 
+def _guarded_composer(state: dict, route: dict, required: dict | None) -> None:
+    if (state.get("busy") is not False or type(state.get("matching_users")) is not int
+            or state["matching_users"] != 0 or state.get("focused") is not True
+            or not verified_chat_route(dict(observed_route=route, required_route=required), required)):
+        raise BrowserError("guarded Chat dispatch needs a clear composer and exact visible route")
+
+
 def _ready_to_dispatch(target, text: str, expected: str, route: dict,
-                       required_route: dict | None, before: dict) -> dict:
+                       required_route: dict | None, before: dict, *, guarded: bool = False) -> dict:
     ready = _composer_state(target, text)
     check_destination(expected, ready.get("url", ""))
+    if guarded:
+        _guarded_composer(ready, route, required_route)
     if (not ready.get("matches") or not ready.get("focused") or ready.get("busy")
             or ready["users"] != before["users"] or ready.get("last_user_id") != before.get("last_user_id")
             or ready.get("matching_users") != before.get("matching_users")
@@ -890,6 +904,10 @@ def send_message(
     before = _composer_state(target, text, focus=True)
     check_destination(expected, before.get("url", ""))
     route = observe_route(before, required_route)
+    if verify_reservation:
+        if before_dispatch is None or evidence is None:
+            raise BrowserError("guarded dispatch requires a reservation and evidence")
+        _guarded_composer(before, route, required_route)
     if not before.get("empty") or not before.get("focused") or before.get("busy"):
         raise BrowserError("ChatGPT composer is unavailable or contains an existing draft")
     if expected == CHATGPT_URL and (before["users"] or baseline.get("count")):
@@ -898,7 +916,7 @@ def send_message(
     try:
         cdp.insert_text(target, text)
         time.sleep(0.15)
-        ready = _ready_to_dispatch(target, text, expected, route, required_route, before)
+        ready = _ready_to_dispatch(target, text, expected, route, required_route, before, guarded=verify_reservation)
         proof = dict(chat_url=ready["url"], target_id=getattr(target, "id", None),
                      prompt_sha256=hashlib.sha256(text.encode()).hexdigest(),
                      prior_assistant_turns=baseline.get("count"),
@@ -909,7 +927,7 @@ def send_message(
         if before_dispatch is not None:
             before_dispatch()
         if verify_reservation:
-            _ready_to_dispatch(target, text, expected, route, required_route, ready)
+            _ready_to_dispatch(target, text, expected, route, required_route, ready, guarded=True)
         # Exactly one gesture. Only a new matching user turn confirms acceptance.
         dispatch_started = True
         cdp.press_enter(target)
@@ -955,6 +973,8 @@ def send_message(
             if answer == previous:
                 proof.update(accepted_user_turns=current["users"],
                              reply_sha256=hashlib.sha256(answer.encode()).hexdigest())
+                if expected == CHATGPT_URL:
+                    proof["accepted_chat_url"] = current["url"]
                 if evidence is not None:
                     evidence.update(proof)
                 return {"dispatch": proof, "response": answer, "chat_url": current["url"]}
@@ -1075,27 +1095,108 @@ def _bootstrap_transaction_path(repo: Path) -> Path:
     return _project_browser_dir(repo) / "bootstrap_transaction.json"
 
 
-def _check_transition(path: Path) -> None:
+def _transition_record(path: Path) -> dict:
     if path.is_symlink() or path.parent.is_symlink():
         raise BrowserSubmissionUncertain("indirect chat transition record")
     try:
-        value = _read_json(path)
+        return _read_json(path)
     except BrowserError as exc:
         raise BrowserSubmissionUncertain("unreadable chat transition record") from exc
-    if not value and not path.exists():
-        return
-    phase = value.get("state")
-    if phase == "bound" and _chat_id(str(value.get("successor_chat_url") or "")):
-        return
-    if phase in {"prepared", "failed"} and not any(value.get(key) for key in
-            ("dispatch", "successor_chat_url", "dispatch_reserved", "reply_sha256")):
-        return
-    raise BrowserSubmissionUncertain("Previous chat transition needs reconciliation before another message")
 
 
-def _check_transitions(repo: Path) -> None:
-    _check_transition(_bootstrap_transaction_path(repo))
-    _check_transition(_rollover_transaction_path(repo))
+def _transition_identity(tx: dict) -> str:
+    mutable = {"state", "updated_utc", "archive_state", "archive_error", "recovered_binding"}
+    return request_fingerprint({k: v for k, v in tx.items() if k not in mutable})
+
+
+def _verify_transition_dispatch(tx: dict, proof: dict, *, accepted: bool = False) -> None:
+    target = tx.get("successor_target_id")
+    if (not isinstance(target, str) or not target or not verified_chat_route(proof, tx.get("required_route"))
+            or "required_route" not in tx or not isinstance(tx.get("prompt_sha256"), str)):
+        raise BrowserSubmissionUncertain("missing verified Chat transition route or target")
+    expected = dict(chat_url=CHATGPT_URL, target_id=target, prompt_sha256=tx["prompt_sha256"],
+                    prior_assistant_turns=0, prior_user_turns=0, prior_matches=0, prior_user_id=None,
+                    observed_route=proof["observed_route"], required_route=tx["required_route"])
+    if accepted:
+        marker = ("DO_AGAIN_PROJECT_READY" if tx["kind"] == "bootstrap"
+                  else "DO_AGAIN_HANDOFF_READY " + tx["handoff_token"])
+        digest = hashlib.sha256(marker.encode()).hexdigest()
+        if tx.get("reply_sha256") != digest or tx.get("dispatch_reserved") is not True:
+            raise BrowserSubmissionUncertain("unverified Chat transition acknowledgment")
+        expected.update(accepted_user_turns=1, reply_sha256=digest, accepted_chat_url=tx["successor_chat_url"])
+    if request_fingerprint(proof) != request_fingerprint(expected):
+        raise BrowserSubmissionUncertain("incomplete Chat transition evidence")
+
+
+def _verify_current_binding(repo: Path, record: dict, tx: dict) -> None:
+    token, kind = tx["handoff_token"], tx["kind"]
+    url = tx.get("successor_chat_url")
+    original = dict(record, chat_url=tx.get("predecessor_chat_url"))
+    if (not isinstance(url, str) or not _chat_id(url) or record.get("chat_url") != url
+            or record.get("repo") != str(repo.resolve()) or record.get("key") != _project_key(repo)
+            or tx.get("binding_sha256") != request_fingerprint(_binding_fields(original))
+            or tx.get("required_route") != record.get("required_chat_route")
+            or tx.get("required_route") != _bound_route(repo, record)):
+        raise BrowserSubmissionUncertain("changed Chat transition binding")
+    _verify_transition_dispatch(tx, tx.get("dispatch"), accepted=True)
+    if kind == "rollover":
+        checkpoint = _checkpoint_path(repo, token)
+        if (record.get("previous_chat_url") != tx.get("predecessor_chat_url")
+                or str(checkpoint) != tx.get("checkpoint_path")
+                or record.get("last_checkpoint_path") != str(checkpoint)
+                or checkpoint.is_symlink() or checkpoint.parent.is_symlink() or not checkpoint.is_file()
+                or _sha256_file(checkpoint) != tx.get("checkpoint_sha256")):
+            raise BrowserSubmissionUncertain("changed handoff checkpoint")
+    owned = _transition_record(_owned_chat_registry_path(repo)).get("chats")
+    rows = [row for row in owned if isinstance(row, dict)
+            and row.get("chat_id") == _chat_id(url)] if isinstance(owned, list) else []
+    if (len(rows) != 1 or rows[0].get("chat_url") != url or rows[0].get("project_key") != _project_key(repo)
+            or rows[0].get("repo") != str(repo.resolve()) or rows[0].get("handoff_token") != token
+            or rows[0].get("created_reason") != kind):
+        raise BrowserSubmissionUncertain("missing owned successor proof")
+
+
+def _check_transitions(repo: Path, *, recover: bool = False) -> None:
+    record = project_record(repo)
+    proofs = record.get("transition_proofs", {})
+    if (not isinstance(proofs, dict) or set(proofs) - {"bootstrap", "rollover"}
+            or "pending_handoff_token" in record):
+        raise BrowserSubmissionUncertain("pending or invalid Chat transition")
+    current = "rollover" if "rollover" in proofs else "bootstrap"
+    for kind, path in (("bootstrap", _bootstrap_transaction_path(repo)), ("rollover", _rollover_transaction_path(repo))):
+        tx = _transition_record(path)
+        phase = tx.get("state")
+        if kind not in proofs:
+            if not tx and not path.exists():
+                continue
+            if phase in {"prepared", "failed"} and not any(key in tx for key in
+                    ("dispatch", "dispatch_reserved", "reply_sha256")) and not tx.get("successor_chat_url"):
+                continue
+            raise BrowserSubmissionUncertain("previous Chat transition needs reconciliation")
+        token = tx.get("handoff_token")
+        if (phase not in {"acknowledged", "bound"} or tx.get("kind") != kind
+                or not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", token)
+                or proofs[kind] != _transition_identity(tx)):
+            raise BrowserSubmissionUncertain("changed or missing Chat transition proof")
+        if kind != current:
+            if phase != "bound":
+                raise BrowserSubmissionUncertain("unresolved previous Chat transition")
+            continue
+        if record.get("last_handoff_token") != token:
+            raise BrowserSubmissionUncertain("changed Chat transition token")
+        _verify_current_binding(repo, record, tx)
+        if phase == "acknowledged":
+            if not recover:
+                raise BrowserSubmissionUncertain("pending Chat transition recovery")
+            tx.update(state="bound", recovered_binding=True, updated_utc=_utc_now(),
+                      archive_state="pending" if kind == "rollover" else "not_applicable")
+            _atomic_json(path, tx)
+    if "last_handoff_token" in record and not proofs:
+        raise BrowserSubmissionUncertain("missing Chat transition proof")
+    if not record.get("chat_url"):
+        owned = _transition_record(_owned_chat_registry_path(repo)).get("chats", [])
+        if not isinstance(owned, list) or any(not isinstance(row, dict) or row.get("handoff_token") for row in owned):
+            raise BrowserSubmissionUncertain("missing project binding for owned Chat successor")
 
 
 def _bound_route(repo: Path, record: dict) -> dict | None:
@@ -1379,6 +1480,22 @@ def queue_verified_archives(
         "queue": archive_queue_status(repo),
     }
 
+def _repository_marker(remote_url: str) -> str | None:
+    try:
+        parsed = urlsplit(remote_url)
+        if remote_url.startswith("git@github.com:"):
+            path = "/" + parsed.path.removeprefix("git@github.com:")
+        elif parsed.scheme in {"https", "ssh"} and parsed.hostname == "github.com":
+            path = parsed.path
+        else:
+            return None
+    except ValueError:
+        return None
+    if re.fullmatch(r"/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,104}", path):
+        return "https://github.com" + path
+    return None
+
+
 def _chat_has_bootstrap_markers(
     target: cdp.Target,
     *,
@@ -1386,10 +1503,13 @@ def _chat_has_bootstrap_markers(
     remote_url: str,
     control_branch: str,
 ) -> bool:
+    repository = _repository_marker(remote_url)
+    if not repository:
+        return False
     required = [
         "Do Again automation workspace bootstrap.",
         f"Project: {repo.name}",
-        f"Repository: {remote_url}",
+        f"Repository: {repository}",
         f"Control branch: {control_branch}",
     ]
     if not all(_page_contains(target, marker) for marker in required):
@@ -1673,7 +1793,7 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
     reason = "rollover" if checkpoint is not None else "bootstrap"
     token = checkpoint["handoff_token"] if checkpoint is not None else secrets.token_hex(16)
     tx = {
-        "schema_version": 1, "kind": reason, "handoff_token": token,
+        "schema_version": 1, "kind": reason, "handoff_token": token, "state": "prepared",
         "predecessor_chat_url": previous or None, "successor_chat_url": None,
         "created_utc": _utc_now(), "archive_state": "not_started",
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
@@ -1684,61 +1804,103 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
         tx.update(checkpoint_path=str(_checkpoint_path(repo, token)),
                   checkpoint_sha256=_sha256_file(_checkpoint_path(repo, token)))
 
+    stored = _transition_record(path)
+    reserved = False
+
+    def verify_storage():
+        if request_fingerprint(_transition_record(path)) != request_fingerprint(stored):
+            raise BrowserSubmissionUncertain("changed or lost chat transition record")
+
     def persist(state, **values):
+        nonlocal stored
+        verify_storage()
         tx.update(values, state=state, updated_utc=_utc_now())
-        _atomic_json(path, tx)
+        try:
+            _atomic_json(path, tx)
+        except OSError:
+            if _transition_record(path) == tx:
+                stored = tx.copy()
+            raise
+        stored = tx.copy()
+        verify_storage()
 
     def check_binding():
         current = project_record(repo)
-        if _binding_fields(record) != _binding_fields(current) or _bound_route(repo, current) != route:
+        if (_binding_fields(record) != _binding_fields(current) or _bound_route(repo, current) != route
+                or current.get("pending_handoff_token") != (token if reserved else None)
+                or current.get("transition_proofs") != record.get("transition_proofs")):
             raise BrowserError("project binding changed during chat transition")
         if checkpoint is not None and _sha256_file(_checkpoint_path(repo, token)) != tx["checkpoint_sha256"]:
             raise BrowserError("rollover checkpoint changed during chat transition")
+        return current
 
     check_binding()
-    persist("prepared")
+    if stored.get("state") != "bound":
+        persist("prepared")
     target = cdp.create_target(port, CHATGPT_URL, background=True)
     try:
         target, _ = wait_for_authenticated(port, chat_url=target.url, timeout=30.0, target=target)
         dispatch = {}
 
         def reserve():
+            nonlocal reserved
+            if reserved:
+                raise BrowserSubmissionUncertain("reused chat transition reservation")
+            current = check_binding()
+            verify_storage()
+            tx["successor_target_id"] = target.id
+            _verify_transition_dispatch(tx, dispatch)
+            reserved = True
+            _atomic_json(_project_record_path(repo), dict(current, pending_handoff_token=token))
+            persist("dispatching", dispatch_reserved=True, dispatch=json.loads(json.dumps(dispatch)))
             check_binding()
-            if tx.get("dispatch_reserved") or _read_json(path) != tx:
-                raise BrowserSubmissionUncertain("changed or reused chat transition reservation")
-            persist("dispatching", successor_target_id=target.id, dispatch_reserved=True, dispatch=dispatch.copy())
 
         result = send_message(target, prompt, timeout=180.0, before_dispatch=reserve,
                               expected_chat_url=CHATGPT_URL, required_route=route,
                               evidence=dispatch, verify_reservation=True)
+        if not reserved or tx["state"] != "dispatching":
+            raise BrowserSubmissionUncertain("missing Chat transition reservation")
+        verify_storage()
+        check_binding()
         url = str(result.get("chat_url") or "")
         answer = str(result.get("response") or "").strip()
-        persist("successor_created", successor_chat_url=url or None, successor_target_id=target.id,
-                reply_sha256=hashlib.sha256(answer.encode()).hexdigest(), dispatch=dispatch)
         if answer != expected:
-            persist("failed", rejection="unexpected_reply")
+            persist("failed", rejection="unexpected_reply", successor_chat_url=url or None)
             raise BrowserError("successor chat did not acknowledge the exact handoff token"
                                if checkpoint is not None else "ChatGPT bootstrap did not return the exact readiness marker")
         if not _chat_id(url) or _chat_id(url) == _chat_id(previous) or _chat_id(url) in _all_bound_chat_ids():
             raise BrowserError("successor chat did not bind a distinct conversation URL")
-        check_binding()
+        reply = hashlib.sha256(answer.encode()).hexdigest()
+        accepted = dict(tx["dispatch"], accepted_chat_url=url, reply_sha256=reply, accepted_user_turns=1)
+        if (request_fingerprint(dispatch) != request_fingerprint(accepted)
+                or request_fingerprint(result.get("dispatch")) != request_fingerprint(accepted)):
+            raise BrowserSubmissionUncertain("changed Chat transition dispatch evidence")
+        _verify_transition_dispatch(dict(tx, successor_chat_url=url, reply_sha256=reply), accepted, accepted=True)
+        persist("successor_created", successor_chat_url=url, reply_sha256=reply, dispatch=accepted)
         persist("acknowledged")
         _record_owned_chat(repo, url, created_reason=reason, handoff_token=token)
-        check_binding()
-        updated = dict(project_record(repo), chat_url=url, updated_utc=_utc_now(), last_handoff_token=token)
+        updated = dict(check_binding(), chat_url=url, updated_utc=_utc_now(), last_handoff_token=token)
+        updated.pop("pending_handoff_token")
+        updated["transition_proofs"] = {**record.get("transition_proofs", {}), reason: _transition_identity(tx)}
         if route is not None:
             updated["required_chat_route"] = route
         if checkpoint is not None:
             updated.update(previous_chat_url=previous, rollover_count=int(record.get("rollover_count") or 0) + 1,
                            last_rollover_utc=_utc_now(), last_checkpoint_path=tx["checkpoint_path"])
+        _verify_current_binding(repo, updated, tx)
+        verify_storage()
         _atomic_json(_project_record_path(repo), updated)
+        if project_record(repo) != updated:
+            raise BrowserSubmissionUncertain("Chat transition binding did not persist")
         persist("bound", archive_state="pending" if previous else "not_applicable")
         return replace(target, url=url), updated, tx
     except Exception as exc:
-        uncertain = isinstance(exc, BrowserSubmissionUncertain) or tx["state"] in {
-            "dispatching", "successor_created", "acknowledged", "bound"
-        }
-        if tx["state"] != "bound":
+        uncertain = isinstance(exc, BrowserSubmissionUncertain) or (reserved and tx["state"] != "failed")
+        if tx["state"] not in {"failed", "bound"} and (uncertain or stored.get("state") != "bound"):
+            if uncertain and not reserved:
+                current = project_record(repo)
+                if _binding_fields(record) == _binding_fields(current):
+                    _atomic_json(_project_record_path(repo), dict(current, pending_handoff_token=token))
             persist("submission_uncertain" if uncertain else "failed", error_type=type(exc).__name__)
         if not uncertain:
             cdp.close_target(port, target.id)
@@ -1753,49 +1915,6 @@ def _send_transition(repo, record, port, prompt, expected, path, *, checkpoint=N
 def _binding_fields(record):
     return {key: record.get(key) or None for key in ("repo", "key", "control_branch", "remote_url", "chat_url")}
 
-
-def _resume_committed_binding(repo: Path) -> None:
-    record = project_record(repo)
-    if not record.get("chat_url") or not record.get("last_handoff_token"):
-        return
-    for kind, path in (("bootstrap", _bootstrap_transaction_path(repo)), ("rollover", _rollover_transaction_path(repo))):
-        if path.is_symlink() or path.parent.is_symlink():
-            raise BrowserSubmissionUncertain("indirect chat transition record")
-        tx = _read_json(path)
-        token = tx.get("handoff_token")
-        if tx.get("state") != "acknowledged" or record["last_handoff_token"] != token:
-            continue
-        url = tx.get("successor_chat_url")
-        original = dict(record, chat_url=tx.get("predecessor_chat_url"))
-        proof = tx.get("dispatch")
-        marker = "DO_AGAIN_PROJECT_READY" if kind == "bootstrap" else "DO_AGAIN_HANDOFF_READY " + token
-        if (tx.get("kind") != kind or not _chat_id(str(url or "")) or record["chat_url"] != url
-                or tx.get("binding_sha256") != request_fingerprint(_binding_fields(original))
-                or tx.get("dispatch_reserved") is not True or not isinstance(proof, dict)
-                or proof.get("prompt_sha256") != tx.get("prompt_sha256")
-                or proof.get("target_id") != tx.get("successor_target_id")
-                or tx.get("required_route") != _bound_route(repo, record)
-                or proof.get("required_route") != tx.get("required_route")
-                or tx.get("required_route") and proof.get("observed_route") != tx["required_route"]
-                or proof.get("accepted_user_turns") != 1 or proof.get("prior_user_turns") != 0
-                or proof.get("reply_sha256") != hashlib.sha256(marker.encode()).hexdigest()
-                or tx.get("reply_sha256") != proof["reply_sha256"]):
-            raise BrowserSubmissionUncertain("incomplete chat binding proof")
-        if kind == "rollover":
-            checkpoint = _checkpoint_path(repo, token)
-            if (record.get("previous_chat_url") != tx["predecessor_chat_url"]
-                    or str(checkpoint) != tx.get("checkpoint_path")
-                    or record.get("last_checkpoint_path") != str(checkpoint)
-                    or checkpoint.is_symlink() or not checkpoint.is_file()
-                    or _sha256_file(checkpoint) != tx.get("checkpoint_sha256")):
-                raise BrowserSubmissionUncertain("changed handoff checkpoint")
-        owned = _read_json(_owned_chat_registry_path(repo)).get("chats", [])
-        if not any(row.get("chat_url") == url and row.get("project_key") == _project_key(repo)
-                   and row.get("handoff_token") == token and row.get("created_reason") == kind for row in owned):
-            raise BrowserSubmissionUncertain("missing owned successor proof")
-        tx.update(state="bound", recovered_binding=True, updated_utc=_utc_now(),
-                  archive_state="pending" if kind == "rollover" else "not_applicable")
-        _atomic_json(path, tx)
 
 def _retire_predecessor(repo, transaction, port, old_target, target):
     previous = transaction["predecessor_chat_url"]
@@ -1815,8 +1934,12 @@ def _retire_predecessor(repo, transaction, port, old_target, target):
             cdp.close_target(port, old_target.id)
     except Exception as exc:
         transaction.update(archive_state="retry", archive_error=f"{type(exc).__name__}: {exc}"[:512])
+    path = _rollover_transaction_path(repo)
+    current = _transition_record(path)
+    if current.get("state") != "bound" or _transition_identity(current) != _transition_identity(transaction):
+        raise BrowserSubmissionUncertain("changed Chat transition during predecessor retirement")
     transaction["updated_utc"] = _utc_now()
-    _atomic_json(_rollover_transaction_path(repo), transaction)
+    _atomic_json(path, transaction)
 
 
 @_project_operation
@@ -1872,6 +1995,11 @@ def register_project(
     repo = repo.resolve()
     value = project_record(repo)
     route = _bound_route(repo, value)
+    if value.get("transition_proofs") or value.get("pending_handoff_token"):
+        _check_transitions(repo)
+        for field, new in (("chat_url", chat_url), ("remote_url", remote_url), ("control_branch", control_branch)):
+            if new is not None and new != value.get(field):
+                raise BrowserError("cannot replace a verified Chat binding during registration")
     if route is not None:
         value["required_chat_route"] = route
     value.update(
@@ -1902,7 +2030,7 @@ def _bootstrap_prompt(
     prompt = f"""Do Again automation workspace bootstrap.
 
 Project: {repo.name}
-Repository: {remote_url}
+Repository: {_repository_marker(remote_url) or '[remote withheld]'}
 Control branch: {control_branch}
 
 When development work is requested in this conversation, use the Do Again request/receipt loop for local execution. Submit scoped request JSON files under automation/do_again/requests on the control branch, read matching receipts under automation/do_again/receipts, inspect failures, and iterate until the goal is actually complete. Do not claim a local action succeeded without a receipt."""
@@ -1926,14 +2054,9 @@ def ensure_project_chat(
     control_branch: str,
 ) -> dict[str, Any]:
     repo = repo.resolve()
-    _resume_committed_binding(repo)
-    project_route(repo)
+    _check_transitions(repo, recover=True)
     saved = project_record(repo)
-    if not saved.get("chat_url") and any(
-        _read_json(path).get("state") == "bound"
-        for path in (_bootstrap_transaction_path(repo), _rollover_transaction_path(repo))
-    ):
-        raise BrowserSubmissionUncertain("bound chat is missing its project record")
+    _bound_route(repo, saved)
     if saved.get("chat_url") and (saved.get("remote_url", remote_url) != remote_url
                                    or saved.get("control_branch", control_branch) != control_branch):
         raise BrowserError("cannot reuse a chat for a different repository or control branch")

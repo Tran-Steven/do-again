@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from receipt_fixture import transition_sender
 from do_again.browser import cdp
 from do_again.browser.runtime import (
     BrowserAuthRequired,
@@ -214,10 +215,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                 ),
                 patch(
                     "do_again.browser.runtime.send_message",
-                    return_value={
-                        "response": "DO_AGAIN_PROJECT_READY",
-                        "chat_url": "https://chatgpt.com/c/new-project",
-                    },
+                    side_effect=transition_sender("DO_AGAIN_PROJECT_READY", "https://chatgpt.com/c/new-project"),
                 ) as send_mock,
             ):
                 value = ensure_project_chat(
@@ -422,10 +420,7 @@ class BrowserRuntimeTests(unittest.TestCase):
                     ),
                     patch(
                         "do_again.browser.runtime.send_message",
-                        return_value={
-                            "response": "DO_AGAIN_HANDOFF_READY fixedtoken",
-                            "chat_url": "https://chatgpt.com/c/new",
-                        },
+                        side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixedtoken", "https://chatgpt.com/c/new"),
                     ),
                     patch("do_again.browser.runtime.cdp.close_target") as close_mock,
                 ):
