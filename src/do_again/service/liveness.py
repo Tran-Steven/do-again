@@ -473,11 +473,12 @@ def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
         passive = wakes.passive(value, now)
         target = _target(fence, create=not passive)
         if passive:
-            probe = browser._prompt_probe(target) if target else {}
-            if probe.get("prompt") is not True or probe.get("login") is not False or probe.get("challenge") is not False:
+            snapshot = browser.page_status(target) if target else {}
+            if not browser.usable_prompt(snapshot):
                 raise browser.BrowserError("waiting for the bound conversation")
-            browser.check_destination(fence.binding["chat_url"], probe.get("url"))
-        snapshot = browser._assistant_snapshot(target)
+            browser.check_destination(fence.binding["chat_url"], snapshot.get("url"))
+        else:
+            snapshot = browser._assistant_snapshot(target)
         if not isinstance(snapshot, dict) or type(snapshot.get("busy")) is not bool:
             value.update(state="blocked", browser_probe_error="Missing conversation activity evidence")
             return None

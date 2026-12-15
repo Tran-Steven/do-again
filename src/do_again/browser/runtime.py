@@ -30,7 +30,7 @@ from .errors import BrowserAuthRequired, BrowserError, BrowserSubmissionUncertai
 from .notifications import challenge, compatibility, marker_for
 from .observations import (
     _answer_state, _assistant_snapshot, _bootstrap_acknowledged, _composer_state, _context_limit_warning,
-    _conversation_pressure_chars, _normalize_assistant_text, _page_contains,
+    _conversation_pressure_chars, _normalize_assistant_text, _page_contains, page_status, usable_prompt,
 )
 from .storage import (
     atomic_json as _atomic_json, file_lock as _file_lock,
@@ -551,25 +551,6 @@ def _find_chatgpt_target(port: int, chat_url: str | None = None) -> cdp.Target |
     return rows[0] if rows else None
 
 
-def _prompt_probe(target: cdp.Target) -> dict[str, Any]:
-    expression = r"""(() => {
-const body = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
-const prompt = document.querySelector('#prompt-textarea,[data-testid="prompt-textarea"],textarea,div[contenteditable="true"]');
-const challenge = document.querySelector('iframe[src*="challenges.cloudflare.com"],.cf-turnstile');
-const login = Array.from(document.querySelectorAll('button,a')).some(el => /^(log in|sign up|create an account)$/i.test((el.innerText || '').trim()));
-return {
-  url: location.href,
-  title: document.title,
-  prompt: !!prompt,
-  challenge: !!challenge || /just a moment|verify you are human|checking your browser/i.test(document.title),
-  login,
-  readyState: document.readyState
-};
-})()"""
-    value = cdp.evaluate(target, expression, timeout=15.0)
-    return value if isinstance(value, dict) else {}
-
-
 def _ensure_chatgpt_target(port: int, chat_url: str | None = None) -> cdp.Target:
     target = _find_chatgpt_target(port, chat_url)
     if target is not None:
@@ -601,10 +582,12 @@ def wait_for_authenticated(
             if len(matches) != 1 or matches[0].websocket_url != target.websocket_url:
                 raise BrowserError("Chat authentication tab disappeared or changed")
             current = matches[0]
+            last = {}
             if current.url.startswith(CHATGPT_URL):
-                last = _prompt_probe(current)
-                if (last.get("prompt") is True and last.get("challenge") is False
-                        and last.get("login") is False):
+                last = page_status(current)
+                if last.get("limited"):
+                    raise BrowserError("Chat access is temporarily limited")
+                if usable_prompt(last):
                     if last.get("url") != current.url:
                         raise BrowserError("Chat destination changed during authentication")
                     if expected is not None:
@@ -801,6 +784,10 @@ def _guarded_composer(state: dict, route: dict, required: dict | None) -> None:
         raise BrowserError("guarded Chat dispatch needs a clear composer and exact visible route")
 
 
+class DisabledSubmit(BrowserError):
+    """The exact draft remained in place but the submit control never became usable."""
+
+
 def _ready_to_dispatch(target, text: str, expected: str, route: dict,
                        required_route: dict | None, before: dict, *, guarded: bool = False, attempts: int = 9) -> dict:
     for attempt in range(attempts):
@@ -819,7 +806,7 @@ def _ready_to_dispatch(target, text: str, expected: str, route: dict,
             raise BrowserError("ChatGPT composer content, route or conversation changed before dispatch")
         if not ready.get("submit_blocked"):
             return ready
-    raise BrowserError("ChatGPT send control remains disabled or ambiguous")
+    raise DisabledSubmit("ChatGPT send control remains disabled or ambiguous")
 
 
 def send_message(
@@ -872,6 +859,7 @@ def send_message(
     if expected == CHATGPT_URL and (before["users"] or baseline.get("count")):
         raise BrowserError("new ChatGPT destination already contains messages")
     dispatch_started = False
+    reservation_started = False
     try:
         cdp.insert_text(target, text)
         time.sleep(0.15)
@@ -886,6 +874,7 @@ def send_message(
         if evidence is not None:
             evidence.update(proof)
         if before_dispatch is not None:
+            reservation_started = True
             before_dispatch()
         if verify_reservation:
             _ready_to_dispatch(target, text, expected, route, required_route, ready, guarded=True)
@@ -974,6 +963,8 @@ def send_message(
                 "ChatGPT submission outcome is uncertain after dispatch; "
                 "inspect the exact bound conversation before retrying"
             ) from exc
+        if reservation_started and isinstance(exc, DisabledSubmit):
+            raise BrowserSubmissionUncertain("preserve the reserved draft with an unavailable send control") from exc
         if isinstance(exc, cdp.CdpTimeoutError):
             raise BrowserError("ChatGPT composer preparation failed before submission") from exc
         raise

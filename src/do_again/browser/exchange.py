@@ -104,21 +104,52 @@ def _receipt(root: Path, key: str) -> Path:
     return root / (hashlib.sha256(key.encode()).hexdigest() + ".json")
 
 
+class UnsubmittedHandoff(BrowserError):
+    """An inserted handoff draft was never reserved. Return navigation was requested."""
+
+
 def deliver(root: Path, target, prompt: str, *, key: str, destination: str, route: dict,
-            guard: Callable[[], bool], observe_only: bool = False, fence=None, predecessor=None, prior_turns=()) -> dict:
+            guard: Callable[[], bool], observe_only: bool = False, fence=None, predecessor=None, prior_turns=(),
+            return_to: str | None = None) -> dict:
     """Use one private root per project and one stable key per authorized operation."""
     if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,180}", key)
             or not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > PROMPT_LIMIT
             or destination != CHATGPT_URL and not chat_id(destination)
             or not verified_chat_route(dict(required_route=route, observed_route=route), route)):
         raise BrowserError("invalid turn, destination or missing explicit Chat route")
+    if return_to is not None and (
+            observe_only or prior_turns or predecessor or destination != CHATGPT_URL
+            or not chat_id(return_to) or return_to != CHATGPT_URL + "c/" + chat_id(return_to)):
+        raise BrowserError("only a fresh handoff can restore its original conversation")
     request = dict(version=1, key=key, destination=destination, route=dict(route),
                    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(), prompt_bytes=len(prompt.encode()))
     _private_root(root, observe_only)
     with exclusive_guard(root / "writer.lock", time.monotonic() + 2) as acquired:
         if not acquired:
             raise BrowserError("project delivery already in progress")
-        return _deliver(root, target, prompt, request, guard, observe_only, fence, predecessor, prior_turns)
+        try:
+            return _deliver(root, target, prompt, request, guard, observe_only, fence, predecessor, prior_turns)
+        except runtime.DisabledSubmit:
+            if return_to is None:
+                raise
+            receipt = _receipt(root, key)
+            _admit(guard)
+            if any(_record(path) is not None for path in (
+                    root / "pending.json", root / "review.owner", receipt,
+                    receipt.with_suffix(".claim"), receipt.with_suffix(".reply"))):
+                raise BrowserSubmissionUncertain("preserve the reserved handoff") from None
+            draft = runtime._composer_state(target, prompt)
+            check_destination(CHATGPT_URL, draft.get("url"))
+            if (draft.get("matches") is not True or draft.get("busy") is not False
+                    or draft.get("focused") is not True or draft.get("submit_blocked") is not True
+                    or any(type(draft.get(k)) is not int or draft[k] != 0
+                           for k in ("users", "assistants", "matching_users"))
+                    or runtime.observe_route(draft, route) != route):
+                raise BrowserSubmissionUncertain("preserve the changed draft") from None
+            result = runtime.cdp.target_call(target, "Page.navigate", {"url": return_to}, timeout=10)
+            if result.get("errorText") or not result.get("frameId"):
+                raise BrowserSubmissionUncertain("return navigation is unconfirmed") from None
+            raise UnsubmittedHandoff("verify return to the prior conversation before retiring this attempt") from None
 
 
 def _private_root(root, observe_only=False):

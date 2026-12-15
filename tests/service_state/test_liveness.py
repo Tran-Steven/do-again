@@ -225,8 +225,8 @@ class LivenessIntegrationTests(unittest.TestCase):
         self.assertNotIn("private diagnostic", (self.state / "liveness.json").read_text())
         self.assertFalse((self.state / "wake-history").exists())
         self.passive.return_value["running"] = True
-        with patch.object(liveness.browser, "_prompt_probe", return_value={
-                "prompt": True, "login": False, "challenge": False, "url": "https://chatgpt.com/c/different",
+        with patch.object(liveness.browser, "page_status", return_value={
+                "prompt": True, "login": False, "challenge": False, "busy": False, "limited": False, "binding_notice": "", "url": "https://chatgpt.com/c/different",
         }) as probe:
             self.assertEqual(tick(180), "stalled_browser")
             mocks[-1].assert_not_called()

@@ -253,6 +253,83 @@ document.body.insertAdjacentHTML('beforeend',
         raise RuntimeError("message markup changed the observed controls, warning or turn order")
 
 
+def verify_page_status(fixture) -> None:
+    from do_again.browser import cdp, runtime
+    from do_again.browser.errors import BrowserError
+
+    if not fixture.url.startswith("http://127.0.0.1:"):
+        raise RuntimeError("page observation requires a loopback fixture")
+    answer = "network error, access temporarily limited, conversation has been deleted, start new chat"
+    cdp.evaluate(fixture, r"""(() => {
+document.body.innerHTML = '<main id="messages">' +
+  '<div data-message-id="u"><div class="old-user-message">fixture handoff</div></div>' +
+  '<div data-message-id="a"><div class="old-MarkdownRoot"><div class="MarkdownRoot"></div></div>' +
+  '<button aria-label="Log in">Log in</button><button aria-label="Stop">Stop</button>' +
+  '<p role="alert">maximum length for this conversation</p></div></main>' +
+  '<textarea id="prompt-textarea">local draft</textarea><button id="menu" disabled>Open profile menu</button>' +
+  '<div id="notice" role="alert"></div>';
+document.querySelector('.MarkdownRoot').textContent = """ + json.dumps(answer) + r""";
+})()""")
+    row = runtime.page_status(fixture)
+    if (not row["prompt"] or any(row[k] for k in ("no_editor", "empty", "login", "challenge", "busy", "limited",
+                                                 "hydrated", "binding_notice"))
+            or (row["user_count"], row["assistant_count"], row["latest_role"]) != (1, 1, "assistant")
+            or row["latest_assistant_sha256"] != hashlib.sha256(answer.encode()).hexdigest()
+            or any(text in json.dumps(row) for text in ("fixture handoff", "local draft", answer, "latest_user"))
+            or runtime._context_limit_warning(fixture, strict=True)):
+        raise RuntimeError("legacy history escaped the observation boundary")
+    cdp.evaluate(fixture, "document.querySelector('#menu').disabled=false; document.querySelector('textarea').value=''")
+    status = runtime.page_status(fixture, include_user=True)
+    if (status.get("latest_user") != "fixture handoff" or not status["hydrated"] or not status["empty"]
+            or runtime._composer_state(fixture, "fixture handoff")["last_user_id"] != "u"
+            or runtime._answer_state(fixture, "fixture handoff", 1)["assistant_id"] != "a"):
+        raise RuntimeError("the explicit handoff and message anchors differ")
+    for markup, key, expected in (
+        ("Conversation has been deleted", "binding_notice", ""),
+        ("Conversation has been deleted <button>Start new chat</button>", "binding_notice",
+         "conversation has been deleted / start new chat"),
+        ("Network error", "binding_notice", "network error"),
+        ("Error generating a reply", "binding_notice", "error generating"),
+        ("Something went wrong", "binding_notice", "something went wrong"),
+        ("<button>Log in</button>", "binding_notice", "login"),
+        ("<div class=cf-turnstile>Verify</div>", "challenge", True),
+        ("<button aria-label=Stop>Stop</button>", "busy", True),
+        ("Access temporarily limited", "limited", True),
+        ("You made requests too quickly", "limited", True),
+    ):
+        cdp.evaluate(fixture, "document.querySelector('#notice').innerHTML=" + json.dumps(markup))
+        if runtime.page_status(fixture)[key] != expected:
+            raise RuntimeError("visible status was not classified")
+    cdp.evaluate(fixture, """document.querySelector('#notice').innerHTML='<textarea placeholder="second"></textarea>';
+document.querySelector('#menu').textContent='Add files and more'""")
+    ambiguous = runtime.page_status(fixture)
+    if any(ambiguous[key] for key in ("prompt", "empty", "no_editor", "hydrated")):
+        raise RuntimeError("ambiguous editors were treated as usable or absent")
+    cdp.evaluate(fixture, r"""document.querySelector('#notice').replaceChildren();
+document.querySelector('#messages').insertAdjacentHTML('beforeend',
+ '<div data-message-id="b" data-message-author-role="user"><span class="user-message"></span></div>');
+document.querySelector('.user-message').textContent='\u00e9'.repeat(16385)""")
+    row = runtime.page_status(fixture)
+    if (row["user_count"], row["latest_role"], row["hydrated"]) != (2, "user", True):
+        raise RuntimeError("mixed message labels were counted twice or the Add files control was missed")
+    try:
+        runtime.page_status(fixture, include_user=True)
+    except BrowserError:
+        pass
+    else:
+        raise RuntimeError("oversized handoff text left the tab")
+    cdp.evaluate(fixture, "document.querySelector('textarea').remove()")
+    if not runtime.page_status(fixture)["no_editor"]:
+        raise RuntimeError("missing editor was not identified")
+    cdp.evaluate(fixture, """document.querySelector('[data-message-id="a"]').insertAdjacentHTML('beforeend',
+ '<div class="MarkdownRoot">conflicting assistant body</div>')""")
+    try:
+        runtime.page_status(fixture)
+    except BrowserError:
+        return
+    raise RuntimeError("two legacy bodies claimed one turn")
+
+
 def verify_historical_chat(fixture) -> None:
     from do_again.browser import cdp, handoff, runtime
 
@@ -405,6 +482,34 @@ def main() -> int:
         return run_smoke()
 
 
+def verify_dedicated_browser(root, base_url):
+    from unittest.mock import patch
+    from do_again.browser import cdp, runtime
+
+    paths = runtime._paths(root / "owner", root / "dedicated-profile")
+    port = runtime._select_port({})
+    options = dict(profile=paths.profile, binary=runtime.discover_browser(), port=port)
+    url = base_url + "c/owned"
+    if not base_url.startswith("http://127.0.0.1:"):
+        raise RuntimeError("local browser fixture required")
+    with (patch.object(runtime, "CHATGPT_URL", base_url),
+          patch.object(runtime, "_chat_id", lambda candidate: "owned" if candidate == url else "")):
+        try:
+            pid = runtime.dedicated_browser(paths.root, initial_url=url, **options)
+            target = wait_target(cdp, port, url)
+            wait_title(cdp, target, "Do Again Browser Smoke")
+            original = paths.state.read_bytes()
+            for initial in (None, url):
+                if (runtime.dedicated_browser(paths.root, initial_url=initial, **options) != pid
+                        or paths.state.read_bytes() != original
+                        or [tab.id for tab in cdp.targets(port) if tab.url == url] != [target.id]):
+                    raise RuntimeError("dedicated observation changed owner or opened another tab")
+        finally:
+            with patch.object(runtime, "browser_paths", return_value=paths):
+                runtime.stop_browser(force=True)
+    print("Verified dedicated process, profile, exact port and single loopback tab")
+
+
 def run_smoke() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -495,6 +600,8 @@ def run_smoke() -> int:
                 cdp.evaluate(fixture, "const alert = document.createElement('div'); alert.setAttribute('role','alert'); alert.textContent='maximum length for this conversation'; document.body.append(alert)")
                 if not _context_limit_warning(fixture):
                     raise RuntimeError(f"{variant} limit alert was not detected")
+                if variant == "labeled":
+                    verify_page_status(fixture)
                 cdp.close_target(int(first["port"]), fixture.id)
             fixture = cdp.create_target(int(first["port"]), url + "modern-restart", background=True)
             wait_title(cdp, fixture, "Do Again Browser Smoke")
@@ -549,6 +656,8 @@ def run_smoke() -> int:
                 else:
                     raise RuntimeError("background fallback target did not become ready")
                 stop_browser(force=True)
+                if sys.platform == "darwin" and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted":
+                    verify_dedicated_browser(Path(tmp).resolve(), url)
 
             print("BROWSER_SMOKE_OK")
             return 0

@@ -191,6 +191,35 @@ class ProjectExchangeTests(unittest.TestCase):
         self.ui.enter.assert_called_once()
         self.assertFalse((self.root / "pending.json").exists())
 
+    def test_only_an_unchanged_unreserved_fresh_handoff_can_navigate_back(self):
+        home = exchange.CHATGPT_URL
+        target = replace(self.ui.target, url=home)
+        self.ui.snapshot.side_effect = lambda _: {"url": home, "count": 0, "busy": False}
+        options = dict(self.options, destination=home, return_to=self.ui.url)
+        def composer(target, text, **kwargs):
+            return dict(self.ui.compose(target, text, **kwargs), url=home, users=0, assistants=0,
+                        last_user_id=None, last_assistant_id=None, submit_blocked=not next(enabled, False))
+
+        self.ui.composer.side_effect = composer
+        for phase in ("changed", "blocked", "reserved"):
+            enabled = iter([False, phase == "reserved"])
+            self.ui.draft = ""
+            def guard():
+                if phase == "changed" and self.ui.draft:
+                    self.ui.draft = "a different draft"
+                return True
+            error = exchange.UnsubmittedHandoff if phase == "blocked" else BrowserSubmissionUncertain
+            with (self.subTest(phase=phase), patch.object(runtime.cdp, "target_call",
+                                                        return_value={"frameId": "first"}) as navigate):
+                with self.assertRaises(error):
+                    exchange.deliver(self.root, target, self.prompt, **dict(options, guard=guard))
+                if phase == "blocked":
+                    navigate.assert_called_once_with(target, "Page.navigate", {"url": self.ui.url}, timeout=10)
+                else:
+                    navigate.assert_not_called()
+                self.assertEqual((self.root / "pending.json").exists(), phase == "reserved")
+        self.ui.enter.assert_not_called()
+
     def review(self, **options):
         return replace(exchange.Review("trial-01", "a"*64, self.ui.url, PIN, int(time.time())+600, 2, 4096),
                        **options)

@@ -364,19 +364,27 @@ class BrowserRuntimeTests(unittest.TestCase):
                                  ([other], other.url), ([tab], other.url), ([tab], None)):
             with (self.subTest(listed=listed, observed=observed), patch.object(runtime, "time") as clock,
                   patch.object(cdp, "targets", return_value=listed),
-                  patch.object(runtime, "_prompt_probe", return_value={
-                      "prompt": True, "login": False, "challenge": False, "url": observed,
+                  patch.object(runtime, "page_status", return_value={
+                      "prompt": True, "login": False, "challenge": False, "busy": False, "limited": False, "binding_notice": "", "url": observed,
                   }) as probe, self.assertRaises(BrowserError)):
                 clock.monotonic.side_effect = [0, 0, 2]
                 wait_for_authenticated(9223, chat_url=tab.url, timeout=1, target=tab)
             if listed != [tab] and listed != [other]:
                 probe.assert_not_called()
         with (patch.object(cdp, "targets", side_effect=[[foreign], [tab]]),
-              patch.object(runtime.time, "sleep"), patch.object(runtime, "_prompt_probe", return_value={
-                  "prompt": True, "login": False, "challenge": False, "url": tab.url,
+              patch.object(runtime.time, "sleep"), patch.object(runtime, "page_status", return_value={
+                  "prompt": True, "login": False, "challenge": False, "busy": False, "limited": False, "binding_notice": "", "url": tab.url,
               }) as probe):
             self.assertEqual(wait_for_authenticated(9223, target=tab)[0], tab)
         probe.assert_called_once_with(tab)
+
+    def test_a_rate_limit_with_a_visible_editor_cannot_trigger_login_or_mode_changes(self):
+        tab = cdp.Target("bound", "https://chatgpt.com/c/bound", "", "ws://127.0.0.1/bound")
+        state = dict(prompt=True, limited=True, login=False, challenge=False, url=tab.url, binding_notice="")
+        with (patch.object(cdp, "targets", return_value=[tab]), patch.object(runtime, "page_status", return_value=state),
+              self.assertRaisesRegex(BrowserError, "temporarily limited") as problem):
+            wait_for_authenticated(9223, target=tab)
+        self.assertNotIsInstance(problem.exception, runtime.BrowserAuthRequired)
 
     def test_unresolved_owner_is_not_a_successful_stopped_or_authenticated_status(self):
         with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DO_AGAIN_HOME=tmp),
@@ -402,7 +410,7 @@ class BrowserRuntimeTests(unittest.TestCase):
               patch.object(runtime, "_owns_endpoint", return_value=True),
               patch.object(cdp, "create_target", side_effect=AssertionError),
               patch.object(cdp, "targets", side_effect=[[], [tab], [tab]]),
-              patch.object(runtime, "_prompt_probe", return_value={"prompt":True, "login":False, "challenge":False, "url": tab.url})):
+              patch.object(runtime, "page_status", return_value={"prompt":True, "login":False, "challenge":False, "busy": False, "limited": False, "binding_notice": "", "url": tab.url})):
             empty = browser_status(verify_session=True)
             self.assertIsNone(empty["session_ready"])
             self.assertFalse(empty["authenticated"])

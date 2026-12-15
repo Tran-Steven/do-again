@@ -54,18 +54,18 @@ class BrowserHardeningTests(unittest.TestCase):
     def test_new_target_auth_is_verified_by_id_even_with_same_root_url(self):
         first = cdp.Target("first", browser.CHATGPT_URL, "", "ws://127.0.0.1/first")
         second = cdp.Target("second", browser.CHATGPT_URL, "", "ws://127.0.0.1/second")
-        with patch.object(cdp, "targets", return_value=[first, second]), patch.object(browser, "_prompt_probe", return_value={"prompt": True, "login": False, "challenge": False, "url": second.url}) as probe:
+        with patch.object(cdp, "targets", return_value=[first, second]), patch.object(browser, "page_status", return_value={"prompt": True, "login": False, "challenge": False, "busy": False, "limited": False, "binding_notice": "", "url": second.url}) as probe:
             target, _ = browser.wait_for_authenticated(9223, target=second)
         self.assertEqual(target.id, "second")
         probe.assert_called_once_with(second)
 
     def test_guest_composer_is_not_accepted_as_authenticated(self):
-        with patch.object(cdp, "targets", return_value=[self.target]), patch.object(browser, "_prompt_probe", return_value={"prompt": True, "login": True}), patch.object(browser.time, "sleep"):
+        with patch.object(cdp, "targets", return_value=[self.target]), patch.object(browser, "page_status", return_value={"prompt": True, "login": True}), patch.object(browser.time, "sleep"):
             with self.assertRaises(browser.BrowserAuthRequired):
                 browser.wait_for_authenticated(9223, target=self.target, timeout=0.001)
 
     def test_incomplete_page_load_is_retryable_without_latching_auth_failure(self):
-        with patch.object(cdp, "targets", return_value=[self.target]), patch.object(browser, "_prompt_probe", return_value={"prompt": False, "login": False, "challenge": False}), patch.object(browser.time, "sleep"):
+        with patch.object(cdp, "targets", return_value=[self.target]), patch.object(browser, "page_status", return_value={"prompt": False, "login": False, "challenge": False}), patch.object(browser.time, "sleep"):
             with self.assertRaises(browser.BrowserError) as error:
                 browser.wait_for_authenticated(9223, target=self.target, timeout=0.001)
         self.assertNotIsInstance(error.exception, browser.BrowserAuthRequired)
