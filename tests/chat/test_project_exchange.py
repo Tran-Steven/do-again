@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
+import time
 from pathlib import Path
 import tempfile
 import unittest
@@ -114,6 +116,56 @@ class ProjectExchangeTests(unittest.TestCase):
             exchange.deliver(self.root, self.ui.target, "new investigation", **dict(self.options, key="next"))
         self.ui.enter.assert_called_once()
         self.assertFalse((self.root / "pending.json").exists())
+
+    def review(self, **options):
+        return replace(exchange.Review("trial-01", "a"*64, self.ui.url, PIN, int(time.time())+600, 2, 4096),
+                       **options)
+
+    def step(self, review, action="continue"):
+        return review.advance(
+            self.root, self.ui.target, guard=self.guard,
+            render=lambda prior: self.prompt + " " + str(len(prior)),
+            interpret=lambda answer, prior: dict(action=action, seen=len(prior)+1))
+
+    def test_turn_budget_and_full_reply_proof_survive_restart(self):
+        review = self.review()
+        self.assertEqual(self.step(review)["state"], "submitted")
+        self.ui.answers.return_value = self.response | {"busy": True}
+        self.assertEqual(self.step(review)["state"], "waiting")
+        self.ui.answers.return_value = self.response
+        self.assertEqual(self.step(review)["state"], "ready")
+        self.assertEqual(self.step(review)["state"], "submitted")
+        self.ui.answers.return_value = self.response | dict(users=6, count=6, user_id="question-6",
+                                                           previous_user_id="question-5", assistant_id="reply-6")
+        final = self.step(review)
+        self.assertEqual(final["state"], "turn_limit")
+        self.assertEqual(final["prompt_bytes"], sum(len(x.encode()) for x in self.ui.messages))
+        self.assertEqual(self.step(replace(review)), final)
+        self.assertEqual(self.ui.enter.call_count, 2)
+        for change in (dict(turns=3), dict(plan_sha256="b"*64), dict(deadline=review.deadline+1)):
+            with self.assertRaises(BrowserSubmissionUncertain):
+                self.step(replace(review, **change))
+        next(self.root.glob("*.reply")).unlink()
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.step(review)
+        self.assertEqual(self.ui.enter.call_count, 2)
+
+    def test_expiry_or_reduced_byte_budget_cannot_start_a_review_turn(self):
+        with self.assertRaises(BrowserError):
+            self.step(self.review(deadline=1))
+        limited = self.review(total_bytes=8)
+        self.assertEqual(self.step(limited)["state"], "byte_limit")
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.step(replace(limited, total_bytes=1024))
+        self.ui.enter.assert_not_called()
+
+    def test_project_can_end_at_first_finding_without_spending_remaining_turns(self):
+        review = self.review(turns=12)
+        self.assertEqual(self.step(review)["state"], "submitted")
+        last = self.step(review, "stop")
+        self.assertEqual(last["state"], "stop")
+        self.assertEqual(self.step(review), last)
+        self.ui.enter.assert_called_once()
 
     def test_revocation_at_reservation_and_budget_rejection_never_send(self):
         with self.assertRaises(BrowserError):

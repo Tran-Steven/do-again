@@ -110,6 +110,14 @@ def deliver(root: Path, target, prompt: str, *, key: str, destination: str, rout
         raise BrowserError("invalid turn, destination or missing explicit Chat route")
     request = dict(version=1, key=key, destination=destination, route=dict(route),
                    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(), prompt_bytes=len(prompt.encode()))
+    _private_root(root, observe_only)
+    with exclusive_guard(root / "writer.lock", time.monotonic() + 2) as acquired:
+        if not acquired:
+            raise BrowserError("project delivery already in progress")
+        return _deliver(root, target, prompt, request, guard, observe_only)
+
+
+def _private_root(root, observe_only=False):
     if root.is_symlink() or root.parent.is_symlink():
         raise BrowserError("indirect project journal")
     if not root.exists():
@@ -119,10 +127,6 @@ def deliver(root: Path, target, prompt: str, *, key: str, destination: str, rout
         sync_directory(root.parent)
     if os.name == "posix" and (root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077):
         raise BrowserError("project journal must be private")
-    with exclusive_guard(root / "writer.lock", time.monotonic() + 2) as acquired:
-        if not acquired:
-            raise BrowserError("project delivery already in progress")
-        return _deliver(root, target, prompt, request, guard, observe_only)
 
 
 def _deliver(root, target, prompt, request, guard, observe_only):
@@ -204,3 +208,90 @@ def receive(root: Path, target, prompt: str, *, key: str, destination: str, rout
             raise BrowserSubmissionUncertain("observed reply changed after acceptance")
     _admit(guard)
     return reply
+
+
+@dataclass(frozen=True)
+class Review:
+    """The project supplies a stable session key, approved material digest and hard limits."""
+    key: str
+    plan_sha256: str
+    destination: str
+    route: dict
+    deadline: int
+    turns: int
+    total_bytes: int
+
+    def advance(self, root: Path, target, *, guard: Callable[[], bool], render, interpret) -> dict:
+        """One observation or submission per call. Only the project can interpret a decision."""
+        if (not isinstance(self.key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", self.key)
+                or not isinstance(self.plan_sha256, str) or not re.fullmatch("[0-9a-f]{64}", self.plan_sha256)
+                or not chat_id(self.destination)
+                or not verified_chat_route(dict(required_route=self.route, observed_route=self.route), self.route)
+                or type(self.deadline) is not int or self.deadline < 1
+                or type(self.turns) is not int or not 1 <= self.turns <= 12
+                or type(self.total_bytes) is not int or not 0 < self.total_bytes <= 8 * PROMPT_LIMIT):
+            raise BrowserError("invalid project review contract")
+        _private_root(root)
+        with exclusive_guard(root / "review.lock", time.monotonic() + 2) as acquired:
+            if not acquired:
+                raise BrowserError("another project review is in progress")
+            return self._advance(root, target, guard, render, interpret)
+
+    def _advance(self, root, target, guard, render, interpret):
+        run = request_fingerprint(self.key)
+        contract = request_fingerprint(vars(self))
+        header = root / (run + ".review")
+
+        def current():
+            return time.time() < self.deadline and guard() is True and request_fingerprint(vars(self)) == contract
+
+        if _record(header) is None:
+            _admit(current)
+            _reserve(header, {"contract": contract, "started": utc_now()})
+        if _record(header).get("contract") != contract:
+            raise BrowserSubmissionUncertain("changed review cannot reset a previous allowance")
+        history, spent, parent = [], 0, contract
+        for index in range(1, self.turns + 1):
+            key = f"review:{run}:{index}"
+            path = root / f"{run}.{index}.decision"
+            event = _record(path)
+            replay = event is not None
+            if not replay:
+                _admit(current)
+                prompt = render(tuple(history))
+                size = len(prompt.encode())
+                if not size or size > PROMPT_LIMIT or spent + size > self.total_bytes:
+                    return dict(state="byte_limit", turns=len(history), prompt_bytes=spent)
+                options = dict(key=key, destination=self.destination, route=self.route, guard=current)
+                receipt = _record(_receipt(root, key))
+                if receipt is None:
+                    deliver(root, target, prompt, **options)
+                    return dict(state="submitted", turns=index, prompt_bytes=spent + size)
+                reply = receive(root, target, prompt, **options)
+                if reply is None:
+                    return dict(state="waiting", turns=index, prompt_bytes=spent + size)
+                decision = interpret(reply.text, tuple(history))
+                if (not isinstance(decision, dict) or decision.get("action") not in
+                        ("continue", "stop", "hold", "propose")):
+                    raise BrowserError("review requires an explicit, bounded project disposition")
+                event = dict(parent=parent, index=index, decision=decision, prompt_bytes=size,
+                             receipt_sha256=request_fingerprint(receipt),
+                             reply_sha256=hashlib.sha256(reply.text.encode()).hexdigest(),
+                             observed_at=utc_now(), accepted_at=receipt["accepted_at"])
+                _admit(current)
+                _reserve(path, event)
+            receipt = _record(_receipt(root, key))
+            proof = _record(_receipt(root, key).with_suffix(".reply"))
+            if (event.get("parent") != parent or event.get("index") != index or not receipt or not proof
+                    or request_fingerprint(receipt) != event.get("receipt_sha256")
+                    or proof.get("receipt_sha256") != event["receipt_sha256"]
+                    or proof.get("reply_sha256") != event.get("reply_sha256")):
+                raise BrowserSubmissionUncertain("review history is incomplete or inconsistent")
+            spent += event["prompt_bytes"]
+            parent = request_fingerprint(event)
+            history.append(event["decision"])
+            action = event["decision"]["action"]
+            if action != "continue" or index == self.turns or not replay:
+                state = ("turn_limit" if index == self.turns else "ready") if action == "continue" else action
+                return dict(state=state, turns=index, prompt_bytes=spent, decision=event["decision"],
+                            checkpoint_sha256=parent)
