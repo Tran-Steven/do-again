@@ -1,6 +1,6 @@
-# Delivery and wake qualification · December 13, 2026
+# Delivery and wake qualification
 
-This record covers source based on [#123](https://github.com/Tran-Steven/do-again/pull/123) at `c209d143`. The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
+The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
 ## Recovery evidence on December 14
 
@@ -21,9 +21,15 @@ The [browser state store](../src/do_again/browser/storage.py) serializes competi
 
 Release retires the verified owner directory by rename, checks the owner again and removes only that owner's record. Transient access denials retry for up to one second during release. A terminal release error withholds verification success. Preserve any earlier submission uncertainty and reconcile its original journal before another send. The [two-worker tests](../tests/chat/test_browser_hardening.py) require one simulated Enter, matching reply observations and an empty queue even when both delivery and outbox retirement initially fail. A [separate process test](../tests/chat/test_browser_lock.py) covers contention and abrupt exit. These disconnected tests leave live browser and service behavior unqualified.
 
+### Archive recovery
+
+[Discovery](../src/do_again/browser/archive.py) indexes local receipt candidates in one pass. A substring or historical URL cannot authorize an archive. Verification of a historical conversation requires its original bootstrap or handoff and matching acknowledgment. A selected cleanup never widens to other owned conversations. An empty explicit selection means none.
+
+Before a click, recheck the binding, ownership, queue and target tab. A busy, missing or changed rollover predecessor stays protected. A failure before dispatch can retry. A persisted archive intent with no reliable outcome stays unresolved. Require fresh confirmation before marking the registry and queue archived. Never repeat the successor prompt to fix a failed archive.
+
 ### Claim, cancellation and retry
 
-The CLI and worker share [Git control record checks](../src/do_again/core/control.py). A claim, cancellation or retry starts from a verified commit. Each writes one path through a private index, pushes the exact child and verifies the remote result. A lost response is a reason to inspect the original ID. Competing changes can require reconciliation. Ordinary background synchronization and status or receipt publication retain their existing local commit recovery behavior. Keep unrelated work out of the dedicated control checkout.
+The CLI and worker share [Git control record checks](../src/do_again/core/control.py). A claim, cancellation or retry starts from a verified commit. Each writes one path through a private index, pushes the exact child and verifies the remote result. A lost response is a reason to inspect the original ID. Competing changes can require reconciliation. Automatic synchronization and publication must leave unrelated local commits alone. Only an exact pending terminal receipt backed by its ledger may recover its prior single-file child. Explicit synchronization of a clean descendant is separate. Divergence stops either path.
 
 The worker checks for cancellation before the claim, again after synchronization and immediately before execution. A matching marker blocks execution. Missing identity, changed contents or an unreadable marker leave the outcome unresolved. A started ledger takes precedence over a later stop marker. Inspect it for possible execution. A cancellation cannot undo work that already ran.
 
@@ -33,7 +39,7 @@ A retry binds the exact parent ID, request fingerprint and receipt digest. A lat
 
 ### What the next conversation receives
 
-The private checkpoint retains the full ordered history. The successor prompt fits in 32,768 UTF-8 bytes including its instructions. It carries counts, a shrinking window of recent records, the current goal and matching receipt, and a next action restricted to that goal. A cancelled goal stays stopped. The current goal can include up to two validated, unresolved diagnostic references. They never supply the objective. A rejected or cancelled revision cannot restore an older notice for the same case.
+The private checkpoint retains the full ordered history. Before dispatch and rebinding, compare the recorded project and control revisions with the current branch, head and file metadata for the request, cancellation and receipt sets. Changes require reconciliation. This catches ordinary local drift and does not attest remote freshness. The successor prompt fits in 32,768 UTF-8 bytes including its instructions. It carries counts, a shrinking window of recent records, the current goal and matching receipt, and a next action restricted to that goal. A cancelled goal stays stopped. The current goal can include up to two validated, unresolved diagnostic references. They never supply the objective. A rejected or cancelled revision cannot restore an older notice for the same case.
 
 The planner reads up to five approved files from a single committed source snapshot. It checks sizes before reading the blobs and rechecks the source before dispatch and publication. For the same task and conversation, a prior verified advancement to this exact sandbox head contributes its receipt and patch digests, tested source and structured counts. Receipt messages omit raw process errors. They require the reply to echo the request ID and receipt digest. The local journal stores observed UI evidence, prompt length and hashes. Keep it private.
 
@@ -44,6 +50,8 @@ At the earlier source checkpoint, three retries after a lost bootstrap or interr
 A zero exit alone cannot produce a verified isolated result. The admitted runner must report a positive count after exclusions. Empty, all-skipped, contradictory and oversized reports leave the patch unverified. The evidence includes the pinned image and manifest digests, runner, counts, elapsed milliseconds, byte count and report hash. These are observations of the test runner. They cannot establish independent coverage, user benefit or a model comparison. No live conversation, signed-in browser, service restart or native sleep and wake was exercised here.
 
 ## Wake decisions
+
+A tied stop takes precedence over an active continuation. A receipt for another goal or an orphan cannot end a wait early. Omitted and empty input objects share the same decision budget, including earlier reservations. A full conversation stays on hold until its binding changes. [Local recaps](../src/do_again/service/session_summary.py) count visible model and effort checks separately for pinned and unpinned routes. These observations do not establish model usage, cost or a useful decision.
 
 At the baseline, `check_liveness` selected a simulated CI send twice. Terminal CI, the same result again, an unrelated pending request and its failed receipt gave counts **1, 1, 1, 2**. The pending transition replaced the only fingerprint. No physical execution was measured.
 
@@ -75,11 +83,11 @@ At `545e7b9`, 165 integrated tests passed on Apple silicon with Python 3.13.15. 
 
 ```sh
 PYTHONPATH=src:tests python3 -B -m unittest \
-  test_journal_bytes test_isolated_flow test_isolated_pre_dispatch_retry \
-  test_ci_delivery_recovery test_ci_wait_metadata test_liveness test_liveness_durable_order \
-  test_request_fingerprints test_operator_progress test_dispatch_evidence test_one_gesture_delivery \
-  test_durable_browser_unknown test_daemon test_agent_notifications test_handoff_recovery \
-  test_agent_claims test_canary_broker test_read_canary
+  git_control.test_journal_bytes isolated.test_isolated_flow isolated.test_isolated_pre_dispatch_retry \
+  service_state.test_ci_delivery_recovery service_state.test_ci_wait_metadata service_state.test_liveness service_state.test_liveness_durable_order \
+  git_control.test_request_fingerprints service_state.test_operator_progress chat.test_dispatch_evidence chat.test_one_gesture_delivery \
+  chat.test_durable_browser_unknown service_state.test_daemon git_control.test_agent_notifications chat.test_handoff_recovery \
+  git_control.test_agent_claims native.test_canary_broker native.test_read_canary
 ```
 
 - `bbba0e0` shares durable writes in `core/persistence.py`. General JSON uses UTF-8, browser JSON escapes Unicode and both retain platform line endings. Planning reservations keep ASCII escapes and LF. Publication flushes a private file, then replaces or exclusively links it, then syncs the directory where supported. Darwin tests observed those operations and interrupted writes. Power-loss behavior remains unqualified.
