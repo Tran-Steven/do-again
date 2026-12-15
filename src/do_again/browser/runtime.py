@@ -1102,6 +1102,12 @@ def chat_cleanup_inventory(
     registry = _transition_record(_owned_chat_registry_path(repo))
     owned = archive.owned(registry, repo, _project_key(repo))
     bound = _all_bound_chat_ids()
+    settled = True
+    if owned:
+        try:
+            _check_transitions(repo)
+        except BrowserError:
+            settled = False
     rows = []
     for chat_id, chat in owned.items():
         active = chat_id in bound
@@ -1109,8 +1115,9 @@ def chat_cleanup_inventory(
         rows.append({
             "chat_id": chat_id, "chat_url": chat["chat_url"], "provenance": "owned_registry",
             "ownership_verified": True, "active_bound": active, "archive_state": chat["archive_state"],
-            "eligible": not active and not archived and (candidate_ids is None or chat_id in selected),
+            "eligible": settled and not active and not archived and (candidate_ids is None or chat_id in selected),
             "reason": ("currently_bound" if active else "already_archived" if archived else
+                       "unresolved_chat_transition" if not settled else
                        "outside_selection" if candidate_ids is not None and chat_id not in selected else "verified_owned_inactive"),
         })
     historical = {} if candidate_ids is not None and selected <= owned.keys() else _historical_chat_evidence(repo)
@@ -1202,6 +1209,7 @@ def queue_verified_archives(
             existing[chat_id] = item
             queued.append(chat_id)
         if queued:
+            _check_transitions(repo)
             _atomic_json(
                 _archive_queue_path(repo),
                 {"schema_version": 1, "items": items, "updated_utc": _utc_now()},
@@ -1343,6 +1351,7 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
     if not pending:
         return queue
 
+    _check_transitions(repo)
     key = _project_key(repo)
     registry_path = _owned_chat_registry_path(repo)
     registry = _transition_record(registry_path)
@@ -1370,6 +1379,7 @@ def process_archive_queue(repo: Path, *, candidate_ids: list[str] | None = None)
             item.update(state="blocked_changed", last_error="archive target does not match active ownership")
         else:
             def recheck():
+                _check_transitions(repo)
                 if (identity in _all_bound_chat_ids() or _transition_record(registry_path) != registry
                         or request_fingerprint(archive_queue_status(repo)) != saved):
                     raise BrowserError("archive binding or reservation changed")

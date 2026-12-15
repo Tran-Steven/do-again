@@ -538,6 +538,67 @@ class HandoffRecoveryTests(unittest.TestCase):
     def test_rollover_crash_after_handoff_ack_never_replays_handoff(self):
         self.assert_rollover_result_is_not_replayed("acknowledged", SimulatedCrash())
 
+    def test_owned_successor_is_protected_if_binding_crashes_after_registration(self):
+        record = self.bind(self.old)
+        register = browser._record_owned_chat
+        register(self.repo, self.old.url, created_reason="bootstrap")
+
+        def interrupt(*args, **kwargs):
+            register(*args, **kwargs)
+            raise SimulatedCrash()
+
+        with (
+            patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
+            patch.object(cdp, "create_target", return_value=self.new),
+            patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
+            patch.object(browser, "send_message", side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixed-token")),
+            patch.object(browser, "_record_owned_chat", side_effect=interrupt),
+            self.assertRaises(SimulatedCrash),
+        ):
+            browser._rollover_project_chat(self.repo, record, port=9224)
+        self.assertEqual(browser.project_record(self.repo)["chat_url"], self.old.url)
+        blocked = browser.queue_verified_archives(self.repo, candidate_ids=["new"], apply=True)
+        self.assertEqual(blocked["queued_chat_ids"], [])
+        by_id = {row["chat_id"]: row["reason"] for row in blocked["inventory"]["candidates"]}
+        self.assertEqual(by_id, {"new": "unresolved_chat_transition", "old": "currently_bound"})
+        stale = dict(chat_id="new", chat_url=self.new.url, project_key=record["key"], state="pending")
+        browser._atomic_json(browser._archive_queue_path(self.repo), {"items": [stale]})
+        with patch.object(browser, "ensure_browser_running") as start, self.assertRaises(BrowserSubmissionUncertain):
+            browser.process_archive_queue(self.repo)
+        start.assert_not_called()
+        self.assertEqual(browser.archive_queue_status(self.repo)["items"], [stale])
+
+    def test_settled_rollover_allows_only_predecessor_and_rechecks_before_archive_click(self):
+        record = self.bind(self.old)
+        browser._record_owned_chat(self.repo, self.old.url, created_reason="bootstrap")
+        with (
+            patch.object(browser.secrets, "token_hex", return_value="fixed-token"),
+            patch.object(cdp, "create_target", return_value=self.new),
+            patch.object(browser, "wait_for_authenticated", return_value=(self.new, {})),
+            patch.object(browser, "send_message", side_effect=transition_sender("DO_AGAIN_HANDOFF_READY fixed-token")),
+        ):
+            browser._rollover_project_chat(self.repo, record, port=9224)
+        result = browser.queue_verified_archives(self.repo, candidate_ids=["old", "new"], apply=True)
+        self.assertEqual(result["queued_chat_ids"], ["old"])
+
+        def change_before_click(target, *, recheck):
+            current = browser.project_record(self.repo)
+            browser._atomic_json(browser._project_record_path(self.repo), dict(current, pending_handoff_token="next"))
+            recheck()
+            self.fail("archive click would proceed during another handoff")
+
+        with (
+            patch.object(browser, "ensure_browser_running", return_value={"port": 9224}),
+            patch.object(cdp, "create_target", return_value=self.old),
+            patch.object(browser, "wait_for_authenticated", return_value=(self.old, {})),
+            patch.object(browser, "_archive_chat_via_ui", side_effect=change_before_click) as archive,
+            patch.object(cdp, "close_target") as close,
+        ):
+            queue = browser.process_archive_queue(self.repo)
+        archive.assert_called_once()
+        close.assert_not_called()
+        self.assertEqual(queue["items"][0]["state"], "archive_uncertain")
+
     def test_rollover_persistence_error_after_handoff_ack_preserves_uncertainty(self):
         self.assert_rollover_result_is_not_replayed("acknowledged", OSError("handoff state write failed"))
 
