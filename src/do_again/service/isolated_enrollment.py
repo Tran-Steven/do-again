@@ -8,7 +8,7 @@ import subprocess
 import time
 
 from ..browser import runtime
-from ..core.control import origin_digest, read_journal, verify_control_checkout
+from ..core.control import git_environment, origin_digest, read_journal, verify_control_checkout
 from ..core.persistence import exclusive_guard, reserve_bytes
 from ..core.schema import OperatorError, atomic_json, canonical_json, utc_now
 from .isolated_auto import run_isolated_auto
@@ -70,12 +70,11 @@ def _read_object(path: Path) -> dict:
 
 
 def _remote_git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    environment = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
     try:
         result = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null",
              "-C", str(repo), *args],
-            capture_output=True, timeout=90, env=environment)
+            capture_output=True, timeout=90, env=git_environment())
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise OperatorError("isolated Git remote operation is unavailable") from exc
     if result.returncode:

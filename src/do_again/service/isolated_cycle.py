@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 
+from ..core.control import git_environment
 from ..core.runner_evidence import MAX_REPORT_BYTES, positive_report
 from ..core.schema import OperatorError, atomic_json, request_fingerprint
 
@@ -106,8 +107,7 @@ def _limited_output(argv: list[str], *, limit: int, timeout: float, env=None,
 
 
 def _git(cwd: Path, *args: str, stdin: bytes | None = None, limit: int | None = None) -> subprocess.CompletedProcess:
-    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-               GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+    env = dict(git_environment(), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
     argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-C", str(cwd), *args]
     if limit is not None:
         result = _limited_output(argv, limit=limit, timeout=90, env=env, stdin=stdin)

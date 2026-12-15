@@ -17,7 +17,8 @@ from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 from ..core.control import (
-    clean_control_head, control_stat, origin_address, project_settings, read_journal, read_record_bytes, verified_control_address,
+    clean_control_head, control_stat, git_environment, origin_address, project_settings,
+    read_journal, read_record_bytes, verified_control_address,
 )
 from ..core.schema import OperatorError
 from ..supervisor.admission import reject_legacy_runtime
@@ -60,8 +61,9 @@ def _run(
     transport = argv[:2] == ["git", "-C"] and len(argv) > 3 and argv[3] in {"ls-remote", "fetch", "push"}
     manager = Path(argv[0]).stem.lower() in {"launchctl", "systemctl", "schtasks", "powershell"}
     try:
-        options = {"timeout": 90, "env": dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1",
-                                             GIT_NO_LAZY_FETCH="1")} if transport else {}
+        options = {"env": git_environment()} if argv[0] == "git" else {}
+        if transport:
+            options["timeout"] = 90
         if manager:
             options["timeout"] = 15
         proc = subprocess.run(argv, cwd=cwd, text=True, capture_output=True, **options)

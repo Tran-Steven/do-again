@@ -19,6 +19,27 @@ from .schema import OperatorError, REQUEST_ID_RE, parse_utc, request_fingerprint
 CANCELLATION_BYTES = 65536
 CONTROL_RECORD_BYTES = 1_048_576
 LEDGER_RECORD_BYTES = 2 * CONTROL_RECORD_BYTES
+_GIT_OVERRIDES = {
+    "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX",
+    "GIT_INTERNAL_SUPER_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_QUARANTINE_PATH", "GIT_INDEX_FILE", "GIT_SHALLOW_FILE", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE",
+    "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_ATTR_SOURCE",
+    "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+}
+
+
+def git_environment() -> dict[str, str]:
+    """Pin Git to the explicit checkout while preserving author and transport settings."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in _GIT_OVERRIDES and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull,
+               GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+def git_blob_id(raw: bytes, revision: str) -> str:
+    return hashlib.new("sha1" if len(revision) == 40 else "sha256", f"blob {len(raw)}\0".encode() + raw,
+                       usedforsecurity=False).hexdigest()
 
 
 def clean_control_head(control: Path, branch: str, expected: str | None) -> str:
@@ -72,8 +93,7 @@ def _check_control_index(control: Path) -> None:
 
 def control_git(control: Path, *args, timeout=10, text=False):
     return subprocess.run(["git", "-C", str(control), *args], capture_output=True, text=text, timeout=timeout,
-                          env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
-                                   GIT_GRAFT_FILE=os.devnull, GIT_TERMINAL_PROMPT="0"))
+                          env=git_environment())
 
 
 def _git_lines(repo: Path, *args: str) -> list[str]:
@@ -345,8 +365,7 @@ def single_path_commit(control: Path, base: str, relative: Path, raw: bytes, mes
     """Build exactly one change without moving a ref or staging the operator's checkout."""
     name = _publication_name(base, relative)
     with tempfile.TemporaryDirectory(prefix="do-again-index-") as directory:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"), GIT_NO_REPLACE_OBJECTS="1",
-                   GIT_NO_LAZY_FETCH="1")
+        env = dict(git_environment(), GIT_INDEX_FILE=str(Path(directory) / "index"))
 
         def git(*args, data=None):
             result = subprocess.run(["git", "-C", str(control), *args], input=data,
@@ -389,8 +408,7 @@ def push_control(control: Path, remote: str, branch: str, base: str, commit: str
         name = _publication_name(base, relative)
         headers = inspect("cat-file", "commit", commit).partition(b"\n\n")[0].split(b"\n")
         parents = [line for line in headers if line.startswith(b"parent ")]
-        blob = hashlib.new("sha1" if len(base) == 40 else "sha256", f"blob {len(raw)}\0".encode() + raw,
-                           usedforsecurity=False).hexdigest()
+        blob = git_blob_id(raw, base)
         if (parents != [b"parent " + base.encode()]
                 or inspect("diff-tree", "-r", "--no-renames", "--ignore-submodules=none", "--name-only",
                            "--no-commit-id", "-z", base, commit) != name.encode() + b"\0"

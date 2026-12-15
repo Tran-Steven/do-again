@@ -1,17 +1,21 @@
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from do_again.browser.dispatch import _committed_inputs
+from do_again.core.control import origin_address, single_path_commit
 from do_again.core.schema import OperatorError
 from do_again.service import isolated_planner as planner
 from do_again.service.isolated_enrollment import (
     _config_digest, _private_layout, _read_committed_source, _remote_git, enroll_isolated_project,
     enrolled_config, run_enrolled_isolated,
 )
+from do_again.service.runtime import find_repo
 
 
 class IsolatedEnrollmentTests(unittest.TestCase):
@@ -70,7 +74,8 @@ class IsolatedEnrollmentTests(unittest.TestCase):
     def test_remote_git_retains_user_credentials_without_interactive_prompts(self):
         result = subprocess.CompletedProcess([], 0, b"", b"")
         with patch.dict(
-            "os.environ", {"GIT_CONFIG_GLOBAL": "/custom/gitconfig"},
+            "os.environ", {"GIT_CONFIG_GLOBAL": "/custom/gitconfig",
+                           "GIT_AUTHOR_NAME": "Fixture", "GIT_ALLOW_PROTOCOL": "file"},
             clear=False
         ), patch(
             "do_again.service.isolated_enrollment.subprocess.run",
@@ -79,8 +84,45 @@ class IsolatedEnrollmentTests(unittest.TestCase):
             _remote_git(self.repo, "ls-remote", "origin", "HEAD")
         options = command.call_args.kwargs
         self.assertEqual(options["env"]["GIT_CONFIG_GLOBAL"], "/custom/gitconfig")
+        self.assertEqual(options["env"]["GIT_AUTHOR_NAME"], "Fixture")
+        self.assertEqual(options["env"]["GIT_ALLOW_PROTOCOL"], "file")
         self.assertEqual(options["env"]["GIT_TERMINAL_PROMPT"], "0")
         self.assertIn("core.hooksPath=/dev/null", command.call_args.args[0])
+
+    def test_inherited_git_checkout_cannot_redirect_pinned_source_control_or_remote(self):
+        other = self.root / "other"
+        self.git("init", "-b", "main", str(other))
+        (other / "app.py").write_text("alternate source")
+        self.git("-C", str(other), "add", "app.py")
+        self.git("-C", str(other), "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                 "commit", "-qm", "alternate")
+        alternate = self.git("-C", str(other), "rev-parse", "HEAD")
+        pin = self.git("rev-parse", "HEAD:app.py")
+        origin = self.git("remote", "get-url", "origin")
+        metadata = other / ".git"
+        overrides = dict(
+            GIT_DIR=str(metadata), GIT_COMMON_DIR=str(metadata), GIT_WORK_TREE=str(other),
+            GIT_OBJECT_DIRECTORY=str(metadata / "objects"), GIT_INDEX_FILE=str(metadata / "index"),
+            GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="remote.origin.pushurl", GIT_CONFIG_VALUE_0=str(other),
+            GIT_GLOB_PATHSPECS="1", GIT_LITERAL_PATHSPECS="1", GIT_ALLOW_PROTOCOL="file",
+            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+        )
+        relative = Path("automation/do_again/requests/check.json")
+        with patch.dict(os.environ, overrides):
+            self.assertEqual(find_repo(self.repo), self.repo.resolve())
+            self.assertEqual(origin_address(self.repo, "origin"), origin)
+            self.assertEqual(_committed_inputs(self.repo, ("app.py",)), {"app.py": pin})
+            head, rows = _read_committed_source(self.repo, ["app.py"])
+            self.assertEqual((head, rows), planner._read_source(self.repo, ["app.py"]))
+            self.assertEqual(head, self.head)
+            self.assertEqual(rows[0]["content"].splitlines(), ["def value():", "    return 1"])
+            result = _remote_git(self.repo, "ls-remote", "--heads", "origin", "refs/heads/main")
+            self.assertEqual(result.stdout.split()[0].decode(), self.head)
+            commit = single_path_commit(self.repo, self.head, relative, b"{}", "test", immutable=True)
+        self.assertEqual(self.git("show", f"{commit}:{relative.as_posix()}"), "{}")
+        self.assertEqual(self.git("-C", str(other), "rev-parse", "HEAD"), alternate)
+        self.assertFalse(self.git("-C", str(other), "status", "--porcelain"))
+        self.assertFalse(self.git("status", "--porcelain"))
 
     def test_enrollment_preserves_a_concurrent_branch_and_resumes_only_at_reserved_commit(self):
         layout = _private_layout(self.repo)

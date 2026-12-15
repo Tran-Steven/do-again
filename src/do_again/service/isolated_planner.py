@@ -21,7 +21,7 @@ from ..core.persistence import reserve_bytes, sync_directory
 from ..core.schema import OperatorError, atomic_json, parse_utc, request_fingerprint, unique_object, utc_now
 from .wakes import reserve_target
 from .isolated_cycle import MAX_SOURCE_FILES, TEST_COMMANDS, _git, _path
-from ..core.control import read_journal
+from ..core.control import git_blob_id, read_journal
 from .isolated_worker import _load_verified_receipt, create_isolated_worker
 
 
@@ -277,11 +277,13 @@ def _committed_sources(repo: Path, head: str, paths: list[str]) -> list[dict]:
     blobs = _git(repo, "cat-file", "--batch", stdin=batch, limit=limit).stdout
     sources = []
     for path in paths:
-        _, size, expected = objects[path]
+        oid, size, expected = objects[path]
         header, _, data = blobs.partition(b"\n")
         if header != expected or data[size:size+1] != b"\n":
             raise OperatorError("unexpected committed planning content")
         raw, blobs = data[:size], data[size+1:]
+        if git_blob_id(raw, head).encode("ascii") != oid:
+            raise OperatorError("unexpected committed planning content for pinned Git blob")
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:

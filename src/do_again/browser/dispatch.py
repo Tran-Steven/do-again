@@ -1,15 +1,13 @@
 """Fail closed on an ambiguous project destination, draft, or required UI selection."""
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 from urllib.parse import urlsplit
 
-from ..core.control import read_record_bytes
+from ..core.control import git_blob_id, git_environment, read_record_bytes
 from ..core.schema import OperatorError, unique_object
 from .errors import BrowserError
 
@@ -109,10 +107,7 @@ def _committed_inputs(repo: Path, names: tuple, revision="HEAD") -> dict:
         return subprocess.run(
             ["git", "--no-lazy-fetch", "--no-replace-objects", "-C", str(repo), *args],
             capture_output=True, timeout=5,
-            env={k: v for k, v in os.environ.items() if k not in {
-                "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE",
-            }},
+            env=git_environment(),
         )
 
     try:
@@ -137,10 +132,8 @@ def _committed_inputs(repo: Path, names: tuple, revision="HEAD") -> dict:
 
 def _profile_input(path: Path, pin, limit: int) -> bytes:
     raw = read_record_bytes(path, limit=limit)
-    if pin:
-        digest = hashlib.sha1 if len(pin) == 40 else hashlib.sha256
-        if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != pin:
-            raise BrowserError("committed project profile was changed")
+    if pin and git_blob_id(raw, pin) != pin:
+        raise BrowserError("committed project profile was changed")
     return raw
 
 
