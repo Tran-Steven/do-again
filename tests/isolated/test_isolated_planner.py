@@ -285,6 +285,22 @@ class IsolatedPlannerTests(unittest.TestCase):
                 planner._read_source(self.repo, ["app.py"])
         self.assertFalse(any("cat-file" in item.args for item in git.call_args_list))
 
+    def test_snapshot_rejects_malformed_extra_or_unrelated_git_records(self):
+        from do_again.service import isolated_planner as planner
+        oid = self.head.encode()
+        tree = b"100644 blob " + oid + b" 1\tapp.py\0"
+        blob = oid + b" blob 1\na\n"
+        for row in (tree[:-1], tree * 2, tree.replace(b"app.py", b"other.py"), b"invalid\0"):
+            with self.subTest(row=row), patch.object(planner, "_git", return_value=SimpleNamespace(stdout=row)) as git:
+                with self.assertRaises(OperatorError):
+                    planner._committed_sources(self.repo, self.head, ["app.py"])
+                git.assert_called_once()
+        for payload in (blob[:-1], blob + b"other", blob.replace(b"blob", b"tree")):
+            records = [SimpleNamespace(stdout=tree), SimpleNamespace(stdout=payload)]
+            with self.subTest(payload=payload), patch.object(planner, "_git", side_effect=records):
+                with self.assertRaisesRegex(OperatorError, "committed planning content"):
+                    planner._committed_sources(self.repo, self.head, ["app.py"])
+
     def test_changed_workspace_after_composition_blocks_dispatch(self):
         def change(target, prompt, *, before_dispatch, **kwargs):
             (self.repo / "app.py").write_text("private change")

@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 import subprocess
 import time
@@ -14,50 +13,14 @@ from ..core.persistence import exclusive_guard, reserve_bytes
 from ..core.schema import OperatorError, atomic_json, canonical_json, utc_now
 from .isolated_auto import run_isolated_auto
 from .isolated_cycle import FIXED_TEST_SUITES, IMAGE_RE, _git
-from .isolated_cycle import _path
+from .isolated_planner import _committed_sources, _snapshot_head
 from .runtime import _branch_creation_args
 
 
 def _read_committed_source(repo: Path, paths: list[str]) -> tuple[str, list[dict]]:
-    if (not isinstance(paths, list) or not 1 <= len(paths) <= 5
-            or len(set(paths)) != len(paths)):
-        raise OperatorError("committed planning requires 1 to 5 distinct source files")
-    head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
-    sources = []
-    total = 0
-    for requested in paths:
-        item = _path(requested)
-        if any(segment.startswith(".") for segment in item.parts):
-            raise OperatorError("hidden committed files are not eligible")
-        name = item.as_posix()
-        entries = _git(repo, "ls-tree", "-z", head, "--", name).stdout
-        rows = entries.split(b"\x00")
-        if len(rows) != 2 or rows[1] != b"":
-            raise OperatorError("approved file must exist in the committed tree")
-        try:
-            metadata, actual = rows[0].split(b"\t", 1)
-            mode, kind, blob = metadata.split()
-        except ValueError as exc:
-            raise OperatorError("committed source has an invalid Git tree entry") from exc
-        if (actual.decode("utf-8") != name
-                or mode not in {b"100644", b"100755"}
-                or kind != b"blob"
-                or not re.fullmatch(rb"[0-9a-f]{40,64}", blob)):
-            raise OperatorError("committed source must be a regular tracked file")
-        raw = _git(repo, "cat-file", "blob", blob.decode("ascii")).stdout
-        total += len(raw)
-        if len(raw) > 10_000 or total > 25_000:
-            raise OperatorError("committed source context exceeds private-code budget")
-        try:
-            content = raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise OperatorError("committed planning only accepts UTF-8 text") from exc
-        sources.append({
-            "path": name,
-            "before_sha256": hashlib.sha256(raw).hexdigest(),
-            "content": content,
-        })
-    if _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != head:
+    head = _snapshot_head(repo)
+    sources = _committed_sources(repo, head, paths)
+    if _snapshot_head(repo) != head:
         raise OperatorError("source HEAD changed during committed planning")
     return head, sources
 
@@ -272,8 +235,9 @@ def _prepare_control(layout: dict, config: dict, journal: dict, saved: bool) -> 
     head, remote_ref = config["original_head"], "refs/heads/" + config["branch"]
     if os.path.lexists(control):
         require_enrollment_binding(layout, config)
-        if (_git(control, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none").stdout
-                or _git(control, "rev-parse", "HEAD").stdout.decode().strip() != head):
+        if (_git(control, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none",
+                 limit=1_048_576).stdout
+                or _snapshot_head(control) != head):
             raise OperatorError("existing isolated control worktree is dirty or at another commit")
     _require_origin(repo, config["origin_sha256"])
     probe = ("ls-remote", "--heads", "origin", remote_ref)
@@ -286,7 +250,7 @@ def _prepare_control(layout: dict, config: dict, journal: dict, saved: bool) -> 
             raise OperatorError("cannot recreate a missing isolated control branch")
         if canonical_json(_read_object(layout["journal_path"])) != canonical_json(journal):
             raise OperatorError("isolated enrollment reservation changed")
-        if _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != head:
+        if _snapshot_head(repo) != head:
             raise OperatorError("source HEAD changed before isolated branch creation")
         _require_origin(repo, config["origin_sha256"])
         _remote_git(repo, *_branch_creation_args("origin", remote_ref, head))
@@ -299,8 +263,8 @@ def _prepare_control(layout: dict, config: dict, journal: dict, saved: bool) -> 
     require_enrollment_binding(layout, config)
     if _remote_git(repo, *probe).stdout.decode().strip() != expected:
         raise OperatorError("isolated control branch changed during enrollment")
-    if (_git(control, "rev-parse", "HEAD").stdout.decode().strip() != head
-            or _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != head):
+    if (_snapshot_head(control) != head
+            or _snapshot_head(repo) != head):
         raise OperatorError("unexpected isolated control or source commit")
 
 
@@ -316,7 +280,7 @@ def run_enrolled_isolated(source_repo: Path) -> dict:
         require_enrollment_binding(current, live)
         if runtime._chat_id(str(runtime.project_record(repo).get("chat_url") or "")) != live["conversation_id"]:
             raise OperatorError("bound project ChatGPT conversation changed after isolated enrollment")
-        if _git(repo, "rev-parse", "HEAD").stdout.decode().strip() != live["original_head"]:
+        if _snapshot_head(repo) != live["original_head"]:
             raise OperatorError("original checkout moved after isolated enrollment")
 
     check_enrollment()

@@ -7,8 +7,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from do_again.core.schema import OperatorError
+from do_again.service import isolated_planner as planner
 from do_again.service.isolated_enrollment import (
-    _config_digest, _private_layout, _remote_git, enroll_isolated_project, enrolled_config, run_enrolled_isolated,
+    _config_digest, _private_layout, _read_committed_source, _remote_git, enroll_isolated_project,
+    enrolled_config, run_enrolled_isolated,
 )
 
 
@@ -276,11 +278,41 @@ class IsolatedEnrollmentTests(unittest.TestCase):
         self.assertEqual(
             self.git("ls-remote", "--heads", "origin", result["branch"]).split()[0],
             self.head)
-        from do_again.service.isolated_enrollment import _read_committed_source
         head, sources = _read_committed_source(self.repo, ["app.py"])
         self.assertEqual(head, self.head)
         self.assertEqual(sources[0]["content"].replace("\r\n", "\n"), "def value():\n    return 1\n")
         self.assertNotIn("uncommitted change", sources[0]["content"])
+
+    def test_committed_files_share_one_bounded_batch_and_reject_oversize_before_read(self):
+        sizes = [10000, 7000, 6000, 2000, 0]
+        paths = [f"source-{i}.py" for i in reversed(range(len(sizes)))]
+        for path, size in zip(paths, sizes):
+            (self.repo / path).write_bytes(b"x" * size)
+        self.git("add", "--", *paths)
+        self.git("commit", "-qm", "budget")
+        (self.repo / paths[0]).write_bytes(b"unstaged")
+        with patch.object(planner, "_git", wraps=planner._git) as calls:
+            _, rows = _read_committed_source(self.repo, paths)
+        self.assertEqual([(row["path"], len(row["content"])) for row in rows], list(zip(paths, sizes)))
+        self.assertEqual(calls.call_count, 4)
+        tree, batch = calls.call_args_list[1:3]
+        self.assertEqual(tree.args[1:3], ("--literal-pathspecs", "ls-tree"))
+        self.assertEqual(batch.args[1:], ("cat-file", "--batch"))
+        self.assertEqual(len(batch.kwargs["stdin"].splitlines()), 5)
+        self.assertLess(batch.kwargs["limit"], 26000)
+        (self.repo / paths[-1]).write_bytes(b"y")
+        self.git("add", "--", paths[-1])
+        self.git("commit", "-qm", "over budget")
+        for files in (paths, ["./app.py"], ["app*.py"], [["app.py"]]):
+            with self.subTest(files=files), patch.object(planner, "_git", wraps=planner._git) as calls:
+                with self.assertRaises(OperatorError):
+                    _read_committed_source(self.repo, files)
+                self.assertFalse(any("cat-file" in call.args for call in calls.call_args_list))
+
+    def test_committed_snapshot_rechecks_head_after_batch(self):
+        with patch("do_again.service.isolated_enrollment._snapshot_head", side_effect=[self.head, "a" * 40]):
+            with self.assertRaisesRegex(OperatorError, "HEAD changed"):
+                _read_committed_source(self.repo, ["app.py"])
 
     def test_untracked_source_file_never_becomes_an_approved_snapshot_file(self):
         (self.repo / "untracked.py").write_text("not committed\n")

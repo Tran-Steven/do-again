@@ -20,7 +20,7 @@ from ..browser.errors import BrowserError, BrowserSubmissionUncertain
 from ..core.persistence import reserve_bytes, sync_directory
 from ..core.schema import OperatorError, atomic_json, parse_utc, request_fingerprint, unique_object, utc_now
 from .wakes import reserve_target
-from .isolated_cycle import _git, _path, TEST_COMMANDS
+from .isolated_cycle import MAX_SOURCE_FILES, TEST_COMMANDS, _git, _path
 from ..core.control import read_journal
 from .isolated_worker import _load_verified_receipt, create_isolated_worker
 
@@ -225,15 +225,27 @@ def _private_exclusive_json(path: Path, payload: dict) -> None:
         raise OperatorError("planning identity already reserved; never resend it") from exc
 
 
+def _snapshot_head(repo: Path) -> str:
+    head = _git(repo, "rev-parse", "HEAD", limit=66).stdout.strip()
+    if not re.fullmatch(rb"[a-f0-9]{40}(?:[a-f0-9]{24})?", head):
+        raise OperatorError("invalid source HEAD")
+    return head.decode("ascii")
+
+
 def _clean_head(repo: Path) -> str:
-    head = _git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+    head = _snapshot_head(repo)
     if _git(repo, "status", "--porcelain", "--untracked-files=normal", limit=1_048_576).stdout.strip():
         raise OperatorError("planning requires a clean isolated source checkout")
     return head
 
 
 def _read_source(repo: Path, paths: list[str]) -> tuple[str, list[dict]]:
-    if (not isinstance(paths, list) or not 1 <= len(paths) <= 5
+    head = _clean_head(repo)
+    return head, _committed_sources(repo, head, paths)
+
+
+def _committed_sources(repo: Path, head: str, paths: list[str]) -> list[dict]:
+    if (not isinstance(paths, list) or not 1 <= len(paths) <= MAX_SOURCE_FILES
             or not all(isinstance(s, str) and len(s) <= 1024 for s in paths)
             or len(set(paths)) != len(paths)):
         raise OperatorError("planning requires 1 to 5 distinct explicit source files")
@@ -241,27 +253,33 @@ def _read_source(repo: Path, paths: list[str]) -> tuple[str, list[dict]]:
         relative = _path(path)
         if relative.as_posix() != path or any(part.startswith(".") for part in relative.parts):
             raise OperatorError("hidden or noncanonical files are not eligible for planning")
-    head = _clean_head(repo)
-    result = _git(repo, "--literal-pathspecs", "ls-tree", "-l", "-z", head, "--", *paths, limit=65536)
+    tree = _git(repo, "--literal-pathspecs", "ls-tree", "-l", "-z", head, "--", *paths, limit=65536).stdout
+    if not tree.endswith(b"\0") or tree.count(b"\0") != len(paths):
+        raise OperatorError("planning requires exact tracked file names in the committed tree")
     objects, total = {}, 0
-    for line in result.stdout.split(b"\0")[:-1]:
-        meta, name = line.split(b"\t", 1)
-        mode, kind, oid, size = meta.split()
-        if mode not in {b"100644", b"100755"} or kind != b"blob":
+    for line in tree[:-1].split(b"\0"):
+        try:
+            meta, name = line.split(b"\t", 1)
+            mode, kind, oid, size = meta.split()
+            path = name.decode("utf-8")
+        except ValueError as exc:
+            raise OperatorError("invalid committed tree entry") from exc
+        if (path not in paths or path in objects or mode not in {b"100644", b"100755"} or kind != b"blob"
+                or len(oid) != len(head) or not re.fullmatch(rb"[a-f0-9]+", oid)):
             raise OperatorError("planning file must be tracked, ordinary and non-aliased")
-        total += int(size)
-        if int(size) > 10000 or total > 25000:
+        length = int(size) if size.isdigit() and len(size) <= 5 else -1
+        total += length
+        if not 0 <= length <= 10_000 or total > 25_000:
             raise OperatorError("planning source context exceeds private-code budget")
-        objects[name.decode()] = oid, int(size)
-    if objects.keys() != set(paths):
-        raise OperatorError("planning requires exact tracked file names")
+        objects[path] = oid, length, oid + b" blob " + str(length).encode()
     batch = b"".join(objects[path][0] + b"\n" for path in paths)
-    blobs = _git(repo, "cat-file", "--batch", stdin=batch).stdout
+    limit = total + sum(len(header) + 2 for _, _, header in objects.values())
+    blobs = _git(repo, "cat-file", "--batch", stdin=batch, limit=limit).stdout
     sources = []
     for path in paths:
-        oid, size = objects[path]
+        _, size, expected = objects[path]
         header, _, data = blobs.partition(b"\n")
-        if header.split() != [oid, b"blob", str(size).encode()] or data[size:size+1] != b"\n":
+        if header != expected or data[size:size+1] != b"\n":
             raise OperatorError("unexpected committed planning content")
         raw, blobs = data[:size], data[size+1:]
         try:
@@ -269,7 +287,9 @@ def _read_source(repo: Path, paths: list[str]) -> tuple[str, list[dict]]:
         except UnicodeDecodeError as exc:
             raise OperatorError("planning only accepts UTF-8 text") from exc
         sources.append({"path": path, "before_sha256": hashlib.sha256(raw).hexdigest(), "content": text})
-    return head, sources
+    if blobs:
+        raise OperatorError("unexpected trailing committed planning content")
+    return sources
 
 
 def _validate_plan(answer: str, *, call_id: str, head: str,

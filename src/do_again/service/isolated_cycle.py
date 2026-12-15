@@ -24,6 +24,7 @@ from ..core.schema import OperatorError, atomic_json, request_fingerprint
 
 IMAGE_RE = re.compile(r"[a-z0-9._/-]+@sha256:[a-f0-9]{64}\Z")
 HEAD_RE = re.compile(r"[a-f0-9]{40,64}\Z")
+MAX_SOURCE_FILES = 5
 SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".json", ".md", ".css", ".html"}
 FIXED_TEST_SUITES = {
     "python": ("python", "-m", "unittest", "discover", "-s", "tests"),
@@ -62,10 +63,16 @@ def _stop_process(proc: subprocess.Popen) -> None:
         raise OperatorError("isolated process did not stop within its cleanup deadline") from exc
 
 
-def _limited_output(argv: list[str], *, limit: int, timeout: float, env=None) -> subprocess.CompletedProcess:
+def _limited_output(argv: list[str], *, limit: int, timeout: float, env=None,
+                    stdin: bytes | None = None) -> subprocess.CompletedProcess:
+    if stdin is not None and (type(stdin) is not bytes or len(stdin) > MAX_SOURCE_FILES * 65):
+        raise OperatorError("isolated Git batch exceeded its input limit")
+    if type(limit) is not int or limit < 0:
+        raise OperatorError("isolated process requires a bounded output limit")
     deadline = time.monotonic() + timeout
     captured = Future()
-    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                            stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT if env is None else subprocess.DEVNULL,
                             start_new_session=os.name == "posix", env=env)
 
@@ -73,7 +80,7 @@ def _limited_output(argv: list[str], *, limit: int, timeout: float, env=None) ->
         try:
             with proc.stdout as stream:
                 data = io.BytesIO()
-                while block := stream.read1(65536):
+                while block := stream.read1(min(65536, limit - data.tell() + 1)):
                     if data.tell() + len(block) > limit:
                         raise OperatorError("isolated process exceeded its output limit")
                     data.write(block)
@@ -83,9 +90,14 @@ def _limited_output(argv: list[str], *, limit: int, timeout: float, env=None) ->
 
     try:
         threading.Thread(target=drain, daemon=True).start()
+        if stdin is not None:
+            with proc.stdin as sink:
+                sink.write(stdin)
         output = captured.result(timeout=max(deadline - time.monotonic(), 0))
         code = proc.wait(timeout=max(deadline - time.monotonic(), 0))
         return subprocess.CompletedProcess(argv, code, output, b"")
+    except BrokenPipeError as exc:
+        raise OperatorError("isolated process closed its input early") from exc
     except (TimeoutError, subprocess.TimeoutExpired) as exc:
         raise OperatorError("isolated process exceeded its time limit") from exc
     finally:
@@ -98,9 +110,11 @@ def _git(cwd: Path, *args: str, stdin: bytes | None = None, limit: int | None = 
                GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
     argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-C", str(cwd), *args]
     if limit is not None:
-        result = _limited_output(argv, limit=limit, timeout=90, env=env)
+        result = _limited_output(argv, limit=limit, timeout=90, env=env, stdin=stdin)
+    elif stdin is not None:
+        raise OperatorError("isolated Git batch requires an output limit")
     else:
-        result = subprocess.run(argv, input=stdin, capture_output=True, timeout=90, env=env)
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=90, env=env)
     if result.returncode:
         raise OperatorError("isolated Git operation failed: " + args[0])
     return result
