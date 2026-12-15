@@ -97,6 +97,14 @@ PYTHONPATH=src:tests python3 -B -m unittest \
 
 For rollback keep maintenance closed. Compare the original tree at `c209d143` in an isolated checkout, restore the original package from that revision and retain the private ledgers, reservations, outbox, claims and control branch. Never run an older marker-only reader against unresolved work. Reconcile exact fingerprints, uncertainty and the installed journal before considering any later activation.
 
+### Installation and cutover safeguards
+
+Setup verifies the control checkout, one matching fetch and push destination, and an exact starting commit. Creating a missing branch requires a confirmed absence at publication. A failed lookup or an unexpected deletion cannot authorize a repair push. Wake checks require a current synchronized checkout and the poller that observed it. A stale checkout may hide a pause.
+
+Enrollment reserves the isolated destination before writing configuration. Reuse requires the bound checkout and endpoint. Installation and startup verify the packaged files. Keep interrupted staging folders and mismatched copies for inspection. Ordinary requests and receipts have a 1 MiB limit. A local ledger has 2 MiB to include its receipt and notification. An oversized terminal write preserves the previous execution record and blocks ambiguous replay.
+
+The legacy upgrade check and the session recap share a delivery snapshot. Holds, invalid records, uncertain sends and unmatched receipts remain unresolved even with an empty outbox. An offline upgrade may preserve queued requests only while stopped. Applied upgrades serialize cutover, verify the original and staged packages and check for new work after stopping. A failed stop leaves the original in place. A restart with an uncertain outcome retains both packages and the transaction journal. Reconcile the service state, package hashes and journal before another attempt. These source changes do not update a sealed installation or authorize live operation.
+
 ## Optional context during a handoff
 
 The prepared [isolated read](isolated-read-fixture.md) still uses its exact pinned source. Its request rejects all continuation fields. The later general continuation changes do not extend its permissions or replace its operator package.
