@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
+import math
 import os
 import shutil
 import re
@@ -31,10 +33,15 @@ from .browser import (
     stop_browser,
     stop_if_unused,
 )
-from .browser import cdp
+from .browser import cdp, runtime as browser_runtime
+from .browser.errors import BrowserSubmissionUncertain
 from .platforms.detect import detect_platform
 from .browser.runtime import send_message, use_background_fallback, _find_chatgpt_target, _assistant_snapshot
-from .core.schema import OperatorError, REQUEST_ID_RE, request_fingerprint
+from .core.persistence import reserve_bytes, sync_directory
+from .core.progress import read_record, receipt_status
+from .core.schema import OperatorError, REQUEST_ID_RE, canonical_json, parse_utc, request_fingerprint, unique_object
+from .service import wakes
+from .supervisor import admission
 from .service.isolated_cycle import FIXED_TEST_SUITES
 from .service.rollout import staged_upgrade
 from .service.session_summary import build_summary, render_summary, save_summary, session_start
@@ -346,8 +353,7 @@ def setup_project(
             # claim setup success when the shipped background executor is
             # intentionally disabled. This is a readiness check, not a
             # fallback to the unsafe legacy runner.
-            from .supervisor.admission import reject_legacy_runtime
-            reject_legacy_runtime(repo)
+            admission.reject_legacy_runtime(repo)
         init_project(str(repo))
         _set_browser_enabled(repo, browser)
         layout = runtime_layout(repo)
@@ -363,6 +369,8 @@ def setup_project(
             )
             try:
                 chat_info = ensure_project_chat(repo, remote_url=remote_url, control_branch=layout.branch)
+            except BrowserSubmissionUncertain:
+                raise
             except BrowserError:
                 if browser_mode != "auto" or browser_info.get("mode") != "headless":
                     raise
@@ -412,168 +420,247 @@ def setup_project(
     return 0
 
 
+def _verification_git(layout, *args, timeout=10.0):
+    return subprocess.run(["git", "-C", str(layout.control_worktree), *args], capture_output=True,
+                          timeout=timeout, env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
+                                                    GIT_TERMINAL_PROMPT="0"))
+
+
+def _verification_binding(layout) -> dict:
+    record = project_record(layout.repo)
+    url = str(record.get("chat_url") or "")
+    if not browser_runtime._chat_id(url):
+        raise ServiceError("project has no bound automation chat; run do-again setup")
+    remote = _verification_git(layout, "remote", "get-url", layout.remote)
+    if (remote.returncode or not remote.stdout.strip() or record.get("remote_url") != remote.stdout.decode().strip()
+            or record.get("control_branch") != layout.branch or record.get("repo") != str(layout.repo)):
+        raise ServiceError("verification project, remote or control branch differs from the bound chat")
+    return dict(project=str(layout.repo), control=str(layout.control_worktree), branch=layout.branch,
+                remote=record["remote_url"], chat_url=url, route=browser_runtime.project_route(layout.repo))
+
+
+def _verification_request(rid: str, issued: datetime) -> dict:
+    return dict(schema_version=1, request_id=rid, operation="status", issued_at_utc=issued.isoformat(),
+                expires_at_utc=(issued + timedelta(minutes=5)).isoformat(), args={}, expected={},
+                limits={"timeout_seconds": 30})
+
+
+def _verification_prompt(request: dict, branch: str) -> str:
+    return (
+        "Do Again setup verification. Create exactly one control request at "
+        f"automation/do_again/requests/{request['request_id']}.json on {branch} "
+        "with this exact JSON, then do not create any other request for this verification: "
+        + json.dumps(request, sort_keys=True)
+    )
+
+
+def _verification_target(chat_url: str, timeout: float):
+    browser = ensure_browser_running(verify_auth=True)
+    port = int(browser.get("port") or 0)
+    if not port:
+        raise BrowserError("automation browser did not report a CDP port")
+    target = _find_chatgpt_target(port, chat_url)
+    if target is None:
+        target = cdp.create_target(port, chat_url, background=True)
+    context_deadline = time.monotonic() + 20
+    while True:
+        try:
+            ready = cdp.evaluate(target, "document.readyState", timeout=5.0)
+            if ready in {"interactive", "complete"}:
+                break
+        except BrowserError as exc:
+            if not any(part in str(exc) for part in (
+                "Cannot find default execution context", "Execution context was destroyed",
+            )):
+                raise
+        if time.monotonic() >= context_deadline:
+            raise BrowserError("ChatGPT tab did not become ready. No verification prompt was sent.")
+        time.sleep(0.4)
+    idle_deadline = time.monotonic() + min(timeout, 45.0)
+    while True:
+        snapshot = _assistant_snapshot(target)
+        if not isinstance(snapshot, dict) or type(snapshot.get("busy")) is not bool:
+            raise BrowserError("ChatGPT activity is unknown. No verification prompt was sent.")
+        if not snapshot["busy"]:
+            return target
+        if time.monotonic() >= idle_deadline:
+            raise BrowserError("ChatGPT is still generating. No verification prompt was sent.")
+        time.sleep(1.0)
+
+
+def _verification_authority(layout) -> str:
+    if service_status(layout.repo).get("running") is not True:
+        raise ServiceError("a new verification requires the approved background service to be running")
+    try:
+        return request_fingerprint(admission.require_active(layout.repo, timeout=3.0))
+    except OperatorError as exc:
+        raise ServiceError("verification requires active project admission") from exc
+
+
+def _send_verification(layout, binding: dict, pending: Path, timeout: float) -> None:
+    authority = _verification_authority(layout)
+    target = _verification_target(binding["chat_url"], timeout)
+    request = _verification_request("verify-" + uuid.uuid4().hex[:16], datetime.now(timezone.utc))
+    prompt = _verification_prompt(request, layout.branch)
+    identity = dict(schema_version=1, request=request, binding_sha256=request_fingerprint(binding), authority_sha256=authority,
+                    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
+    evidence = {}
+
+    def reserve() -> None:
+        if (runtime_layout(layout.repo) != layout or _verification_binding(layout) != binding
+                or _verification_authority(layout) != authority):
+            raise ServiceError("verification destination or service changed before dispatch")
+        if (not wakes.verified_dispatch(dict(identity, binding=binding), evidence)
+                or not evidence.get("target_id") or evidence["target_id"] != target.id):
+            raise BrowserError("verification lacks exact Chat route, tab or prompt evidence")
+        proof = {key: evidence[key] for key in ("observed_route", "required_route", "prior_matches", "prompt_sha256")}
+        row = dict(identity, dispatch=proof, dispatch_sha256=request_fingerprint(evidence))
+        reserve_bytes(pending, canonical_json(dict(row, reservation_sha256=request_fingerprint(row))) + b"\n")
+
+    try:
+        send_message(target, prompt, timeout=180.0, wait_for_response=False, expected_chat_url=binding["chat_url"],
+                     required_route=binding["route"], evidence=evidence, before_dispatch=reserve, verify_reservation=True)
+        if not pending.exists():
+            raise BrowserSubmissionUncertain("missing verification reservation")
+    except (BrowserSubmissionUncertain, TimeoutError, OSError) as exc:
+        if not pending.exists():
+            reserve_bytes(pending, canonical_json(identity) + b"\n")
+        raise ServiceError("verification submission is uncertain. Re-run verify to reconcile without sending.") from exc
+
+
+def _pending_request(row: dict, binding: dict) -> dict:
+    request = row.get("request")
+    rid = request.get("request_id") if isinstance(request, dict) else None
+    if (not isinstance(rid, str) or not re.fullmatch(r"verify-[0-9a-f]{16}", rid)
+            or type(row.get("schema_version")) is not int or row["schema_version"] != 1
+            or not re.fullmatch(r"[a-f0-9]{64}", str(row.get("authority_sha256")))
+            or not re.fullmatch(r"[a-f0-9]{64}", str(row.get("dispatch_sha256")))
+            or row.get("binding_sha256") != request_fingerprint(binding)
+            or row.get("reservation_sha256") != request_fingerprint({k: v for k, v in row.items() if k != "reservation_sha256"})
+            or not isinstance(row.get("dispatch"), dict)):
+        raise ServiceError("unresolved or changed setup verification. Inspect the private verification journal.")
+    expected = _verification_request(rid, parse_utc(request.get("issued_at_utc")))
+    prompt = _verification_prompt(expected, binding["branch"])
+    if (request_fingerprint(request) != request_fingerprint(expected)
+            or hashlib.sha256(prompt.encode()).hexdigest() != row.get("prompt_sha256")
+            or not wakes.verified_dispatch(dict(row, binding=binding), dict(row["dispatch"], chat_url=binding["chat_url"]))):
+        raise ServiceError("verification reservation does not match this request, prompt or Chat route")
+    return expected
+
+
+def _verification_records(layout, rid: str, remaining: float) -> tuple[str, dict]:
+    ref = f"refs/remotes/{layout.remote}/{layout.branch}"
+    fetched = _verification_git(layout, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", layout.remote,
+                                f"refs/heads/{layout.branch}:{ref}", timeout=min(30.0, remaining))
+    if fetched.returncode:
+        return "", {}
+    rev = _verification_git(layout, "rev-parse", "--verify", ref + "^{commit}")
+    head = rev.stdout.strip().decode()
+    if rev.returncode or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head):
+        raise ServiceError("verification fetch returned an invalid control commit")
+    paths = {f"automation/do_again/{kind}/{rid}.json": kind for kind in ("requests", "receipts")}
+    listed = _verification_git(layout, "ls-tree", "-lz", head, "--", *paths)
+    if listed.returncode:
+        raise ServiceError("verification could not inspect the fetched control commit")
+    records = {}
+    for entry in listed.stdout.split(b"\0")[:-1]:
+        meta, filename = entry.split(b"\t", 1)
+        mode, kind, oid, size = meta.split()
+        key = paths.get(filename.decode())
+        if (mode != b"100644" or kind != b"blob" or not key or key in records or int(size) > 1_048_576):
+            raise ServiceError("verification requires bounded ordinary Git records")
+        obj = _verification_git(layout, "cat-file", "blob", oid.decode())
+        if obj.returncode or len(obj.stdout) != int(size):
+            raise ServiceError("verification could not read the exact control record")
+        records[key] = json.loads(obj.stdout, object_pairs_hook=unique_object)
+    return head, records
+
+
+def _verification_receipt(layout, request: dict, timeout: float) -> tuple[str, dict]:
+    rid = request["request_id"]
+    fingerprint = request_fingerprint(request)
+    deadline = time.monotonic() + timeout
+    seen = False
+    while (remaining := deadline - time.monotonic()) > 0:
+        head, records = _verification_records(layout, rid, remaining)
+        if records and request_fingerprint(records.get("requests")) != fingerprint:
+            raise ServiceError("verification needs the exact original request in the same commit as its receipt")
+        seen = seen or "requests" in records
+        if "receipts" in records:
+            receipt = records["receipts"]
+            ledger = read_record(layout.state_dir / "ledger" / f"{rid}.json")
+            result = receipt.get("result") if isinstance(receipt, dict) else None
+            if (not isinstance(receipt, dict) or receipt_status(rid, request, receipt) != "matched"
+                    or receipt.get("operation") != "status" or ledger.get("state") != "terminal"
+                    or ledger.get("request_fingerprint") != fingerprint
+                    or request_fingerprint(ledger.get("receipt")) != request_fingerprint(receipt)):
+                raise ServiceError("verification requires a matching execution ledger and Git receipt")
+            if receipt["state"] == "succeeded" and (
+                    not isinstance(result, dict) or result.get("operation") != "status"
+                    or result.get("request_fingerprint") != fingerprint or receipt.get("error")
+                    or not isinstance(result.get("result"), dict)):
+                raise ServiceError("verification success lacks a bound status result")
+            if receipt["state"] == "succeeded":
+                started = parse_utc(receipt.get("started_at_utc"))
+                finished = parse_utc(receipt.get("finished_at_utc"))
+                if (not parse_utc(request["issued_at_utc"]) <= started <= parse_utc(request["expires_at_utc"])
+                        or not started <= finished <= datetime.now(timezone.utc) + timedelta(minutes=5)):
+                    raise ServiceError("verification status execution times do not match the request")
+            return head, receipt
+        time.sleep(max(0, min(1.0, deadline - time.monotonic())))
+    missing = "receipt" if seen else "control request"
+    raise ServiceError(f"verification timed out awaiting the {missing}. Re-run verify to check {rid} without sending.")
+
+
 def verify_project(path: str = ".", *, timeout_seconds: float = 90.0) -> int:
     try:
         repo = find_repo(path)
         layout = runtime_layout(repo)
-        if not layout.browser_enabled:
-            raise ServiceError(
-                "end-to-end verification requires browser automation; "
-                "enable it with do-again setup"
-            )
-        service = service_status(repo)
-        if not service.get("running"):
-            raise ServiceError("background service is not running; run do-again start")
-        record = project_record(repo)
-        chat_url = str(record.get("chat_url") or "")
-        if not chat_url:
-            raise ServiceError("project has no bound automation chat; run do-again setup")
-        browser = ensure_browser_running(verify_auth=True)
-        port = int(browser.get("port") or 0)
-        if not port:
-            raise BrowserError("automation browser did not report a CDP port")
-
-        request_id = "verify-" + uuid.uuid4().hex[:16]
-        issued = __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
-        expires = issued + __import__("datetime").timedelta(minutes=5)
-        request = {
-            "schema_version": 1,
-            "request_id": request_id,
-            "operation": "status",
-            "issued_at_utc": issued.isoformat(),
-            "expires_at_utc": expires.isoformat(),
-            "args": {},
-            "expected": {},
-            "limits": {"timeout_seconds": 30},
-        }
-        request_path = f"automation/do_again/requests/{request_id}.json"
-        receipt_path = f"automation/do_again/receipts/{request_id}.json"
-        prompt = (
-            "Do Again setup verification. Create exactly one control request at "
-            + request_path
-            + " on "
-            + layout.branch
-            + " with this exact JSON, then do not create any other request for this verification: "
-            + json.dumps(request, sort_keys=True)
-        )
-
-        # Prefer the existing bound project tab. Creating a fresh target
-        # navigates asynchronously; sending before it has a JS context fails
-        # with 'Cannot find default execution context' even when authenticated.
-        target = _find_chatgpt_target(port, chat_url)
-        if target is None:
-            target = cdp.create_target(port, chat_url, background=True)
-        context_deadline = time.monotonic() + 20
-        while True:
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ServiceError("verification timeout must be finite and positive")
+        root = layout.state_dir / "verification"
+        if layout.state_dir.is_symlink() or root.is_symlink():
+            raise ServiceError("indirect verification state")
+        pending = root / "pending.json"
+        if not layout.browser_enabled and not pending.exists():
+            raise ServiceError("end-to-end verification requires browser automation; enable it with do-again setup")
+        with browser_runtime._file_lock(root / "verify.lock", timeout=0):
+            binding = _verification_binding(layout)
+            if not pending.exists() and not pending.is_symlink():
+                if not layout.browser_enabled:
+                    raise ServiceError("verification requires browser automation")
+                _send_verification(layout, binding, pending, timeout_seconds)
+            row = read_record(pending)
+            request = _pending_request(row, binding)
+            rid = request["request_id"]
+            head, receipt = _verification_receipt(layout, request, timeout_seconds)
+            if (_verification_binding(layout) != binding or runtime_layout(repo) != layout
+                    or request_fingerprint(read_record(pending)) != request_fingerprint(row)):
+                raise ServiceError("verification binding or journal changed during reconciliation")
+            result = dict(row, receipt_sha256=request_fingerprint(receipt), state=receipt["state"])
+            history = root / f"{rid}.json"
             try:
-                ready = cdp.evaluate(target, "document.readyState", timeout=5.0)
-                if ready in {"interactive", "complete"}:
-                    break
-            except BrowserError as exc:
-                # Retry only the read-only readiness probe; never resend a
-                # potentially dispatched ChatGPT prompt.
-                message = str(exc)
-                if not any(part in message for part in (
-                    "Cannot find default execution context",
-                    "Execution context was destroyed",
-                )):
-                    raise
-            if time.monotonic() >= context_deadline:
-                raise BrowserError(
-                    "ChatGPT tab did not expose a ready execution context; "
-                    "no verification prompt was sent"
-                )
-            time.sleep(0.4)
-        # Do not interrupt an existing coding response. Poll only the
-        # conversation state until its composer is available for a new turn.
-        idle_deadline = time.monotonic() + min(max(timeout_seconds, 0.0), 45.0)
-        while True:
-            if not _assistant_snapshot(target).get("busy", False):
-                break
-            if time.monotonic() >= idle_deadline:
-                raise BrowserError(
-                    "ChatGPT is still generating; no verification request was sent"
-                )
-            time.sleep(1.0)
-        from .browser.runtime import project_route
-        send_message(target, prompt, timeout=180.0, wait_for_response=False,
-                     expected_chat_url=chat_url, required_route=project_route(repo))
-
-        control = layout.control_worktree
-        deadline = time.monotonic() + timeout_seconds
-        request_seen = False
-        last_sync_error = None
-        while time.monotonic() < deadline:
-            sync = subprocess.run(
-                ["git", "-C", str(control), "fetch", "--quiet", layout.remote, layout.branch],
-                text=True,
-                capture_output=True,
-            )
-            if sync.returncode == 0:
-                # Never reset or switch the live agent's checkout during a
-                # verification. Inspect immutable fetched Git objects only.
-                fetched = subprocess.run(
-                    ["git", "-C", str(control), "rev-parse", "FETCH_HEAD"],
-                    text=True, capture_output=True, timeout=10,
-                )
-                if fetched.returncode != 0:
-                    last_sync_error = (fetched.stderr or fetched.stdout).strip()
-                    time.sleep(1.0)
-                    continue
-                head_sha = fetched.stdout.strip()
-                if not re.fullmatch(r"[0-9a-fA-F]{40,64}", head_sha):
-                    last_sync_error = "Git fetch returned an invalid control commit"
-                    time.sleep(1.0)
-                    continue
-                read_request = subprocess.run(
-                    ["git", "-C", str(control), "show", f"{head_sha}:{request_path}"],
-                    text=True, capture_output=True, timeout=10,
-                )
-                request_seen = request_seen or read_request.returncode == 0
-                read_receipt = subprocess.run(
-                    ["git", "-C", str(control), "show", f"{head_sha}:{receipt_path}"],
-                    text=True, capture_output=True, timeout=10,
-                )
-                if read_receipt.returncode == 0:
-                    receipt = json.loads(read_receipt.stdout)
-                    if receipt.get("request_id") != request_id:
-                        raise ServiceError("verification receipt request_id mismatch")
-                    if receipt.get("state") != "succeeded":
-                        raise ServiceError(
-                            "verification request completed with state "
-                            + str(receipt.get("state"))
-                            + ": "
-                            + str(receipt.get("error") or "no error detail")
-                        )
-                    print("SETUP_OK")
-                    print("verification=end_to_end")
-                    print(f"verification_request_id={request_id}")
-                    print(f"automation_chat={chat_url}")
-                    return 0
-            else:
-                last_sync_error = (sync.stderr or sync.stdout).strip()
-            time.sleep(1.0)
-
-        if not request_seen:
-            raise ServiceError(
-                "verification timed out before ChatGPT published the control request; "
-                "check the bound automation chat and browser session"
-            )
-        detail = f": {last_sync_error}" if last_sync_error else ""
-        raise ServiceError(
-            "verification request reached the control branch but no matching receipt "
-            "was published before timeout; check do-again status and agent logs" + detail
-        )
-    except (
-        ServiceError,
-        BrowserError,
-        BrowserAuthRequired,
-        subprocess.TimeoutExpired,
-        OSError,
-        json.JSONDecodeError,
-    ) as exc:
+                reserve_bytes(history, canonical_json(dict(result, control_head=head)) + b"\n")
+            except FileExistsError:
+                previous = read_record(history)
+                saved_head = previous.pop("control_head", None)
+                if (not isinstance(saved_head, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", saved_head)
+                        or request_fingerprint(previous) != request_fingerprint(result)):
+                    raise ServiceError("verification conflicts with existing completion evidence")
+            pending.unlink()
+            sync_directory(root)
+            if receipt["state"] != "succeeded":
+                raise ServiceError("verification request completed with state " + receipt["state"])
+            print("SETUP_OK")
+            print("verification=end_to_end")
+            print(f"verification_request_id={rid}")
+            print(f"automation_chat={binding['chat_url']}")
+            return 0
+    except (ServiceError, BrowserError) as exc:
         print(f"do-again: verify failed: {exc}", file=sys.stderr)
-        return 1
+    except (OperatorError, subprocess.TimeoutExpired, OSError, ValueError, RecursionError, OverflowError) as exc:
+        print(f"do-again: verify failed: {type(exc).__name__}. Inspect local verification evidence.", file=sys.stderr)
+    return 1
 
 
 def _ensure_project_browser(repo: Path) -> None:
@@ -904,6 +991,7 @@ def _service_action(action: str, path: str) -> int:
         report_since = session_start(layout) if action == "stop" else None
 
         if action in {"install", "start", "restart"}:
+            admission.reject_legacy_runtime(repo)
             _ensure_project_browser(repo)
 
         if action == "install":
@@ -930,7 +1018,7 @@ def _service_action(action: str, path: str) -> int:
                 stop_if_unused()
         else:
             raise ServiceError(f"unsupported service action: {action}")
-    except (ServiceError, BrowserError, BrowserAuthRequired) as exc:
+    except (ServiceError, BrowserError, BrowserAuthRequired, OperatorError) as exc:
         print(f"do-again: {exc}", file=sys.stderr)
         return 1
     _print_service_status(value)

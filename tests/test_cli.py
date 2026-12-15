@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from do_again import cli
+from do_again.browser import runtime as browser
+from do_again.browser.errors import BrowserError, BrowserSubmissionUncertain
 from do_again.cli import (
     list_projects,
     main,
@@ -21,6 +27,7 @@ from do_again.cli import (
     trace_request,
     verify_project,
 )
+from do_again.core.schema import OperatorError, atomic_json, request_fingerprint
 from do_again.service.runtime import runtime_layout
 
 
@@ -156,6 +163,34 @@ class CliOnboardingTests(unittest.TestCase):
                 self.assertEqual(setup_project(str(repo), browser=True, install_background=False), 0)
             fallback.assert_called_once()
 
+    def test_setup_never_retries_uncertain_bootstrap_in_a_second_browser_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            with (
+                patch.object(cli, "setup_browser", return_value={"mode": "headless"}),
+                patch.object(cli, "ensure_project_chat", side_effect=BrowserSubmissionUncertain("uncertain")) as chat,
+                patch.object(cli, "use_background_fallback") as fallback,
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(setup_project(str(repo), browser=True, install_background=False), 1)
+            chat.assert_called_once()
+            fallback.assert_not_called()
+
+    def test_closed_start_commands_do_not_launch_browser_or_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(Path(tmp))
+            with (
+                patch.object(cli.admission, "reject_legacy_runtime", side_effect=OperatorError("disabled")),
+                patch.object(cli, "_ensure_project_browser") as start,
+                patch.object(cli, "install_service") as install,
+                patch.object(cli, "restart_service") as restart,
+                redirect_stderr(io.StringIO()),
+            ):
+                for action in ("install", "start", "restart"):
+                    self.assertEqual(cli._service_action(action, str(repo)), 1)
+            start.assert_not_called()
+            install.assert_not_called()
+            restart.assert_not_called()
 
     def test_setup_browser_path_is_integrated_without_duplicate_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -182,95 +217,204 @@ class CliOnboardingTests(unittest.TestCase):
             self.assertIn("automation_chat=https://chatgpt.com/c/test-project", output.getvalue())
             self.assertIn("browser = true", (repo / "do-again.toml").read_text())
 
-    def test_verify_reports_setup_ok_only_after_matching_success_receipt(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = self.make_repo(root)
-            (repo / "do-again.toml").write_text(
-                '[do_again]\n'
-                'control_branch = "operator-control"\n'
-                'remote = "origin"\n'
-                'browser = true\n',
-                encoding="utf-8",
-            )
-            control = root / "control"
-            request_dir = control / "automation/do_again/requests"
-            receipt_dir = control / "automation/do_again/receipts"
-            request_dir.mkdir(parents=True)
-            receipt_dir.mkdir(parents=True)
+    def _verification(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"DO_AGAIN_HOME": str(root / "private")}))
+        self.repo = self.make_repo(root)
+        (self.repo / "do-again.toml").write_text("[do_again]\nbrowser = true\n")
+        self.layout = runtime_layout(self.repo)
+        remote = git(self.repo, "remote", "get-url", "origin").stdout.strip()
+        git(self.repo, "push", "origin", "main:operator-control")
+        self.publisher = root / "publisher"
+        git(root, "clone", "-b", "operator-control", remote, str(self.publisher))
+        git(self.publisher, "config", "user.name", "Test")
+        git(self.publisher, "config", "user.email", "test@example.invalid")
+        git(root, "clone", "-b", "main", remote, str(self.layout.control_worktree))
+        git(self.layout.control_worktree, "remote", "set-url", "origin", remote)
+        self.binding = browser.register_project(self.repo, remote_url=remote, control_branch=self.layout.branch,
+                                                chat_url="https://chatgpt.com/c/project")
+        self.target = SimpleNamespace(id="project", url=self.binding["chat_url"])
+        self.service = self.enterContext(patch.object(cli, "service_status", return_value={"running": True}))
+        self.admission = self.enterContext(patch.object(cli.admission, "require_active",
+                                                        return_value={"epoch": 1, "goal_revision": "first"}))
+        self.start = self.enterContext(patch.object(cli, "ensure_browser_running", return_value={"port": 9223}))
+        self.existing = self.enterContext(patch.object(cli, "_find_chatgpt_target", return_value=self.target))
+        self.create_target = self.enterContext(patch.object(cli.cdp, "create_target"))
+        self.ready = self.enterContext(patch.object(cli.cdp, "evaluate", return_value="complete"))
+        self.busy = self.enterContext(patch.object(cli, "_assistant_snapshot", return_value={"busy": False}))
+        self.send = self.enterContext(patch.object(cli, "send_message", side_effect=self._gesture))
+        self.requests = []
+        self.pending = self.layout.state_dir / "verification/pending.json"
+        self.route = dict(surface="Chat", model="GPT-6.2", effort="High")
+        self.uncertain = False
 
-            class Layout:
-                browser_enabled = True
-                branch = "operator-control"
-                remote = "origin"
-                control_worktree = control
+    def _gesture(self, target, prompt, **kwargs):
+        request = json.loads(prompt.split("for this verification: ", 1)[1])
+        self.assertTrue(kwargs["verify_reservation"])
+        self.assertFalse(kwargs["wait_for_response"])
+        self.assertEqual(kwargs["expected_chat_url"], self.target.url)
+        kwargs["evidence"].update(target_id=target.id, chat_url=target.url, required_route=kwargs["required_route"],
+                                  observed_route=self.route, prior_matches=0, prior_user_turns=4,
+                                  prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
+        kwargs["before_dispatch"]()
+        self.assertTrue(self.pending.is_file())
+        self.requests.append(request)
+        if self.uncertain:
+            raise BrowserSubmissionUncertain("synthetic disconnect after Enter")
+        self._publish()
+        return {"response": "submitted", "chat_url": self.target.url}
 
-            captured = {}
+    def _publish(self, *, omit_request=False, change_request=False, conflict=False, ledger=True, state="succeeded",
+                 stale=False):
+        request = self.requests[-1]
+        rid = request["request_id"]
+        fingerprint = request_fingerprint(request)
+        receipt = dict(request_id=rid, operation="status", state=state,
+                       started_at_utc=request["issued_at_utc"],
+                       finished_at_utc="2001-01-01T00:00:00Z" if stale else request["issued_at_utc"],
+                       request_fingerprint="d" * 64 if conflict else fingerprint,
+                       result=dict(operation="status", request_fingerprint=fingerprint, result={"private": "PRIVATE_DATA"}))
+        base = self.publisher / "automation/do_again"
+        if not omit_request:
+            atomic_json(base / "requests" / f"{rid}.json", request | ({"operation": "other"} if change_request else {}))
+        atomic_json(base / "receipts" / f"{rid}.json", receipt)
+        if ledger:
+            atomic_json(self.layout.state_dir / "ledger" / f"{rid}.json",
+                        dict(state="terminal", request_fingerprint=fingerprint, receipt=receipt))
+        else:
+            (self.layout.state_dir / "ledger" / f"{rid}.json").unlink(missing_ok=True)
+        git(self.publisher, "add", "automation")
+        git(self.publisher, "commit", "--allow-empty", "-m", "synthetic status")
+        git(self.publisher, "push", "origin", self.layout.branch)
 
-            def fake_send(target, prompt, **kwargs):
-                match = __import__("re").search(r'"request_id": "(verify-[a-f0-9]+)"', prompt)
-                self.assertIsNotNone(match)
-                request_id = match.group(1)
-                captured["request_id"] = request_id
-                (request_dir / f"{request_id}.json").write_text("{}")
-                (receipt_dir / f"{request_id}.json").write_text(
-                    __import__("json").dumps({"request_id": request_id, "state": "succeeded"})
-                )
-                return {"response": "submitted", "chat_url": "https://chatgpt.com/c/project"}
+    def _verify(self, code, timeout=3):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            rc = verify_project(str(self.repo), timeout_seconds=timeout)
+        self.assertEqual(rc, code, output.getvalue())
+        self.assertNotIn("PRIVATE_DATA", output.getvalue())
+        if code:
+            self.assertNotIn("SETUP_OK", output.getvalue())
+        return output.getvalue()
 
-            git_calls = []
+    def test_verify_reports_setup_ok_only_after_matching_success_receipt(self):
+        self._verification()
+        control = self.layout.control_worktree
+        head = git(control, "rev-parse", "HEAD").stdout
+        self.ready.side_effect = [BrowserError("Cannot find default execution context"), "complete"]
+        self.busy.side_effect = [{"busy": True}, {"busy": False}]
+        with patch.object(cli.time, "sleep") as safe_sleep:
+            output = self._verify(0)
+        self.assertEqual(git(control, "rev-parse", "HEAD").stdout, head)
+        self.assertEqual(git(control, "status", "--porcelain").stdout, "")
+        self.existing.assert_called_once()
+        self.create_target.assert_not_called()
+        self.assertEqual(self.ready.call_count, 2)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.busy.call_count, 2)
+        self.assertEqual(safe_sleep.call_count, 2)
+        self.assertIn("SETUP_OK", output)
+        self.assertIn("verification=end_to_end", output)
+        rid = self.requests[0]["request_id"]
+        self.assertIn(rid, output)
+        record = (self.pending.parent / f"{rid}.json").read_text()
+        for secret in ("PRIVATE_DATA", "chatgpt.com", "setup verification", str(self.repo)):
+            self.assertNotIn(secret, record)
+        self.assertEqual(json.loads(record)["dispatch"]["observed_route"], self.route)
 
-            def fake_git_run(args, **kwargs):
-                git_calls.append(args)
-                verb = args[3]
-                if verb == "fetch":
-                    return subprocess.CompletedProcess(args, 0, "", "")
-                if verb == "rev-parse":
-                    return subprocess.CompletedProcess(args, 0, "a" * 40 + "\n", "")
-                if verb == "show":
-                    target = args[-1].split(":", 1)[1]
-                    file = control / target
-                    return subprocess.CompletedProcess(
-                        args, 0 if file.is_file() else 128,
-                        file.read_text() if file.is_file() else "", ""
-                    )
-                raise AssertionError(f"unexpected/destructive git command: {args}")
+    def test_uncertain_verification_polls_only_then_allows_a_new_explicit_check(self):
+        self._verification()
+        self.uncertain = True
+        self.assertIn("uncertain", self._verify(1))
+        self._verify(1, timeout=.1)
+        self._publish()
+        self.service.return_value = {"running": False}
+        self.admission.side_effect = AssertionError("read-only reconciliation requires no new authority")
+        (self.repo / "do-again.toml").write_text("[do_again]\nbrowser = false\n")
+        self._verify(0)
+        self.start.assert_called_once()
+        self.send.assert_called_once()
+        self.assertFalse(self.pending.exists())
+        (self.repo / "do-again.toml").write_text("[do_again]\nbrowser = true\n")
+        self.admission.side_effect = None
+        self.service.return_value = {"running": True}
+        self.uncertain = False
+        self._verify(0)
+        self.assertEqual(len({row["request_id"] for row in self.requests}), 2)
 
-            output = io.StringIO()
-            with (
-                patch("do_again.cli.runtime_layout", return_value=Layout()),
-                patch("do_again.cli.service_status", return_value={"running": True}),
-                patch("do_again.cli.project_record", return_value={"chat_url": "https://chatgpt.com/c/project"}),
-                patch("do_again.cli.ensure_browser_running", return_value={"port": 9223}),
-                patch("do_again.cli._find_chatgpt_target", return_value=object()) as existing_tab,
-                patch("do_again.cli.cdp.create_target") as create_tab,
-                patch("do_again.cli.cdp.evaluate", side_effect=[
-                    __import__("do_again.browser.errors", fromlist=["BrowserError"]).BrowserError(
-                        "CDP Runtime.evaluate failed: Cannot find default execution context"
-                    ),
-                    "complete",
-                ]) as readiness,
-                patch("do_again.cli.time.sleep") as safe_sleep,
-                patch("do_again.cli._assistant_snapshot", side_effect=[
-                    {"busy": True}, {"busy": False},
-                ]) as busy,
-                patch("do_again.cli.send_message", side_effect=fake_send) as send,
-                patch("do_again.cli.subprocess.run", side_effect=fake_git_run),
-                redirect_stdout(output),
-            ):
-                rc = verify_project(str(repo), timeout_seconds=1.0)
-            self.assertEqual(rc, 0)
-            self.assertFalse(any(args[3] == "reset" for args in git_calls))
-            self.assertTrue(any(args[3] == "show" for args in git_calls))
-            existing_tab.assert_called_once()
-            create_tab.assert_not_called()
-            self.assertEqual(readiness.call_count, 2)
-            self.assertEqual(send.call_count, 1)
-            self.assertEqual(busy.call_count, 2)
-            self.assertEqual(safe_sleep.call_count, 2)
-            self.assertIn("SETUP_OK", output.getvalue())
-            self.assertIn("verification=end_to_end", output.getvalue())
-            self.assertIn(captured["request_id"], output.getvalue())
+    def test_closed_or_changed_admission_prevents_manual_verification(self):
+        self._verification()
+        self.admission.side_effect = OperatorError("closed")
+        self._verify(1)
+        self.start.assert_not_called()
+        self.send.assert_not_called()
+        self.admission.side_effect = [{"epoch": 1}, {"epoch": 2}]
+        self._verify(1)
+        self.assertFalse(self.pending.exists())
+        self.assertFalse(self.requests)
+
+    def test_concurrent_verify_and_interrupted_cleanup_do_not_send_another_prompt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self._verification()
+        original = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == self.pending:
+                raise InterruptedError("synthetic interruption")
+            return original(path, *args, **kwargs)
+
+        def compete(*args, **kwargs):
+            self.assertEqual(self.send.call_count, 1)
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                second = worker.submit(verify_project, str(self.repo), timeout_seconds=1.0)
+                self.assertEqual(second.result(timeout=5), 1)
+            return self._gesture(*args, **kwargs)
+
+        self.send.side_effect = compete
+        with patch.object(Path, "unlink", interrupt):
+            self._verify(1)
+        self.assertTrue(self.pending.is_file())
+        self.assertTrue((self.pending.parent / f"{self.requests[0]['request_id']}.json").is_file())
+        self._verify(0)
+        self.start.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_verification_requires_exact_request_receipt_and_local_terminal_evidence(self):
+        self._verification()
+        self.uncertain = True
+        self._verify(1)
+        for change in (dict(omit_request=True), dict(change_request=True), dict(conflict=True), dict(ledger=False),
+                       dict(stale=True)):
+            self._publish(**change)
+            self._verify(1)
+            self.assertTrue(self.pending.is_file())
+        self._publish(state="blocked")
+        self.assertIn("completed with state blocked", self._verify(1))
+        self.assertFalse(self.pending.exists())
+        self.send.assert_called_once()
+
+    def test_rejected_route_or_unknown_activity_never_issues_a_request(self):
+        self._verification()
+        self.busy.return_value = {}
+        self._verify(1)
+        self.send.assert_not_called()
+        self.busy.return_value = {"busy": False}
+        self.route["surface"] = "Work"
+        self._verify(1)
+        self.assertFalse(self.pending.exists())
+        self.assertFalse(self.requests)
+
+    def test_rebound_target_or_changed_verification_journal_is_not_a_retry(self):
+        self._verification()
+        self.uncertain = True
+        self._verify(1)
+        browser.register_project(self.repo, chat_url="https://chatgpt.com/c/another")
+        self._verify(1)
+        browser.register_project(self.repo, chat_url=self.target.url)
+        self.pending.write_text('{"schema_version":1,"schema_version":2}')
+        self._verify(1)
+        self.start.assert_called_once()
+        self.send.assert_called_once()
 
     def test_verify_fails_actionably_when_browser_is_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,6 +422,7 @@ class CliOnboardingTests(unittest.TestCase):
 
             class Layout:
                 browser_enabled = False
+                state_dir = Path(tmp) / "state"
 
             error = io.StringIO()
             with patch("do_again.cli.runtime_layout", return_value=Layout()), redirect_stderr(error):
