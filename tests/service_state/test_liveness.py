@@ -613,7 +613,7 @@ class LivenessIntegrationTests(unittest.TestCase):
     def test_issue_reporting_deduplicates_existing_issue_even_after_closure(self):
         report = self._stalled_project()
         existing = Mock(returncode=0, stdout=json.dumps([
-            {"number": 42, "title": "[do-again] No-progress after bounded continuation (repo)"}
+            {"number": 42, "state": "OPEN", "title": "[do-again] No-progress after bounded continuation (repo)"}
         ]))
         with patch.object(liveness.subprocess, "run", return_value=existing) as run:
             self.assertEqual(report()["issue_number"], 42)
@@ -664,7 +664,7 @@ class LivenessIntegrationTests(unittest.TestCase):
             (self.state / "liveness.json").unlink()
             self.assertEqual(report(2)["issue_report"], "uncertain")
             self.assertEqual([call.args[0][2] for call in run.call_args_list], ["list", "create", "list"])
-        visible = Mock(returncode=0, stdout=json.dumps([{"number": 78, "title": title}]))
+        visible = Mock(returncode=0, stdout=json.dumps([{"number": 78, "state": "CLOSED", "title": title}]))
         with patch.object(liveness.subprocess, "run", return_value=visible) as run:
             self.assertEqual(report(3660)["issue_number"], 78)
             self.assertEqual(report(8000)["issue_number"], 78)
@@ -673,11 +673,49 @@ class LivenessIntegrationTests(unittest.TestCase):
     def test_incomplete_or_ambiguous_issue_lookup_never_posts(self):
         report = self._stalled_project()
         for i, raw in enumerate(('{}', '[null]', '[{"title":"a","title":"b","number":1}]',
-                                 json.dumps([{"title": "other", "number": n+1} for n in range(1000)]))):
+                                 json.dumps([{"title": "other", "state": "OPEN", "number": n+1} for n in range(1000)]))):
             with patch.object(liveness.subprocess, "run", return_value=Mock(returncode=0, stdout=raw)) as run:
                 self.assertEqual(report(i * 4000)["issue_report"], "unavailable")
                 run.assert_called_once()
         self.assertFalse((self.state / "stall-reports").exists())
+
+    def test_preupgrade_closed_issue_defers_the_first_revision_even_after_mirror_loss(self):
+        report = self._stalled_project()
+        old = Mock(returncode=0, stdout=json.dumps([{
+            "number": 30, "title": "[do-again] No-progress after bounded continuation (repo)", "state": "CLOSED",
+        }]))
+        with patch.object(liveness.subprocess, "run", return_value=old) as run:
+            self.assertEqual(report()["issue_report"], "legacy_unverified")
+            (self.state / "liveness.json").unlink()
+            self.assertEqual(report(31)["issue_report"], "legacy_unverified")
+            for call in run.call_args_list:
+                args = call.args[0]
+                self.assertEqual(args[2], "list")
+                self.assertEqual(args[args.index("--state") + 1], "all")
+        self.admission.return_value["goal_revision"] = "v2"
+        (self.state / "liveness.json").unlink()
+        self.assertEqual(liveness.check_liveness(self.repo, self.control, self.state), "recovering")
+        created = Mock(returncode=0, stdout="https://github.com/Tran-Steven/do-again/issues/111\n")
+        with patch.object(liveness.subprocess, "run", side_effect=[old, created]):
+            self.assertEqual(report(1000)["issue_number"], 111)
+
+    def test_reporting_disabled_after_claim_prevents_issuance_and_retains_budget(self):
+        report = self._stalled_project()
+        reserve = liveness.reserve_bytes
+        settings = self.repo / "do-again.toml"
+        original = settings.read_text()
+
+        def disable(path, data):
+            reserve(path, data)
+            settings.write_text(original.replace("report_stalls = true", "report_stalls = false"))
+
+        with patch.object(liveness, "reserve_bytes", side_effect=disable), patch.object(
+                liveness.subprocess, "run", return_value=Mock(returncode=0, stdout="[]")) as run:
+            with self.assertRaisesRegex(liveness.browser.BrowserError, "changed before wake"):
+                report()
+            settings.write_text(original)
+            self.assertEqual(report(4000)["issue_report"], "uncertain")
+            self.assertEqual([call.args[0][2] for call in run.call_args_list], ["list", "list"])
 
     def test_issue_lookup_cannot_cross_a_pause(self):
         report = self._stalled_project()

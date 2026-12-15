@@ -104,6 +104,19 @@ _STALLS = {
 }
 
 
+def _legacy_stall(fence: wakes.Fence, family: str, key: str) -> bool:
+    """A closed pre-upgrade ticket cannot prove a fresh attempt for the first observed revision."""
+    path = fence.state / "stall-reports" / ("legacy-" + family + ".json")
+    try:
+        fence.guard(lambda: reserve_bytes(path, canonical_json({"key": key})))
+        return True
+    except FileExistsError:
+        first = read_record(path).get("key")
+        if not isinstance(first, str) or not re.fullmatch("[a-f0-9]{64}", first):
+            raise OperatorError("unreadable legacy incident boundary")
+        return first == key
+
+
 def _report_stall(fence: wakes.Fence, config: dict, state: dict, reason: str) -> None:
     """Opt-in reports get one durable attempt per project, destination, goal revision and failure class."""
     repository = config["issue_repo"]
@@ -133,11 +146,14 @@ def _report_stall(fence: wakes.Fence, config: dict, state: dict, reason: str) ->
     }
     prefix = f"[do-again] {types[reason]}"
     slug = re.sub(r"[^a-z0-9-]", "-", fence.repo.name.lower())[:60]
-    title = f"{prefix} (project {project[:12]})"
+    group = f"{prefix} (project {project[:12]})"
+    title = f"{group} [{key[:16]}]"
+    legacy = (group, f"{prefix} ({slug})")
     fence.guard(lambda: None)
     try:
         lookup = subprocess.run(
-            ["gh", "issue", "list", "--repo", repository, "--state", "open", "--limit", "1000", "--json", "number,title"],
+            ["gh", "issue", "list", "--repo", repository, "--state", "all", "--limit", "1000",
+             "--json", "number,title,state"],
             capture_output=True, text=True, timeout=30, check=False,
         )
         if lookup.returncode:
@@ -147,11 +163,18 @@ def _report_stall(fence: wakes.Fence, config: dict, state: dict, reason: str) ->
         return
     if (not isinstance(rows, list) or any(
             not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] < 1
-            or not isinstance(row.get("title"), str) for row in rows)):
+            or not isinstance(row.get("title"), str) or row.get("state") not in ("OPEN", "CLOSED") for row in rows)):
         return
-    number = next((row["number"] for row in rows if row["title"] in (title, f"{prefix} ({slug})")), None)
+    number = next((row["number"] for row in rows if row["title"] == title), None)
     if number is None and (prior or len(rows) >= 1000):
         return
+    if number is None:
+        number = next((row["number"] for row in rows if row["state"] == "OPEN"
+                       and (row["title"] in legacy or row["title"].startswith(group + " ["))), None)
+        if (number is None and any(row["title"] in legacy for row in rows)
+                and _legacy_stall(fence, request_fingerprint([project, reason]), key)):
+            state["issue_report"] = "legacy_unverified"
+            return
     claim = {"key": key, "number": number}
     if not prior:
         try:
@@ -169,6 +192,7 @@ def _report_stall(fence: wakes.Fence, config: dict, state: dict, reason: str) ->
         f"Do Again detected a persistent {reason} stall. Inspect the private project watchdog and "
         "delivery journals before resuming. No candidate records, browser contents, or secrets are included."
     )
+    fence.guard(lambda: None)
     try:
         created = subprocess.run(
             ["gh", "issue", "create", "--repo", repository, "--title", title, "--body", body],
@@ -478,7 +502,7 @@ def _ready_target(fence: wakes.Fence, value: dict, config: dict, now: float):
     fence.guard(lambda: None)
     try:
         prior = value.get("browser_retry")
-        passive = bool(prior and (prior["delay"] > 30 or now >= prior["deadline"]
+        passive = bool(prior and (prior["delay"] > 30 or not prior["checked_at"] <= now < prior["deadline"]
                                   or value.get("browser_probe_error") == "BrowserAuthRequired"))
         target = _target(fence, create=not passive)
         if passive:
