@@ -1,16 +1,20 @@
-# Local storage audit (read-only)
+# Local storage inventory
 
-Do Again can accumulate browser state, Git control worktrees, offline execution snapshots, broker journals, request scratch areas, receipts, and development build artifacts. The current native macOS supervisor is not yet fully qualified, so an apparent old file is not evidence that it is safe to delete.
-
-Run from the Do Again repository:
+The [inventory](../tools/storage_inventory.py) reads directory entries and regular-file metadata. It has no deletion, eviction, lease, service or branch operations. Use it only on a known local, resident project directory. From a local checkout, a small pass can use the following command.
 
 ```sh
-python3 tools/storage_inventory.py
-python3 tools/storage_inventory.py --root "$HOME/.do_again" --root "$HOME/Documents/Codex/do-again" --json
+python3 -B tools/storage_inventory.py --root . --max-entries 4000
 ```
 
-Replace the example source-checkout path with the real one. Nonexistent paths fail rather than being interpreted as empty. The default root is `~/.do_again`, not your entire home directory. Every run is read-only. The script never deletes files, follows directory symlinks, or modifies the supervisor. It returns aggregate sizes, largest immediate directories and files, and reviews Python caches, build outputs, virtual environments, and Node dependencies. The `older_than_min_age` indicator is based on filesystem modification times and is not evidence of non-use. Access-denied or incomplete scans are marked; treat resulting sizes as incomplete.
+Supply one to four nonoverlapping roots under the checkout containing the script or under `~/.do_again`. A narrower subdirectory works too. There is no default scan. The tool refuses home and filesystem roots, parent traversal, indirect roots, home Desktop and Documents paths, and recognized provider paths. It skips symbolic links. Dataless placeholders, reparse points, known cloud-provider directories and volume crossings make the scan incomplete. The tool cannot prove that an unknown mount or provider is local. Never point it at cloud archives, remote mounts or personal libraries.
 
-Leave these untouched until their ownership and lifetime can be verified against the live supervisor: `/Library/Application Support/DoAgainSupervisor/current`, `/private/var/do-again-execution`, `~/.do_again/projects/*/control`, `~/.do_again/projects/*/runtime`, broker state and sockets, protected project snapshots, Git worktrees, uncommitted checkouts, receipts, outboxes, journals, and evidence. Do not remove `operator-control` Git branches. Do not run branch/worktree cleanup while an execution or native qualification is in progress.
+The default output and `--json` use labels scoped to that invocation. Root numbers follow the order of the arguments. Use `--relative-paths` only for private inspection. Relative paths and names can still reveal sensitive information. Keep inventory output out of Git, issue reports and public logs.
 
-Review old cache folders first, but deletion is deliberately not implemented. A later cleanup phase must establish supervisor liveness, ownership and leases, positive path allowlists, live-object exclusions, explicit confirmation, and audited deletion before any removals are safe.
+## Read the result
+
+- `--max-entries` bounds inspection across all roots to at most 20,000 entries. Directory depth is limited to 32 below each root. `--limit` controls the number of results per list, from 1 through 100. The default is 20.
+- JSON schema 2 separates observed apparent size from complete totals. Apparent bytes count each regular-file path, including repeated hard links. Directory and file rankings use apparent size. The allocated figure uses 512-byte file blocks once per device and inode within a root. It excludes directory metadata and can include shared APFS blocks. Do not add totals across roots or infer recoverable space.
+- An incomplete scan reports null for both totals and exits with status 1. Observed counts and sizes are partial. When block counts are unavailable, allocated bytes remain null even for a complete scan. Invalid input exits with status 2.
+- The cache and dependency list is for review only. Protection markers identify familiar names, including a selected runtime directory. Their absence and the modification age from `--min-age-days` never establish inactivity or ownership.
+
+Preserve supervisor and execution state, browsers, runtime databases, credentials, control worktrees, branch refs, snapshots, journals, receipts, outboxes, active checkouts and unique evidence. Any separate cleanup must verify ownership, consumers, liveness, recovery and authorization first. Never use a result as permission to delete.
