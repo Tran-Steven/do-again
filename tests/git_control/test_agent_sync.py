@@ -395,6 +395,27 @@ class AgentSyncTests(unittest.TestCase):
         self.assertNotIn("reset", self.commands(spy))
         self.assertEqual(self.commands(spy).count("push"), 1)
 
+    def test_idle_sort_reuses_only_timestamps_and_execution_reopens_the_request(self):
+        request, head = self.queued_status()
+        path = self.agent.requests_dir / (request["request_id"] + ".json")
+        with patch.object(self.agent, "_request_bytes", wraps=self.agent._request_bytes) as reads:
+            self.assertEqual(self.agent.request_paths(), [path])
+            self.assertEqual(self.agent.request_paths(), [path])
+            reads.assert_called_once_with(path)
+            git(self.seed, "commit", "--allow-empty", "-qm", "advance")
+            git(self.seed, "push", "relay", "operator-control")
+            self.agent.sync()
+            self.assertNotEqual(self.agent.synced_control_head(), head)
+            self.assertEqual(self.agent.request_paths(), [path])
+            self.assertEqual(reads.call_count, 2)
+            atomic_json(path, dict(request, issued_at_utc=utc_now().isoformat(), operation="changed"))
+            self.assertEqual(self.agent.request_paths(), [path])
+            self.assertEqual(reads.call_count, 3)
+            with self.assertRaisesRegex(OperatorError, "scoped request fingerprint mismatch"):
+                self.agent.process_path(path, expected_fingerprint=request_fingerprint(request))
+            self.assertEqual(reads.call_count, 4)
+        self.assertFalse(self.agent.ledger_path(request["request_id"]).exists())
+
     def test_idle_sync_skips_fetch_and_push(self):
         with patch.object(self.agent, "git", wraps=self.agent.git) as spy:
             self.agent.sync()

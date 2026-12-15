@@ -23,7 +23,8 @@ from ..platforms.process import pid_alive
 from .broker_executor import BrokerExecutor
 from .control import (
     CONTROL_RECORD_BYTES, LEDGER_RECORD_BYTES, cancellation_status, clean_control_head, control_git,
-    control_records_at, control_stat, decode_record, push_control, read_journal, read_record_bytes, single_path_commit,
+    control_records_at, control_stat, decode_record, file_stamp, push_control, read_journal, read_record_bytes,
+    single_path_commit,
 )
 from .persistence import replace_bytes
 from .progress import receipt_status
@@ -73,6 +74,7 @@ class Agent:
         self.remote = remote
         self._sync_lock = threading.Lock()
         self._synced_head: str | None = None
+        self._request_times: dict[Path, tuple[tuple, datetime]] = {}
         self.receipt_callback = receipt_callback
         self.policy_path = policy_path.resolve()
         self.state_dir = state_dir.resolve()
@@ -784,7 +786,8 @@ class Agent:
         if ledger is None:
             return
         if "receipt_notification" in ledger:
-            self.notify_receipt(receipt)
+            if self._pending_notification(ledger):
+                self.notify_receipt(receipt)
             return
         try:
             progress = read_json(self.state_dir / "operator_progress.json")
@@ -1198,6 +1201,7 @@ class Agent:
             self.release_request_lock(request_id)
 
     def request_paths(self) -> list[Path]:
+        """Reuse only sort times. Execution always reopens the request and validates its identity."""
         directories = (self.requests_dir, self.receipts_dir, self.invalid_dir,
                        self.conflicts_dir, self.claims_dir, self.cancellations_dir)
         for directory in directories:
@@ -1208,8 +1212,19 @@ class Agent:
             directory.mkdir(parents=True, exist_ok=True)
         values = []
         isolated = self._isolated()
+        head = None if isolated else self.synced_control_head()
+        times = {}
         far_future = datetime.max.replace(tzinfo=timezone.utc)
         for path in self.requests_dir.glob("*.json"):
+            info = self._control_stat(path) if head else None
+            key = None
+            if info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                key = (head, file_stamp(info))
+                cached = self._request_times.get(path)
+                if cached and cached[0] == key:
+                    times[path] = cached
+                    values.append((cached[1], path.name, path))
+                    continue
             data = None if isolated else self._request_bytes(path)
             try:
                 value = self._isolated_record(path) if isolated else decode_record(data)
@@ -1219,7 +1234,10 @@ class Agent:
                 if isolated:
                     raise OperatorError("unreadable isolated request") from None
                 issued = far_future
+            if key is not None:
+                times[path] = (key, issued)
             values.append((issued, path.name, path))
+        self._request_times = times
         values.sort()
         return [path for _, _, path in values]
 

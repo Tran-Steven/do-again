@@ -222,6 +222,10 @@ def read_journal(path: Path, label: str, *, limit: int = CONTROL_RECORD_BYTES) -
         raise OperatorError(f"unreadable {label}") from exc
 
 
+def file_stamp(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def record_stamp(path: Path) -> tuple:
     try:
         info = path.lstat()
@@ -229,7 +233,7 @@ def record_stamp(path: Path) -> tuple:
         return ()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise OperatorError("indirect dispatch state")
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return file_stamp(info)
 
 
 def queue_stamps(control: Path) -> list[tuple]:

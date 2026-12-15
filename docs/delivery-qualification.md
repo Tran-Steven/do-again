@@ -37,6 +37,12 @@ In recaps, reported terminal cancellations have a separate total. Pending includ
 
 A retry binds the exact parent ID, request fingerprint and receipt digest. A later stop for the same goal prevents creating a child even after unrelated goals arrive. The first child preserves the objective and requests a new execution. Its predecessor's CI wait cannot authorize another wake. Repeated commands for that parent find the child ID without publishing another request. A failed child needs its own explicit retry decision. A prior legacy retry or ambiguous result needs inspection.
 
+### Polling an unchanged queue
+
+The worker, monitor and CLI check the control index as well as Git status. An ignored JSON file, hidden index entry or linked record can hide an unresolved request. Reconcile it before continuing. An old Git lock is eligible for one recovery attempt only when its path, owner, empty contents and identity agree and the process and open-file checks are conclusive. These checks cannot rule out a concurrent writer starting after the last observation.
+
+An ordinary worker keeps only the issue time for sorting while the synchronized commit and file metadata agree. It reads the request again before acting. The [polling fixture](../tests/git_control/test_agent_sync.py) checks that two unchanged sorts read one request body and that either a new head or a replacement requires another read. [Recovery](../tests/git_control/test_agent_notifications.py) checks an accepted receipt with one ledger read. Pending delivery still rechecks the ledger and the published receipt before calling back.
+
 ### What the next conversation receives
 
 Setup, wake checks and rollover read the same project settings. Each layout uses one bounded file read. The daemon requires a successful control poll before preparing a successor. It checks the linked worktree, configured remote, clean control tip and poller again at reservation and binding. A missing checkout cannot stand in for an empty queue. Direct compatibility calls without the daemon require a matching local tracking commit. This proves local agreement only. Saved proof remains readable offline. Verification, cancellation and retry also require the linked project and matching Git destinations. A change between planning and publication blocks the write.
@@ -62,6 +68,8 @@ In `5fc1d89`, `service/wakes.py` reserves each event exclusively in private `wak
 The queue fence is shared with outbox writers. The daemon probes GitHub outside it and rechecks the local queue revision, active goal, settings and bounded broker status inside it before reservation and at the dispatch hook. A reservation survives loss of the mutable status mirror. There is no distributed transaction with GitHub or a web browser. A change after the last observation can leave an uncertain handoff.
 
 In `d0e4d81`, `core/progress.py` tracks repeated blockers by goal, operation inputs and decision. Only a new operator-accepted goal revision or a checked consequence can renew idle recovery. The optional private `progress_review.json` binds a decision to a goal and revision, request and receipt hashes, local terminal ledger, input identity and observed result. A correction requires an actual changed Git head. A reviewed test can narrow a finite set of alternatives even with a negative result. Timeouts, unchanged alternatives and new request IDs cannot do so. The review belongs to an independent operator or checker. The agent supplies no such judgment. See `test_repeated_negative_evidence_needs_a_consequential_review` for the synthetic contract.
+
+An incomplete receipt cannot end a wait. A request time alone cannot trigger a wake. Conflicting source and observed revisions cannot earn progress credit.
 
 ## Receipt proof
 

@@ -195,6 +195,10 @@ class AgentNotificationTests(unittest.TestCase):
         receipt = self.terminal_receipt()
         self.assertEqual(self.new_agent().run(once=True), 0)
         self.assertEqual(self.remote_receipt(self.request["request_id"]), receipt)
+        reader = self.new_agent()
+        with patch.object(reader, "local_ledger", wraps=reader.local_ledger) as reads:
+            reader.recover_receipt_notification(self.request, receipt)
+            reads.assert_called_once_with(self.request["request_id"])
         self.callback.assert_called_once_with(receipt)
         self.executor.execute.assert_not_called()
         self.assertEqual(self.read_ledger()["receipt_notification"]["state"], "accepted")
