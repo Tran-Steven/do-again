@@ -7,7 +7,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -322,6 +322,25 @@ class CliOnboardingTests(unittest.TestCase):
         for secret in ("PRIVATE_DATA", "chatgpt.com", "setup verification", str(self.repo)):
             self.assertNotIn(secret, record)
         self.assertEqual(json.loads(record)["dispatch"]["observed_route"], self.route)
+
+    def test_verify_withholds_success_when_lock_release_fails_after_completion(self):
+        self._verification()
+        original = browser._file_lock
+
+        @contextmanager
+        def fail_release(path, *args, **kwargs):
+            with original(path, *args, **kwargs):
+                yield
+            if path == self.pending.parent / "verify.lock":
+                raise BrowserError("synthetic lock release failure")
+
+        with patch.object(browser, "_file_lock", fail_release):
+            output = self._verify(1)
+        self.assertIn("synthetic lock release failure", output)
+        self.assertNotIn("verification=end_to_end", output)
+        self.send.assert_called_once()
+        history = self.pending.parent / f"{self.requests[0]['request_id']}.json"
+        self.assertEqual(json.loads(history.read_bytes())["state"], "succeeded")
 
     def test_uncertain_verification_polls_only_then_allows_a_new_explicit_check(self):
         self._verification()

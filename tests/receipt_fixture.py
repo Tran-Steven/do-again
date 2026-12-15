@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from do_again.browser import cdp
 from do_again.browser import runtime as browser
-from do_again.service import daemon
+from do_again.service import daemon, receipt_proof
 
 
 PIN = {"surface": "Chat", "model": "GPT-6.2", "effort": "High"}
@@ -68,6 +68,19 @@ def answer(prompt, receipts, url, *, prior=4):
                 surfaces=["Chat"], controls=["GPT-6.2 High"], latest="\n".join([header, *lines]))
 
 
+class _SurfaceClock:
+    def __init__(self, clock, *delays):
+        self.clock = clock
+        self.delays = delays
+
+    def __getattr__(self, name):
+        return getattr(self.clock, name)
+
+    def sleep(self, seconds):
+        if seconds not in self.delays:
+            self.clock.sleep(seconds)
+
+
 class ReceiptSurface:
     def __init__(self, test, repo, *, lost=False, home=None):
         self.url = "https://chatgpt.com/c/bound"
@@ -95,7 +108,8 @@ class ReceiptSurface:
         self.contains = mock(browser, "_page_contains", return_value=False)
         self.rollover = mock(browser, "_rollover_needed", return_value=False)
         mock(browser, "_context_limit_warning", return_value="")
-        mock(browser.time, "sleep")
+        test.enterContext(patch.object(browser, "time", _SurfaceClock(browser.time, 0.15, 0.1)))
+        test.enterContext(patch.object(receipt_proof, "time", _SurfaceClock(receipt_proof.time, 1.0)))
         self.snapshot = mock(browser, "_assistant_snapshot", side_effect=lambda target: {
             "url": self.url, "count": 4 + len(self.messages), "busy": False,
         })

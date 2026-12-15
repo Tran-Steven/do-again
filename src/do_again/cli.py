@@ -651,11 +651,11 @@ def verify_project(path: str = ".", *, timeout_seconds: float = 90.0) -> int:
             sync_directory(root)
             if receipt["state"] != "succeeded":
                 raise ServiceError("verification request completed with state " + receipt["state"])
-            print("SETUP_OK")
-            print("verification=end_to_end")
-            print(f"verification_request_id={rid}")
-            print(f"automation_chat={binding['chat_url']}")
-            return 0
+        print("SETUP_OK")
+        print("verification=end_to_end")
+        print(f"verification_request_id={rid}")
+        print(f"automation_chat={binding['chat_url']}")
+        return 0
     except (ServiceError, BrowserError) as exc:
         print(f"do-again: verify failed: {exc}", file=sys.stderr)
     except (OperatorError, subprocess.TimeoutExpired, OSError, ValueError, RecursionError, OverflowError) as exc:

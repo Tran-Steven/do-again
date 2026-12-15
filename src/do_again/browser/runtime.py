@@ -10,18 +10,14 @@ import sqlite3
 import socket
 import subprocess
 import sys
-import threading
 import time
-import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import dataclass, replace
 from functools import wraps
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ..core.persistence import replace_bytes
-from ..core.schema import request_fingerprint, unique_object
+from ..core.schema import request_fingerprint
 from ..platforms.process import pid_alive
 from . import cdp, handoff
 from .handoff import CHATGPT_URL, transfer_view as _checkpoint_transfer_view
@@ -31,6 +27,10 @@ from .dispatch import (
 )
 from .errors import BrowserAuthRequired, BrowserError, BrowserSubmissionUncertain
 from .notifications import challenge, compatibility, marker_for
+from .storage import (
+    atomic_json as _atomic_json, file_lock as _file_lock,
+    read_json as _read_json, utc_now as _utc_now,
+)
 
 
 
@@ -44,10 +44,6 @@ class BrowserPaths:
     log: Path
     projects: Path
     lock: Path
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def browser_paths() -> BrowserPaths:
@@ -64,23 +60,6 @@ def browser_paths() -> BrowserPaths:
         projects=root / "projects",
         lock=root / "startup.lock",
     )
-
-
-def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    text = json.dumps(value, indent=2, sort_keys=True) + "\n"
-    replace_bytes(path, text.replace("\n", os.linesep).encode("utf-8"))
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError, RecursionError) as exc:
-        raise BrowserError(f"invalid browser state file {path}: {exc}") from exc
-    if not isinstance(value, dict):
-        raise BrowserError(f"browser state file must contain an object: {path}")
-    return value
 
 
 def _default_config() -> dict[str, Any]:
@@ -232,52 +211,6 @@ def _browser_command(
     elif mode != "background":
         argv.append("about:blank")
     return argv
-
-
-_lock_depth = threading.local()
-
-
-@contextmanager
-def _file_lock(path: Path, timeout: float = 120.0):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    held = getattr(_lock_depth, "held", None)
-    if held is None:
-        held = _lock_depth.held = set()
-    key = str(path.resolve())
-    if key in held:
-        yield
-        return
-    deadline = time.monotonic() + timeout
-    token = uuid.uuid4().hex
-    while True:
-        try:
-            path.mkdir()
-            _atomic_json(
-                path / "owner.json",
-                {"pid": os.getpid(), "token": token, "created_utc": _utc_now()},
-            )
-            break
-        except FileExistsError:
-            try:
-                owner = _read_json(path / "owner.json")
-                age = time.time() - path.stat().st_mtime
-            except (OSError, BrowserError):
-                owner = {}
-                age = 0
-            owner_pid = int(owner.get("pid") or 0)
-            if (owner_pid and not _pid_alive(owner_pid)) or (not owner_pid and age > 10):
-                shutil.rmtree(path, ignore_errors=True)
-                continue
-            if time.monotonic() >= deadline:
-                raise BrowserError(f"timed out waiting for browser lock {path.name}")
-            time.sleep(0.2)
-    held.add(key)
-    try:
-        yield
-    finally:
-        held.remove(key)
-        if _read_json(path / "owner.json").get("token") == token:
-            shutil.rmtree(path, ignore_errors=True)
 
 
 def _startup_lock(timeout: float = 120.0):

@@ -511,11 +511,24 @@ class BrowserHardeningTests(unittest.TestCase):
         self.assertEqual(browser.active_projects(), [])
 
     def test_two_delivery_workers_send_each_receipt_once(self):
+        self._concurrent_drain(set())
+
+    def test_two_delivery_workers_recover_transient_release_failures(self):
+        self._concurrent_drain({"browser_delivery.lock", "browser_outbox.lock"})
+
+    def _concurrent_drain(self, deny_once):
         state = self.root / "state"
         daemon._queue_receipt(state, terminal("req-concurrent", state))
         surface = ReceiptSurface(self, self.repo)
         barrier = threading.Barrier(2)
         errors = []
+        rename = Path.rename
+
+        def deny_release(path, target):
+            if path.name in deny_once and surface.enter.called and path.parent == state:
+                deny_once.remove(path.name)
+                raise PermissionError("temporary sharing conflict")
+            return rename(path, target)
 
         def worker():
             try:
@@ -526,7 +539,7 @@ class BrowserHardeningTests(unittest.TestCase):
             except Exception as exc:
                 errors.append(exc)
 
-        with self.subTest("concurrent drain"):
+        with patch.object(Path, "rename", new=deny_release):
             threads = [threading.Thread(target=worker) for _ in range(2)]
             for thread in threads:
                 thread.start()
@@ -534,8 +547,10 @@ class BrowserHardeningTests(unittest.TestCase):
                 thread.join(timeout=5)
             self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(errors, [])
+        self.assertFalse(deny_once)
         surface.notify.assert_called_once()
         surface.enter.assert_called_once()
+        self.assertGreaterEqual(surface.answers.call_count, 2)
         self.assertEqual(daemon._pending_outbox(state), [])
 
     def test_daemon_executes_local_agent_when_browser_requires_auth(self):
