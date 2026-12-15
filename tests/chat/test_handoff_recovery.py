@@ -157,7 +157,7 @@ class HandoffRecoveryTests(unittest.TestCase):
         contains = stack.enter_context(patch.object(browser, "_page_contains", return_value=False))
         stack.enter_context(patch.object(cdp, "evaluate", side_effect=lambda tab, js, **kw: dict(
             url=tab.url, users=0, focused=True, empty=kw["user_gesture"] or tab == self.old,
-            matches=not kw["user_gesture"],
+            matches=not kw["user_gesture"], submit_blocked=False,
             surfaces=["Chat"], controls=["GPT-6.2 High"], matching_users=0, busy=False,
         )))
         insert = stack.enter_context(patch.object(cdp, "insert_text"))

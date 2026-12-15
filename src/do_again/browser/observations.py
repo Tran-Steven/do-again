@@ -11,14 +11,46 @@ from .errors import BrowserError
 # Inspect selected controls outside message history. No text from assistant turns
 # or user messages is searched for route settings. Never change the picker.
 COMPOSER_JS = r"""
-const preferred = scoped('#prompt-textarea,[data-testid="prompt-textarea"]');
-const editors = preferred.length ? preferred :
-  scoped('textarea[placeholder],div[contenteditable="true"][role="textbox"]');
-const el = editors.length === 1 ? editors[0] : null;
-const submitters = scoped('[data-testid="send-button"],[data-testid="composer-submit-button"],#composer-submit-button,button[aria-label="Send prompt"],button[aria-label="Send message"],button[aria-label="Send"]');
-const submitBlocked = submitters.length > 1 || submitters.some(b =>
-    b.matches(':disabled') || b.getAttribute('aria-disabled') === 'true');
+const present = selector => scoped(selector).filter(node => {
+  const rect = node.getBoundingClientRect();
+  if (!rect.width || !rect.height || getComputedStyle(node).visibility !== 'visible') return false;
+  for (let n = node; n; n = n.parentElement) if (getComputedStyle(n).opacity === '0') return false;
+  return true;
+});
+const enabled = node => !node.matches(':disabled,[disabled],[readonly]') &&
+  !node.closest('[inert],[aria-hidden="true" i],[aria-disabled="true" i],[aria-readonly="true" i]') &&
+  getComputedStyle(node).pointerEvents !== 'none';
+const preferred = '#prompt-textarea,[data-testid="prompt-textarea"]';
+const editorSelector = preferred + ',textarea,[contenteditable="true" i],[contenteditable=""],[contenteditable="plaintext-only" i]';
+const editors = present(editorSelector);
+const candidate = editors.length === 1 ? editors[0] : null;
+const el = candidate && candidate.matches(preferred + ',textarea[placeholder],div[contenteditable="true"][role="textbox"]') &&
+  (candidate.matches('textarea') || (candidate.isContentEditable && !('value' in candidate))) ? candidate : null;
+const editable = !!el && enabled(el);
+const form = el && (el.form || el.closest('form'));
+const send = '[data-testid="send-button"],[data-testid="composer-submit-button"],#composer-submit-button,button[aria-label="Send prompt"],button[aria-label="Send message"],button[aria-label="Send"]';
+const otherSubmit = 'button:not([type="button"]):not([type="reset"]),input[type="submit"],input[type="image"]';
+const submitters = present(send + ',' + otherSubmit).filter(b =>
+  b.matches(send) || (form && b.form === form));
+const submit = submitters.length === 1 ? submitters[0] : null;
+const submitBlocked = !editable || !submit || !submit.matches('button:not([type="reset"])') ||
+  !submit.matches(send) || submit.form !== form || !enabled(submit) ||
+  (submit.hasAttribute('aria-label') && !['Send', 'Send prompt', 'Send message'].includes(submit.getAttribute('aria-label')));
 const value = el ? ('value' in el ? el.value : el.innerText) : null;
+const exactDraft = expected => {
+  if (!editable) return false;
+  if ('value' in el || el.textContent === expected) return value === expected;
+  const lines = expected.split('\n');
+  if (lines.length < 2 || el.textContent !== lines.join('')) return false;
+  if (!el.querySelector('p')) return value === expected;
+  return el.childNodes.length === lines.length &&
+    lines.every((line, i) => el.childNodes[i].nodeName === 'P' && el.childNodes[i].textContent === line) &&
+    (value === expected || value === lines.join('\n\n'));
+};
+"""
+
+
+_ROUTE_JS = r"""
 const selected = scoped('[aria-selected="true"],[aria-pressed="true"],[aria-checked="true"]');
 const labels = el => [el.getAttribute('aria-label'), el.innerText].filter(Boolean).map(s => s.trim());
 const surfaces = selected.flatMap(labels).filter(s => /^(Chat|Work|Codex)$/.test(s));
@@ -85,22 +117,23 @@ return {count:messageNodes('assistant').length, busy, url:location.href};
 
 def _composer_state(target, text: str, *, focus: bool = False) -> dict:
     # Compare in the tab. Neither the prior draft nor other messages are returned.
-    expression = ("(() => {" + _CONTROLS_JS + COMPOSER_JS
+    expression = ("(() => {" + _CONTROLS_JS + _ROUTE_JS + COMPOSER_JS
                   + "const expected = " + json.dumps(text) + ";"
-                  + ("if (el && value === '') el.focus({preventScroll:true});" if focus else "")
+                  + ("if (editable && value === '') el.focus({preventScroll:true});" if focus else "")
                   + r"""
 const assistants = messageNodes('assistant');
 return {url:location.href, surfaces, controls, users:users.length,
         assistants:assistants.length, last_assistant_id:turnId(assistants[assistants.length-1]),
         last_user_id:turnId(lastUser), matching_users:exactTurns(users, expected),
-        busy, submit_blocked:submitBlocked, focused:!!el && document.activeElement === el,
-        empty:value === '', matches:value === expected,
+        busy, submit_blocked:submitBlocked, focused:editable && document.activeElement === el,
+        empty:value === '', matches:exactDraft(expected),
         no_editor:document.readyState === 'complete' && !editors.length &&
-            !document.querySelector('textarea,input:not([type="hidden"]),[contenteditable="true"]'),
+            !document.querySelector(editorSelector + ',input:not([type="hidden"])'),
         accepted:latest === expected};
 })()""")
     state = cdp.evaluate(target, expression, timeout=10, user_gesture=focus)
-    if not isinstance(state, dict) or type(state.get("users")) is not int:
+    if (not isinstance(state, dict) or type(state.get("users")) is not int
+            or type(state.get("submit_blocked")) is not bool):
         raise BrowserError("ChatGPT composer observation unavailable")
     return state
 
@@ -108,7 +141,7 @@ return {url:location.href, surfaces, controls, users:users.length,
 def _answer_state(target, text: str, expected_users: int) -> dict:
     # Observe the user, following answer and selected route in one DOM read.
     # Never return another turn's answer to a caller waiting on this request.
-    expression = ("(() => {" + _CONTROLS_JS + COMPOSER_JS
+    expression = ("(() => {" + _CONTROLS_JS + _ROUTE_JS
                   + "const expected = " + json.dumps(text) + ";"
                   + "const expectedUsers = " + str(expected_users) + ";"
                   + r"""

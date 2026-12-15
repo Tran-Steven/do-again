@@ -27,12 +27,26 @@ class Handler(BaseHTTPRequestHandler):
 <button aria-pressed="false">Work</button>
 <button data-testid="model-switcher-dropdown-button">6.2 High</button>
 <main id="messages"></main>
-<div contenteditable="true" role="textbox" aria-label="Ask ChatGPT" style="width:600px;min-height:30px"></div>
+<div contenteditable="true" role="textbox" aria-label="Ask ChatGPT" style="width:600px;min-height:30px;white-space:pre-wrap"></div>
 <button aria-label="Send">Send</button>
 <script>
 const modern = """ + str(modern).lower() + """;
 const labeled = """ + str(labeled).lower() + """;
 const editor = document.querySelector('[contenteditable]');
+window.enters = 0;
+if (modern) {
+  editor.id = 'prompt-textarea';
+  editor.addEventListener('input', () => {
+    const lines = editor.innerText.split('\\n');
+    if (lines.length < 2) return;
+    editor.replaceChildren(...lines.map(line => {
+      const p = document.createElement('p');
+      p.textContent = line;
+      return p;
+    }));
+    window.paired = editor.innerText === lines.join('\\n\\n') && editor.textContent === lines.join('');
+  });
+}
 const addMessage = (role, text) => {
   const node = document.createElement('div');
   node.dataset.messageId = 'msg-' + document.querySelector('#messages').children.length;
@@ -57,7 +71,9 @@ const addMessage = (role, text) => {
 editor.addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.shiftKey) return;
   event.preventDefault();
-  const text = editor.innerText.trim();
+  window.enters++;
+  const text = editor.firstElementChild?.tagName === 'P'
+    ? [...editor.children].map(p => p.textContent).join('\\n') : editor.innerText;
   if (!text) return;
   addMessage('user', text);
   editor.innerText = '';
@@ -117,6 +133,8 @@ def verify_receipt_turn(fixture, route: dict, first: str) -> None:
                  before_dispatch=lambda: reservations.append(dict(proof)), verify_reservation=True)
     if len(reservations) != 1 or stable_turn(fixture, fixture.url, reservations[0], prompt, expected) is None:
         raise RuntimeError("bound receipt acknowledgment missing")
+    if not cdp.evaluate(fixture, "window.enters === 2 && (!modern || window.paired === true)"):
+        raise RuntimeError("receipt delivery missed the paired paragraph fixture or repeated Enter")
     def sha(text):
         return hashlib.sha256(text.encode()).hexdigest()
     turns = [("msg-0", "msg-1", sha(first), sha("DO_AGAIN_BROWSER_OK")),
@@ -131,6 +149,62 @@ def verify_receipt_turn(fixture, route: dict, first: str) -> None:
         raise RuntimeError("an edited prompt was accepted")
     if stable_turn(fixture, fixture.url, reservations[0], prompt, expected) is not None:
         raise RuntimeError("altered receipt suffix was accepted")
+
+
+def verify_composer(fixture, route: dict) -> None:
+    from do_again.browser import cdp, runtime
+    from do_again.browser.errors import BrowserError
+
+    prompt = "request_id=alpha\nUse exact spaces\ntoken=abc123"
+
+    def remove_submit():
+        cdp.evaluate(fixture, """document.querySelector('button[aria-label="Send"]').remove()""")
+        return True
+
+    try:
+        runtime.send_message(fixture, prompt, wait_for_response=False, required_route=route, before_press=remove_submit)
+    except BrowserError as exc:
+        if "send control" not in str(exc):
+            raise
+    else:
+        raise RuntimeError("a missing final submit control was accepted")
+    if cdp.evaluate(fixture, "window.enters") != 2:
+        raise RuntimeError("Enter was pressed after losing the submit control")
+    before = runtime._composer_state(fixture, prompt)
+    cdp.evaluate(fixture, """editor.outerHTML = '<form id="composer"></form>'""")
+    paragraphs = '<div id="prompt-textarea" contenteditable="true"><p>' + prompt.replace("\n", "</p><p>") + "</p></div>"
+    textarea = '<textarea id="prompt-textarea">' + prompt + '</textarea>'
+    send = '<button data-testid="send-button" aria-label="Send">Send</button>'
+    cases = {
+        "paired paragraphs": (True, paragraphs + send),
+        "changed request": (False, paragraphs.replace("alpha", "ALPHA") + send),
+        "changed token": (False, paragraphs.replace("abc123", "abc124") + send),
+        "collapsed space": (False, paragraphs.replace("Use exact", "Use  exact") + send),
+        "trailing space": (False, paragraphs.replace("abc123", "abc123 ") + send),
+        "hidden token": (False, paragraphs.replace("abc123", "abc123<span hidden>x</span>") + send),
+        "missing": (False, paragraphs),
+        "duplicate": (False, paragraphs + send + send),
+        "implicit second submit": (False, paragraphs + '<button>Other</button>' + send),
+        "conflicting label": (False, paragraphs + send.replace('aria-label="Send"', 'aria-label="Voice"')),
+        "invisible": (False, paragraphs + send.replace("<button", '<button style="opacity:0"')),
+        "disabled": (False, paragraphs + send.replace("<button", "<button disabled")),
+        "aria disabled": (False, paragraphs + send.replace("<button", '<button aria-disabled="true"')),
+        "extra editor": (False, paragraphs + '<textarea placeholder="draft"></textarea>' + send),
+        "hidden duplicate": (True, paragraphs + send + send.replace("<button", "<button hidden")),
+        "textarea changed breaks": (False, textarea.replace("\n", "\n\n") + send),
+        "textarea": (True, textarea + send),
+    }
+    for name, (allowed, markup) in cases.items():
+        cdp.evaluate(fixture, "document.querySelector('#composer').innerHTML = " + json.dumps(markup)
+                     + "; document.querySelector('#prompt-textarea').focus()")
+        try:
+            runtime._ready_to_dispatch(fixture, prompt, fixture.url, route, route, before, attempts=1)
+        except BrowserError:
+            if allowed:
+                raise
+        else:
+            if not allowed:
+                raise RuntimeError(f"invalid composer accepted for {name}")
 
 
 def verify_mixed_history(fixture, route: dict) -> None:
@@ -314,6 +388,8 @@ def run_smoke() -> int:
                 if _page_contains(fixture, "request_id=not-posted state="):
                     raise RuntimeError(f"{variant} reported an unposted receipt")
                 verify_receipt_turn(fixture, route, prompt)
+                if variant == "modern":
+                    verify_composer(fixture, route)
                 cdp.evaluate(fixture, "addMessage('user', 'another turn'); addMessage('assistant', 'unrelated')")
                 try:
                     _answer_state(fixture, prompt, 1)

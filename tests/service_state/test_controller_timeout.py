@@ -16,7 +16,7 @@ from receipt_fixture import terminal
 class ControllerTimeoutTests(unittest.TestCase):
     def setUp(self):
         self.target = cdp.Target("test-id", "https://chatgpt.com/c/test", "test", "ws://127.0.0.1:9223/devtools/page/test")
-        self.before = dict(url=self.target.url, focused=True, users=1, empty=True)
+        self.before = dict(url=self.target.url, focused=True, users=1, empty=True, submit_blocked=False)
         self.ready = dict(self.before, empty=False, matches=True)
         self.waiting = dict(self.before, accepted=False)
 

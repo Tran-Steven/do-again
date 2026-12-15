@@ -19,7 +19,7 @@ class DispatchEvidenceTests(unittest.TestCase):
         self.tab = cdp.Target("tab", self.url, "", "offline")
         self.pin = dict(surface="Chat", model="GPT-6.2", effort="High")
         self.before = dict(url=self.url, surfaces=["Chat"], controls=["6.2 High"],
-                           focused=True, users=4, empty=True)
+                           focused=True, users=4, empty=True, submit_blocked=False)
         self.ready = dict(self.before, empty=False, matches=True)
         self.post = dict(self.before, accepted=True, users=5)
         self.proof = {}
@@ -37,6 +37,14 @@ class DispatchEvidenceTests(unittest.TestCase):
         return runtime.send_message(self.tab, "test", wait_for_response=False,
                                     expected_chat_url=self.url, required_route=self.pin,
                                     evidence=self.proof, **kwargs)
+
+    def test_missing_or_mistyped_submit_evidence_blocks_enter(self):
+        missing = dict(self.ready)
+        missing.pop("submit_blocked")
+        for ready in (missing, dict(self.ready, submit_blocked=0), dict(self.ready, submit_blocked=None)):
+            with self.subTest(ready=ready), self.assertRaisesRegex(BrowserError, "observation unavailable"):
+                self.send(self.before, ready)
+        self.enter.assert_not_called()
 
     def test_find_never_selects_a_prefix_query_or_another_project(self):
         for url in (self.url+"-other", "https://chatgpt.com/?next=/c/alpha",

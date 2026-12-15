@@ -371,9 +371,9 @@ class BrowserDispatchHookTests(unittest.TestCase):
                    return_value=""), \
              patch("do_again.browser.runtime.cdp.evaluate",
                    side_effect=[
-                       dict(url=target.url, focused=True, users=0, empty=True),
-                       dict(url=target.url, focused=True, users=0, matches=True),
-                       dict(url=target.url, empty=True, users=1, accepted=True),
+                       dict(url=target.url, focused=True, users=0, empty=True, submit_blocked=False),
+                       dict(url=target.url, focused=True, users=0, matches=True, submit_blocked=False),
+                       dict(url=target.url, empty=True, users=1, accepted=True, submit_blocked=True),
                    ]), \
              patch("do_again.browser.runtime.cdp.insert_text",
                    side_effect=lambda *_: events.append("insert")), \
@@ -393,8 +393,8 @@ class BrowserDispatchHookTests(unittest.TestCase):
              patch("do_again.browser.runtime._context_limit_warning",
                    return_value=""), \
              patch("do_again.browser.runtime.cdp.evaluate", side_effect=[
-                 dict(url=target.url, focused=True, users=0, empty=True),
-                 dict(url=target.url, focused=True, users=0, matches=True),
+                 dict(url=target.url, focused=True, users=0, empty=True, submit_blocked=False),
+                 dict(url=target.url, focused=True, users=0, matches=True, submit_blocked=False),
              ]), \
              patch("do_again.browser.runtime.cdp.insert_text"), \
              patch("do_again.browser.runtime.cdp.press_enter") as enter, \

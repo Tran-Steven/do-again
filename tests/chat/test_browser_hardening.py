@@ -345,7 +345,7 @@ class BrowserHardeningTests(unittest.TestCase):
         url = "https://chatgpt.com/c/continued"
         pin = dict(surface="Chat", model="GPT-6.2", effort="High")
         (self.repo / "do-again-chat-route.json").write_text(json.dumps(pin))
-        before = dict(url=home.url, users=0, empty=True, focused=True, busy=False,
+        before = dict(url=home.url, users=0, empty=True, focused=True, busy=False, submit_blocked=False,
                       matching_users=0, surfaces=["Chat"], controls=["GPT-6.2 High"])
         ready = dict(before, empty=False, matches=True)
         accepted = dict(before, users=1, accepted=True, url=url, matching_users=1, last_user_id="user-1")
