@@ -6,10 +6,12 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -401,18 +403,85 @@ class IsolatedFixture(unittest.TestCase):
         from do_again.supervisor import macos_server
         self.prepare()
 
-        def denied(config, project, broker):
+        def denied(config, project, broker, *, deadline):
+            self.assertTrue(time.monotonic() < deadline <= time.monotonic()+30)
             with self.assertRaises(OperatorError):
                 broker.dispatch({"operation": "status"}, 501)
             self.open_synthetic()
             with self.assertRaisesRegex(RuntimeError, "closed boundary"):
                 broker.dispatch({"operation": "status"}, 501)
 
-        with patch.object(install, "STATE", self.state), patch.object(install.signal, "alarm") as timer, \
+        with patch.object(install, "STATE", self.state), patch.object(install.signal, "setitimer") as timer, \
              patch.object(native, "load_configuration", return_value=self.config), \
              patch.object(native, "private_root_file"), patch.object(fixture, "require_parent_maintenance"), \
              patch("do_again.supervisor.authority.AuthorityRegistry", return_value=self.registry), \
              patch.object(macos_server, "serve_project", side_effect=denied):
             install.probe_closed(self.config, self.project)
-            self.assertEqual([call.args for call in timer.call_args_list], [(30,), (0,)])
+            self.assertEqual(timer.call_count, 2)
+            self.assertTrue(29 <= timer.call_args_list[0].args[1] <= 30)
+            timer.assert_called_with(install.signal.ITIMER_REAL, 0)
         self.assertFalse((self.state / "gesture.json").exists())
+
+    def test_foreground_timer_handles_inherited_signal_masks_and_ignored_alarm(self):
+        # Change dispositions in a child only. No administrator rights or real socket.
+        script = """
+import os, signal, time
+from read_fixture_install import foreground_window
+signal.signal(signal.SIGALRM, signal.SIG_IGN)
+blocked = {signal.SIGALRM, signal.SIGTERM}
+signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+with foreground_window(0.15):
+    time.sleep(5)
+    raise AssertionError("alarm ignored")
+assert blocked <= signal.pthread_sigmask(signal.SIG_BLOCK, set())
+assert signal.getsignal(signal.SIGALRM) == signal.SIG_IGN
+try:
+    with foreground_window(2):
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("termination ignored")
+except SystemExit:
+    pass
+assert not signal.getitimer(signal.ITIMER_REAL)[0]
+"""
+        subprocess.run([sys.executable, "-B", "-c", script], check=True, cwd=SOURCE/"tools", timeout=4)
+
+    def test_listener_deadline_is_independent_of_the_process_timer(self):
+        from do_again.supervisor import macos_server
+        import socket
+        endpoint = self.root/"probe.sock"
+        cfg = dict(operator_uid=os.getuid(), operator_gid=os.getgid())
+        # A dead accept loop would hang the runner. Use a second independent bound.
+        import read_fixture_install as install
+        ended = False
+        with install.foreground_window(3):
+            macos_server._serve(cfg, endpoint, broker=object(), deadline=time.monotonic()+0.12)
+            ended = True
+        self.assertTrue(ended)
+        with socket.socket(socket.AF_UNIX) as client, self.assertRaises(ConnectionRefusedError):
+            client.connect(str(endpoint))
+
+    def test_expired_window_recloses_only_the_admitted_epoch(self):
+        import read_fixture_install as install
+        from do_again.supervisor import macos_server
+        self.prepare()
+        self.open_synthetic()
+        original = install.foreground_window
+
+        def block(*args, **kwargs):
+            self.assertEqual(self.registry.status(self.repo)["epoch"], 2)
+            time.sleep(2)
+            self.fail("timer did not interrupt the fixture")
+
+        with (patch.object(install, "STATE", self.state),
+              patch.object(install, "foreground_window", lambda seconds: original(0.15)),
+              patch.object(install.sys, "executable", self.config["python"]),
+              patch.object(install, "read_approval", return_value=self.binding),
+              patch.object(native, "load_configuration", return_value=self.config),
+              patch.object(native, "private_root_file"),
+              patch("do_again.supervisor.authority.AuthorityRegistry", return_value=self.registry),
+              patch.object(macos_server, "serve_project", side_effect=block) as called):
+            install.attended(self.config, self.project, self.revision)
+            called.assert_called_once()
+        status = self.registry.status(self.repo)
+        self.assertEqual((status["epoch"], status["intent"]), (3, "maintenance"))
+        self.assertFalse((self.state/"gesture.json").exists())

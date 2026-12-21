@@ -11,6 +11,7 @@ import socket
 import stat
 import sys
 import threading
+import time
 from pathlib import Path
 
 from .authority import AuthorityRegistry
@@ -306,11 +307,11 @@ class ProjectBroker:
             return False
 
 
-def serve_project(config: dict, project: dict, broker: ProjectBroker) -> None:
+def serve_project(config: dict, project: dict, broker: ProjectBroker, *, deadline=None) -> None:
     key = project.get("key")
     if key != broker.project.key or project_from_dict(project) != broker.project:
         raise ExecutionBlocked("broker identity changed before socket binding")
-    _serve(config, SOCKET_ROOT / f"{key[:24]}.sock", broker=broker)
+    _serve(config, SOCKET_ROOT / f"{key[:24]}.sock", broker=broker, deadline=deadline)
 
 
 def serve_operator(config: dict, brokers: dict) -> None:
@@ -328,15 +329,17 @@ def _operator_action(brokers, packet):
     raise ExecutionBlocked("unknown operator operation")
 
 
-def _serve(config, path, *, broker=None, operators=None):
+def _serve(config, path, *, broker=None, operators=None, deadline=None):
     if (operators is None) == (broker is None):
         raise ExecutionBlocked("one socket role is required")
+    if deadline is not None and not time.monotonic() < deadline:
+        return
     if path.exists() or path.is_symlink():
         original = path.lstat()
         if not stat.S_ISSOCK(original.st_mode) or original.st_uid != config["operator_uid"]:
             raise ExecutionBlocked("unexpected socket path, refusing replacement")
         with socket.socket(socket.AF_UNIX) as probe:
-            probe.settimeout(2)
+            probe.settimeout(2 if deadline is None else max(0, min(2, deadline - time.monotonic())))
             try:
                 probe.connect(str(path))
             except ConnectionRefusedError:
@@ -350,14 +353,27 @@ def _serve(config, path, *, broker=None, operators=None):
         os.chown(path, config["operator_uid"], config["operator_gid"])
         os.chmod(path, 0o600)
         listener.listen(4 if operators is not None else 8)
-        while True:
-            connection, _ = listener.accept()
+        while deadline is None or time.monotonic() < deadline:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                listener.settimeout(remaining)
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                if deadline is not None:
+                    return
+                raise
             with connection:
                 try:
                     uid = peer_uid(connection)
                     if uid != config["operator_uid"]:
                         raise ExecutionBlocked("untrusted broker peer")
-                    packet = receive_packet(connection)
+                    now = time.monotonic()
+                    packet = receive_packet(connection, deadline=now+10 if deadline is None else min(deadline, now+10))
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return
                     if operators is not None:
                         result = _operator_action(operators, packet)
                     elif packet.get("operation") == "reserve_chat" and isinstance(broker, ProjectBroker):
@@ -369,7 +385,10 @@ def _serve(config, path, *, broker=None, operators=None):
                 except Exception as exc:
                     response = {"ok": False, "blocked": True, "error": str(exc)}
                 try:
-                    connection.settimeout(10)
+                    remaining = 10 if deadline is None else min(10, deadline - time.monotonic())
+                    if remaining <= 0:
+                        return
+                    connection.settimeout(remaining)
                     connection.sendall(canonical_json(response) + b"\n")
                 except OSError:
                     pass

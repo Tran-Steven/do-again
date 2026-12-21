@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import runpy
@@ -13,11 +13,13 @@ import shutil
 import signal
 import stat
 import sys
+import time
 
 ROOT = Path("/Library/Application Support/DoAgainReadFixture")
 STAGE = ROOT / "staging"
 CURRENT = ROOT / "current"
 STATE = ROOT / "state"
+PROBE_SECONDS = 30
 
 
 def guard(valid):
@@ -161,6 +163,41 @@ def read_approval(config, expected):
     return binding
 
 
+class _WindowEnded(BaseException):
+    """Escape broker request handlers even during a blocking operation."""
+
+
+@contextmanager
+def foreground_window(seconds):
+    """Use a socket deadline and a separate process timer. Launchers can mask or ignore signals."""
+    guard(0 < seconds <= 300)
+    deadline = time.monotonic() + seconds
+    signals = {signal.SIGALRM, signal.SIGTERM}
+    saved = {s: signal.getsignal(s) for s in signals}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+
+    def expired(number, frame):
+        raise _WindowEnded(number)
+
+    try:
+        for s in signals:
+            signal.signal(s, expired)
+        remaining = deadline - time.monotonic()
+        guard(remaining > 0)
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+        yield deadline
+    except _WindowEnded as exc:
+        if exc.args[0] != signal.SIGALRM:
+            raise SystemExit("fixture stopped") from None
+    finally:
+        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        for s, handler in saved.items():
+            signal.signal(s, handler)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
 def probe_closed(config, project):
     from do_again.supervisor.authority import AuthorityRegistry
     from do_again.supervisor.fixture import FixtureBroker, require_parent_maintenance
@@ -178,11 +215,8 @@ def probe_closed(config, project):
         raise RuntimeError("closed boundary probe grants no read or notice")
 
     broker = FixtureBroker(config, registry, ExecutionLedger(STATE / "reads.sqlite"), STATE, refuse)
-    signal.alarm(30)
-    try:
-        serve_project(config, config["projects"][0], broker)
-    finally:
-        signal.alarm(0)
+    with foreground_window(PROBE_SECONDS) as deadline:
+        serve_project(config, config["projects"][0], broker, deadline=deadline)
 
 
 def attended(config, project, approval, *, close=False):
@@ -210,24 +244,17 @@ def attended(config, project, approval, *, close=False):
     guard(not ledger.pending(project.key))
     broker = FixtureBroker(config, registry, ledger, STATE, lambda: read_approval(config, approval))
 
-    def expired(*_):
-        raise SystemExit("fixture window ended")
-
-    signal.signal(signal.SIGALRM, expired)
-    signal.signal(signal.SIGTERM, expired)
     remaining = (parse_utc(request["expires_at_utc"]) - utc_now()).total_seconds()
-    guard(0 < remaining <= 300)
-    signal.alarm(math.ceil(remaining))
     try:
-        if previous["intent"] == "maintenance" and previous["epoch"] == 1:
-            guard(previous["goal_revision"] == binding["manifest_sha256"])
-            guard(registry.set_intent(project.repo, "active", goal_revision=approval) == 2)
-        else:
-            guard(previous["intent"] == "active" and previous["epoch"] == 2
-                  and previous["goal_revision"] == approval)
-        serve_project(config, config["projects"][0], broker)
+        with foreground_window(remaining) as deadline:
+            if previous["intent"] == "maintenance" and previous["epoch"] == 1:
+                guard(previous["goal_revision"] == binding["manifest_sha256"])
+                guard(registry.set_intent(project.repo, "active", goal_revision=approval) == 2)
+            else:
+                guard(previous["intent"] == "active" and previous["epoch"] == 2
+                      and previous["goal_revision"] == approval)
+            serve_project(config, config["projects"][0], broker, deadline=deadline)
     finally:
-        signal.alarm(0)
         current = registry.status(project.repo)
         if current["intent"] == "active" and current["goal_revision"] == approval:
             registry.set_intent(project.repo, "maintenance", goal_revision=approval)
