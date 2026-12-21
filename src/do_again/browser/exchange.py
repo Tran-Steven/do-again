@@ -464,12 +464,16 @@ class Review:
 
     def _check_unsent(self, root, run, index):
         if _record(root / "pending.json") is not None:
-            raise BrowserSubmissionUncertain("preserve the pending turn at the review limit")
+            raise BrowserSubmissionUncertain("preserve the pending turn before closing this review")
+        self._check_remaining(root, run, index)
+
+    def _check_remaining(self, root, run, index):
+        """A serial review cannot have later evidence beyond a gap or a terminal decision."""
         for step in range(index, self.turns + 1):
             path = _receipt(root, f"review:{run}:{step}")
             if any(_record(record) is not None for record in (
                     path, path.with_suffix(".claim"), path.with_suffix(".reply"), root / f"{run}.{step}.decision")):
-                raise BrowserSubmissionUncertain("reconcile the remaining turn before closing this review")
+                raise BrowserSubmissionUncertain("reconcile the unexpected later review turn")
 
     def _waiting(self, source, index, spent):
         elapsed = time.time() - parse_utc(source["reserved_at"]).timestamp()
@@ -591,7 +595,7 @@ class Review:
         _admit(owner_current)
         _reserve(path, event)
         self._check_event(root, key, event, parent, index, spent, prompt, previous)
-        return self._result(event, spent + size)
+        return self._result(root, run, event, spent + size)
 
     def _history(self, root, identity, render, *, completed=False, validate=None):
         run = identity["run"]
@@ -611,6 +615,8 @@ class Review:
                     return limit
                 if completed:
                     raise BrowserSubmissionUncertain("review has no terminal decision")
+                # The current slot may still own a claim or be awaiting readback.
+                self._check_remaining(root, run, index + 1)
                 return history, spent, parent, tail, previous
             prompt = render(tuple(history))
             if not isinstance(prompt, str):
@@ -624,7 +630,7 @@ class Review:
             if event["decision"]["action"] != "continue" or index == self.turns:
                 if limit is not None:
                     raise BrowserSubmissionUncertain("review has conflicting endings")
-                return self._result(event, spent)
+                return self._result(root, run, event, spent)
             history.append(event["decision"])
             parent = request_fingerprint(event)
 
@@ -659,9 +665,11 @@ class Review:
         return dict(prior_user_turns=dispatch["prior_user_turns"] + 1, prior_user_id=turn[0],
                     prior_assistant_turns=dispatch["prior_assistant_turns"] + 1, prior_assistant_id=turn[1]), turn
 
-    def _result(self, event, spent):
+    def _result(self, root, run, event, spent):
         index, action = event["index"], event["decision"]["action"]
         parent = request_fingerprint(event)
         state = ("turn_limit" if index == self.turns else "ready") if action == "continue" else action
+        if state != "ready":
+            self._check_unsent(root, run, index + 1)
         return dict(state=state, turns=index, prompt_bytes=spent, decision=event["decision"],
                     checkpoint_sha256=parent)

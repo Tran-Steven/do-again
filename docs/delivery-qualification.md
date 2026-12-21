@@ -46,6 +46,8 @@ A fresh prompt is checked against the visible conversation and its configured ch
 
 A byte, context, delivery or time limit between turns records a verifiable stop only when the journal excludes a pending or later gesture. The stop contains no proposed work. An invalid grant, an expired observation right or an ambiguous claim stays on hold. Consuming the final delivery allowance still permits observation of its reply under an active assignment.
 
+Check the whole authorized turn range on recovery. A later claim, acceptance, reply or decision after a gap blocks a new gesture. The same conflict after an early proposal or stop blocks its use, including offline verification. Preserve the records and reconcile the original thread. A pending turn at the current position can still be observed. [Recovery tests](../tests/chat/test_project_exchange.py) exercise these cases with a synthetic browser.
+
 ### Browser ownership and setup
 
 Use [`dedicated_browser`](../src/do_again/browser/runtime.py) for a controller with its own profile, state directory, binary and port. It can inspect an existing instance without opening a page. Only explicit setup can launch one. Process name or PID alone cannot prove ownership. A missing, interrupted or replaced owner blocks automatic takeover. Browser status reports this separately from a clean shutdown.

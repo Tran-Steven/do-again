@@ -471,6 +471,37 @@ class ProjectExchangeTests(unittest.TestCase):
         self.assertEqual(review.verify_completed(self.root, render=self.render), last)
         self.ui.enter.assert_called_once()
 
+    def test_early_proposal_cannot_hide_a_later_turn_during_recovery(self):
+        review = self.review(turns=5)
+        self.step(review)
+        self.assertEqual(self.step(review, "propose")["state"], "propose")
+        run = review._identity()["run"]
+        first = exchange._receipt(self.root, f"review:{run}:1")
+        later = exchange._receipt(self.root, f"review:{run}:4")
+        for src, dest in [(first, later), (first.with_suffix(".claim"), later.with_suffix(".claim")),
+                          (first.with_suffix(".reply"), later.with_suffix(".reply")),
+                          (self.root / f"{run}.1.decision", self.root / f"{run}.4.decision")]:
+            exchange._reserve(dest, exchange._record(src))
+            with self.subTest(file=dest.suffix), self.assertRaises(BrowserSubmissionUncertain):
+                review.verify_completed(self.root, render=self.render)
+            with self.subTest(resume=dest.suffix), self.assertRaises(BrowserSubmissionUncertain):
+                self.step(replace(review))
+            self.assertEqual(src.read_bytes(), dest.read_bytes())
+            dest.unlink()
+        self.ui.enter.assert_called_once()
+
+    def test_missing_middle_turn_with_a_later_reservation_cannot_dispatch(self):
+        review = self.review(turns=5)
+        self.step(review)
+        self.assertEqual(self.step(review)["state"], "ready")
+        run = review._identity()["run"]
+        later = exchange._receipt(self.root, f"review:{run}:3").with_suffix(".claim")
+        exchange._reserve(later, {"reservation_sha256": "1"*64})
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.step(replace(review))
+        self.assertTrue((self.root / "review.owner").exists() and later.exists())
+        self.ui.enter.assert_called_once()
+
     def test_clean_partial_byte_limit_is_a_verifiable_stop_without_a_new_decision(self):
         review = self.review(total_bytes=len(self.render(()).encode()))
         self.step(review)
