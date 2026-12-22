@@ -1,6 +1,7 @@
 """One project-authorized Chat turn, with durable reservation and read-only recovery."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import os
@@ -285,12 +286,27 @@ def _deliver(root, target, prompt, request, guard, observe_only, fence, predeces
             _reserve(active, reservation)
             _reserve(claim, _claim(reservation))
 
-        def authorized():
-            _admit(guard)
+        def intact():
+            if prior_turns and not review_tail(target, prior_turns):
+                return False
             saved = _record(active)
             return bool(saved and saved.get("request") == request and saved.get("dispatch") == proof
                         and _record(receipt) is None and _record(claim) == _claim(saved)
-                        and (not prior_turns or review_tail(target, prior_turns)))
+                        and _record(receipt.with_suffix(".reply")) is None
+                        and _record(root / "review.owner") == owner)
+
+        def authorized():
+            _admit(guard)
+            return intact()
+
+        @contextmanager
+        def admitted():
+            # Native admission can block after the last project check. Recheck the
+            # thread and local reservation without re-entering the locked broker.
+            with fence(request, proof) as window:
+                if not intact():
+                    raise BrowserError("review or reservation changed during admission")
+                yield window
 
         if fence is not None and hasattr(fence, "check_capacity"):
             fence.check_capacity()
@@ -298,7 +314,7 @@ def _deliver(root, target, prompt, request, guard, observe_only, fence, predeces
                                       required_route=request["route"], wait_for_response=False,
                                       verify_reservation=True, before_dispatch=reserve, before_press=authorized,
                                       evidence=proof, predecessor=predecessor,
-                                      dispatch_fence=(lambda: fence(request, proof)) if fence else None)
+                                      dispatch_fence=admitted if fence is not None else None)
         user_id, url = result.get("user_id"), result.get("chat_url")
     current = _record(active)
     if (not current or current.get("request") != request or current.get("dispatch") != proof

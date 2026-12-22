@@ -314,6 +314,47 @@ class ProjectExchangeTests(unittest.TestCase):
         self.ui.enter.assert_called_once()
         self.assertTrue((self.root / "pending.json").is_file())
 
+    def test_same_id_edit_during_native_reservation_blocks_the_followup_gesture(self):
+        review = self.review()
+        window = Mock(return_value=True)
+
+        @contextmanager
+        def fence(request, proof):
+            if self.ui.messages:
+                self.ui.answers.return_value = self.response | dict(latest="edited during admission")
+            admitted = self.guard.call_count
+            try:
+                yield window
+            finally:
+                self.assertEqual(self.guard.call_count, admitted, "re-entered broker")
+
+        self.ui.enter.side_effect = lambda target, *, permit: self.ui.send(target)
+        self.assertEqual(self.step(review, fence=fence)["state"], "submitted")
+        self.ui.enter.assert_called_once_with(self.ui.target, permit=window)
+        self.assertEqual(self.step(review)["state"], "ready")
+        with self.assertRaises(BrowserError):
+            self.step(review, fence=fence)
+        self.ui.enter.assert_called_once()
+        self.assertTrue((self.root / "pending.json").is_file())
+        self.assertEqual(len(list(self.root.glob("*.decision"))), 1)
+        self.assertEqual(self.step(replace(review))["state"], "waiting")
+        self.ui.enter.assert_called_once()
+
+    def test_lost_claim_during_native_reservation_cannot_press_or_retry(self):
+        @contextmanager
+        def fence(request, proof):
+            next(self.root.glob("*.claim")).unlink()
+            yield lambda: True
+
+        self.ui.enter.side_effect = lambda target, *, permit: self.ui.send(target)
+        with self.assertRaises(BrowserError):
+            self.deliver(fence=fence)
+        self.ui.enter.assert_not_called()
+        self.assertTrue((self.root / "pending.json").is_file())
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver()
+        self.ui.enter.assert_not_called()
+
     def test_resume_after_lost_second_acceptance_rechecks_the_first_answer_before_interpreting(self):
         review = self.review()
         self.step(review)
