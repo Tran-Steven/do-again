@@ -2,6 +2,12 @@
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
+## Cancellation during response readback
+
+December 23, 2026 UTC. Local source `34c33a9` follows draft #134 at `467821d`. Both new [disconnected cases](../tests/chat/test_project_exchange.py) failed first. With authorization withdrawn between the two stable reads, the project interpreter still received the answer. With cancellation inside interpretation, a reply proof still appeared. The caller later saw an error in both cases. [Receive](../src/do_again/browser/exchange.py) now checks the guard immediately before interpretation and again before publishing a new proof. Both paths preserve the accepted receipt and leave the reply and decision absent. A separately reauthorized simulated read reaches stop with only the original gesture. The guard is sampled. It cannot undo effects inside an interpreter, which should remain side-effect free. No claim of atomic cancellation across external systems.
+
+56 exchange checks passed, included in 261 disconnected chat tests on Python 3.13 with a disposable home and file-only Git. No live browser action, package change or installation. Persona's published-source pin remains `95052ce3`. The local patch needs separate review and integration before any use. Keep the installed fixture at `a11106a9` closed. The [one-request path](isolated-read-fixture.md#later-attended-path-requiring-separate-permission) needs service eligibility, fresh permission and independent observation. Prior denial-only grants are exhausted. No unattended or paid work. The two later usefulness gates remain separate.
+
 ## Field failures through #128
 
 Reviewed the 18 [issues](https://github.com/Tran-Steven/do-again/issues?q=is%3Aissue) and their 57 comments on December 15 UTC. Ten were open, eight closed. Earlier deployment evidence applies to its recorded version only. Recovery kept failing at boundaries between a command and its receipt, between a receipt and a decision, and between a tested checkout and the installed service.
