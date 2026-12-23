@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 from dataclasses import replace
+from datetime import timedelta
 import json
 import time
 from pathlib import Path
@@ -232,6 +233,96 @@ class ProjectExchangeTests(unittest.TestCase):
             self.root, self.ui.target, guard=self.guard,
             render=self.render,
             interpret=lambda answer, prior: dict(action=action, seen=len(prior)+1), **options)
+
+    def test_first_completed_poll_cannot_outlive_its_response_allowance(self):
+        review = self.review(response_seconds=45)
+        self.assertEqual(self.step(review)["state"], "submitted")
+        receipt = exchange._record(next(self.root.glob("*.claim")).with_suffix(".json"))
+        end = exchange.parse_utc(receipt["reserved_at"]) + timedelta(seconds=45)
+        with patch.object(exchange.time, "time", return_value=end.timestamp()), \
+                patch.object(exchange, "utc_now", return_value=end.isoformat()):
+            result = self.step(replace(review), "propose")
+        self.assertEqual(result["state"], "hold")
+        self.assertTrue(result["unresolved"])
+        self.assertEqual(self.step(review), result)
+        self.assertFalse(list(self.root.glob("*.decision")))
+        self.ui.enter.assert_called_once()
+
+    def test_crossing_the_limit_during_readback_cannot_release_a_decision(self):
+        review = self.review(response_seconds=45)
+        self.step(review)
+        receipt = exchange._record(next(self.root.glob("*.claim")).with_suffix(".json"))
+        now = exchange.parse_utc(receipt["reserved_at"]) + timedelta(seconds=44)
+        def delay(_):
+            nonlocal now
+            now += timedelta(seconds=2)
+        interpret = Mock(return_value={"action": "propose"})
+        with patch.object(exchange.time, "time", side_effect=lambda: now.timestamp()), \
+                patch.object(exchange, "utc_now", side_effect=lambda: now.isoformat()), \
+                patch.object(exchange.time, "sleep", side_effect=delay):
+            held = review.advance(self.root, self.ui.target, guard=self.guard, render=self.render, interpret=interpret)
+        self.assertEqual(held["state"], "hold")
+        interpret.assert_not_called()
+        self.assertEqual(self.step(replace(review)), held)
+        self.ui.enter.assert_called_once()
+
+    def test_reconciling_a_late_lost_ack_does_not_restart_the_response_window(self):
+        review = self.review(response_seconds=45)
+        self.ui.lost = True
+        self.assertEqual(self.step(review)["state"], "waiting")
+        pending = exchange._record(self.root / "pending.json")
+        now = exchange.parse_utc(pending["reserved_at"]) + timedelta(seconds=46)
+        with patch.object(exchange.time, "time", return_value=now.timestamp()), \
+                patch.object(exchange, "utc_now", return_value=now.isoformat()):
+            held = self.step(replace(review), "propose")
+        self.assertEqual(held["state"], "hold")
+        self.assertTrue(held["unresolved"])
+        self.assertEqual(self.step(review), held)
+        self.ui.enter.assert_called_once()
+
+    def test_early_reply_passes_but_late_reexport_does_not(self):
+        review = self.review(response_seconds=45)
+        self.step(review)
+        receipt = exchange._record(next(self.root.glob("*.claim")).with_suffix(".json"))
+        at = exchange.parse_utc(receipt["reserved_at"]) + timedelta(seconds=44)
+        with patch.object(exchange.time, "time", return_value=at.timestamp()), \
+                patch.object(exchange, "utc_now", return_value=at.isoformat()):
+            stopped = self.step(review, "stop")
+        self.assertEqual(stopped["state"], "stop")
+        self.assertEqual(review.verify_completed(self.root, render=self.render), stopped)
+        event = next(self.root.glob("*.decision"))
+        changed = dict(exchange._record(event), observed_at=(at+timedelta(seconds=1)).isoformat())
+        event.unlink()
+        exchange._reserve(event, changed)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=self.render)
+        self.ui.enter.assert_called_once()
+
+    def test_usage_rejects_changed_byte_count_and_withholds_uncorroborated_legacy_totals(self):
+        self.ui.answers.return_value = self.response | {"latest": "café 👀"}
+        review = self.review()
+        self.step(review)
+        stopped = self.step(review, action="stop")
+        def usage():
+            return review.verify_completed(self.root, render=self.render, usage_only=True)
+        self.assertEqual(usage()["reply_bytes"], len("café 👀".encode()))
+        event = next(self.root.glob("*.decision"))
+        row = exchange._record(event)
+        event.unlink()
+        exchange._reserve(event, dict(row, reply_bytes=len("café 👀")))
+        with self.assertRaises(BrowserSubmissionUncertain):
+            usage()
+        event.unlink()
+        exchange._reserve(event, row)
+        proof = next(self.root.glob("*.reply"))
+        legacy = exchange._record(proof)
+        del legacy["reply_bytes"]
+        proof.unlink()
+        exchange._reserve(proof, legacy)
+        self.assertEqual(review.verify_completed(self.root, render=self.render), stopped)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            usage()
+        self.ui.enter.assert_called_once()
 
     def test_clock_before_the_last_observation_cannot_reserve_a_followup(self):
         review = self.review()
