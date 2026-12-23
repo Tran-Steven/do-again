@@ -233,6 +233,38 @@ class ProjectExchangeTests(unittest.TestCase):
             render=self.render,
             interpret=lambda answer, prior: dict(action=action, seen=len(prior)+1), **options)
 
+    def test_clock_before_the_last_observation_cannot_reserve_a_followup(self):
+        review = self.review()
+        self.assertEqual(self.step(review)["state"], "submitted")
+        self.assertEqual(self.step(review)["state"], "ready")
+        with patch.object(exchange.time, "time", return_value=time.time()-3600):
+            with self.assertRaises(BrowserError):
+                self.step(review)
+        self.ui.enter.assert_called_once()
+        self.assertFalse((self.root / "pending.json").exists())
+
+    def test_stopped_review_can_report_observed_usage_without_releasing_its_reply(self):
+        review = self.review()
+        self.step(review)
+        final = self.step(review, action="stop")
+        with patch.object(runtime, "_answer_state", side_effect=AssertionError):
+            usage = review.verify_completed(self.root, render=self.render, usage_only=True)
+        seconds = usage.pop("accepted_to_observed_seconds")
+        self.assertGreaterEqual(seconds, 0)
+        self.assertEqual(usage, dict(turns=1, prompt_bytes=len(self.render(()).encode()), state="stop",
+                                     reply_bytes=len(self.response["latest"].encode()),
+                                     checkpoint_sha256=final["checkpoint_sha256"]))
+        # Recompute the file checksum as a faulty exporter might. A timestamp
+        # outside the review window must invalidate even a matching receipt.
+        path = next(self.root.glob("*.decision"))
+        record = exchange._record(path)
+        record["observed_at"] = "2099-01-01T00:00:00+00:00"
+        path.unlink()
+        exchange._reserve(path, record)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=self.render, usage_only=True)
+        self.ui.enter.assert_called_once()
+
     def test_turn_budget_and_full_reply_proof_survive_restart(self):
         review = self.review()
         self.assertEqual(self.step(review)["state"], "submitted")
