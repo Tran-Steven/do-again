@@ -235,6 +235,18 @@ def _accepted_receipt(path):
     return saved
 
 
+def _answer_identity(reply):
+    return dict(assistant_id=reply.assistant_id, reply_sha256=hashlib.sha256(reply.text.encode()).hexdigest())
+
+
+def _check_recovery(receipt, observed):
+    # Ordinary acceptance has not seen an answer. Reconciliation has, even
+    # though no project decision can be made during that observation.
+    if "recovered_answer" in receipt and receipt["recovered_answer"] != {
+            k: observed.get(k) for k in ("assistant_id", "reply_sha256")}:
+        raise BrowserSubmissionUncertain("recovered answer no longer matches the original observation")
+
+
 def _deliver(root, target, prompt, request, guard, observe_only, fence, predecessor, prior_turns):
     owner = _record(root / "review.owner")
     if owner is not None and not request["key"].startswith(f"review:{owner.get('run')}:"):
@@ -321,6 +333,8 @@ def _deliver(root, target, prompt, request, guard, observe_only, fence, predeces
             or _record(claim) != _claim(current)):
         raise BrowserSubmissionUncertain("original turn reservation changed")
     saved = dict(current, user_id=user_id, chat_url=url, accepted_at=utc_now())
+    if pending is not None:
+        saved["recovered_answer"] = _answer_identity(reply)
     _reserve(receipt, _accepted(saved, request))
     active.unlink()
     sync_directory(root)
@@ -337,6 +351,7 @@ def verify_handoff(root: Path, *, key, route, destination, prompt_sha256, acknow
         raise BrowserSubmissionUncertain("missing handoff history")
     expected = dict(saved["request"], key=key, route=route, prompt_sha256=prompt_sha256)
     _accepted(saved, expected)
+    _check_recovery(saved, proof)
     check_destination(destination, saved["chat_url"])
     if (not valid_turn_id(proof.get("assistant_id")) or proof["assistant_id"] == saved["user_id"]
             or proof.get("receipt_sha256") != request_fingerprint(saved)
@@ -366,13 +381,15 @@ def receive(root: Path, target, prompt: str, *, key: str, destination: str, rout
     if reply is not None:
         if reply.user_id != record["user_id"]:
             raise BrowserSubmissionUncertain("response follows a different user turn")
-        identity = dict(receipt_sha256=request_fingerprint(record), assistant_id=reply.assistant_id,
-                        reply_sha256=hashlib.sha256(reply.text.encode()).hexdigest())
+        identity = dict(receipt_sha256=request_fingerprint(record), **_answer_identity(reply))
+        _check_recovery(record, identity)
         turn = (reply.user_id, reply.assistant_id, record["request"]["prompt_sha256"], identity["reply_sha256"])
         if prior_turns and not review_tail(target, [*prior_turns, turn]):
             raise BrowserSubmissionUncertain("the reviewed Chat history is no longer current")
         path = _receipt(root, key).with_suffix(".reply")
         previous = _record(path)
+        if previous is not None and any(previous.get(k) != v for k, v in identity.items()):
+            raise BrowserSubmissionUncertain("observed reply changed before interpretation")
         if bind is not None:
             identity["decision_sha256"] = request_fingerprint(bind(reply.text))
             # Keep existing proofs readable after a restart. Do not backfill a
@@ -640,6 +657,7 @@ class Review:
             return self._timeout(receipt, index, spent + size)
         event = dict(parent=parent, index=index, decision=decision, prompt_bytes=size,
                      receipt_sha256=request_fingerprint(receipt),
+                     assistant_id=reply.assistant_id,
                      reply_sha256=hashlib.sha256(reply.text.encode()).hexdigest(),
                      reply_bytes=len(reply.text.encode()), observed_at=observed,
                      accepted_at=receipt["accepted_at"])
@@ -653,7 +671,7 @@ class Review:
         run = identity["run"]
         limit = _record(root / (run + ".limit"))
         history, spent, parent = [], 0, identity["contract"]
-        tail, previous = [], None
+        tail, previous, seen = [], None, set()
         for index in range(1, self.turns + 1):
             event = _record(root / f"{run}.{index}.decision")
             if event is None:
@@ -676,6 +694,9 @@ class Review:
             key = f"review:{run}:{index}"
             previous, turn = self._check_event(root, key, event, parent, index, spent, prompt, previous, earliest,
                                                measure=samples is not None)
+            if seen.intersection(turn[:2]):
+                raise BrowserSubmissionUncertain("repeated message identity in review history")
+            seen.update(turn[:2])
             earliest = parse_utc(event["observed_at"]).timestamp()
             if samples is not None:
                 samples.append((event["reply_bytes"], earliest-parse_utc(event["accepted_at"]).timestamp()))
@@ -711,6 +732,7 @@ class Review:
                 or request_fingerprint(receipt) != event.get("receipt_sha256")
                 or proof.get("decision_sha256") != request_fingerprint(event.get("decision"))
                 or not valid_turn_id(proof.get("assistant_id"))
+                or event.get("assistant_id", proof["assistant_id"]) != proof["assistant_id"]
                 or proof["assistant_id"] == receipt.get("user_id")
                 or proof.get("receipt_sha256") != event["receipt_sha256"]
                 or proof.get("reply_sha256") != event.get("reply_sha256")):
@@ -718,6 +740,7 @@ class Review:
         raw = prompt.encode()
         expected = dict(receipt["request"], prompt_bytes=len(raw), prompt_sha256=hashlib.sha256(raw).hexdigest())
         _accepted(receipt, expected)
+        _check_recovery(receipt, proof)
         dispatch = receipt["dispatch"]
         if previous and any(dispatch.get(k) != v for k, v in previous.items()):
             raise BrowserSubmissionUncertain("successive review turns are unrelated")
