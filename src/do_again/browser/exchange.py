@@ -1,6 +1,7 @@
 """One project-authorized Chat turn, with durable reservation and read-only recovery."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import os
@@ -285,12 +286,27 @@ def _deliver(root, target, prompt, request, guard, observe_only, fence, predeces
             _reserve(active, reservation)
             _reserve(claim, _claim(reservation))
 
-        def authorized():
-            _admit(guard)
+        def intact():
+            if prior_turns and not review_tail(target, prior_turns):
+                return False
             saved = _record(active)
             return bool(saved and saved.get("request") == request and saved.get("dispatch") == proof
                         and _record(receipt) is None and _record(claim) == _claim(saved)
-                        and (not prior_turns or review_tail(target, prior_turns)))
+                        and _record(receipt.with_suffix(".reply")) is None
+                        and _record(root / "review.owner") == owner)
+
+        def authorized():
+            _admit(guard)
+            return intact()
+
+        @contextmanager
+        def admitted():
+            # Native admission can block after the last project check. Recheck the
+            # thread and local reservation without re-entering the locked broker.
+            with fence(request, proof) as window:
+                if not intact():
+                    raise BrowserError("review or reservation changed during admission")
+                yield window
 
         if fence is not None and hasattr(fence, "check_capacity"):
             fence.check_capacity()
@@ -298,7 +314,7 @@ def _deliver(root, target, prompt, request, guard, observe_only, fence, predeces
                                       required_route=request["route"], wait_for_response=False,
                                       verify_reservation=True, before_dispatch=reserve, before_press=authorized,
                                       evidence=proof, predecessor=predecessor,
-                                      dispatch_fence=(lambda: fence(request, proof)) if fence else None)
+                                      dispatch_fence=admitted if fence is not None else None)
         user_id, url = result.get("user_id"), result.get("chat_url")
     current = _record(active)
     if (not current or current.get("request") != request or current.get("dispatch") != proof
@@ -412,8 +428,8 @@ class Review:
             raise BrowserError("invalid project review contract")
         return dict(run=request_fingerprint(self.key), contract=request_fingerprint(vars(self)))
 
-    def verify_completed(self, root: Path, *, render, validate=None) -> dict:
-        """Check a completed review against a deterministic prompt projection, without a browser or writes."""
+    def verify_completed(self, root: Path, *, render, validate=None, usage_only=False) -> dict:
+        """Recheck the journal without a browser or writes. Usage excludes reply text and project decisions."""
         identity = self._identity()
         _private_root(root, observe_only=True)
         header = _record(root / (identity["run"] + ".review"))
@@ -421,7 +437,14 @@ class Review:
                 or any(_record(root / name) is not None for name in (
                     "review.owner", "pending.json", identity["run"] + ".unresolved"))):
             raise BrowserSubmissionUncertain("review is missing or unresolved")
-        return self._history(root, identity, render, completed=True, validate=validate)
+        samples = [] if usage_only else None
+        result = self._history(root, identity, render, header, completed=True, validate=validate, samples=samples)
+        if not usage_only:
+            return result
+        # Whole-second receipt clocks measure observation delay, including polling and sleep.
+        return dict(state=result["state"], turns=result["turns"], prompt_bytes=result["prompt_bytes"],
+                    checkpoint_sha256=result["checkpoint_sha256"], reply_bytes=sum(n for n, _ in samples),
+                    accepted_to_observed_seconds=sum(s for _, s in samples))
 
     def advance(self, root: Path, target, *, guard: Callable[[], bool], render, interpret, fence=None) -> dict:
         """One observation or submission per call. Only the project can interpret a decision."""
@@ -464,12 +487,16 @@ class Review:
 
     def _check_unsent(self, root, run, index):
         if _record(root / "pending.json") is not None:
-            raise BrowserSubmissionUncertain("preserve the pending turn at the review limit")
+            raise BrowserSubmissionUncertain("preserve the pending turn before closing this review")
+        self._check_remaining(root, run, index)
+
+    def _check_remaining(self, root, run, index):
+        """A serial review cannot have later evidence beyond a gap or a terminal decision."""
         for step in range(index, self.turns + 1):
             path = _receipt(root, f"review:{run}:{step}")
             if any(_record(record) is not None for record in (
                     path, path.with_suffix(".claim"), path.with_suffix(".reply"), root / f"{run}.{step}.decision")):
-                raise BrowserSubmissionUncertain("reconcile the remaining turn before closing this review")
+                raise BrowserSubmissionUncertain("reconcile the unexpected later review turn")
 
     def _waiting(self, source, index, spent):
         elapsed = time.time() - parse_utc(source["reserved_at"]).timestamp()
@@ -483,9 +510,11 @@ class Review:
         owner = root / "review.owner"
         header = root / (run + ".review")
 
+        earliest = 0
+
         def current():
-            return (time.time() < self.deadline and guard() is True
-                    and request_fingerprint(vars(self)) == contract and time.time() < self.deadline)
+            return (earliest <= time.time() < self.deadline and guard() is True
+                    and request_fingerprint(vars(self)) == contract and earliest <= time.time() < self.deadline)
 
         initial = pressure = None
         if _record(header) is None:
@@ -505,10 +534,10 @@ class Review:
         registered = _record(header)
         if registered.get("contract") != contract:
             raise BrowserSubmissionUncertain("changed review cannot reset a previous allowance")
-        prior = self._history(root, identity, render)
+        prior = self._history(root, identity, render, registered)
         if isinstance(prior, dict):
             return prior
-        history, spent, parent, tail, previous = prior
+        history, spent, parent, tail, previous, earliest = prior
         index = len(history) + 1
         key = f"review:{run}:{index}"
         path = root / f"{run}.{index}.decision"
@@ -590,10 +619,11 @@ class Review:
                      accepted_at=receipt["accepted_at"])
         _admit(owner_current)
         _reserve(path, event)
-        self._check_event(root, key, event, parent, index, spent, prompt, previous)
-        return self._result(event, spent + size)
+        self._check_event(root, key, event, parent, index, spent, prompt, previous, earliest)
+        return self._result(root, run, event, spent + size)
 
-    def _history(self, root, identity, render, *, completed=False, validate=None):
+    def _history(self, root, identity, render, header, *, completed=False, validate=None, samples=None):
+        earliest = parse_utc(header.get("started")).timestamp()
         run = identity["run"]
         limit = _record(root / (run + ".limit"))
         history, spent, parent = [], 0, identity["contract"]
@@ -611,12 +641,17 @@ class Review:
                     return limit
                 if completed:
                     raise BrowserSubmissionUncertain("review has no terminal decision")
-                return history, spent, parent, tail, previous
+                # The current slot may still own a claim or be awaiting readback.
+                self._check_remaining(root, run, index + 1)
+                return history, spent, parent, tail, previous, earliest
             prompt = render(tuple(history))
             if not isinstance(prompt, str):
                 raise BrowserSubmissionUncertain("missing approved prompt projection")
             key = f"review:{run}:{index}"
-            previous, turn = self._check_event(root, key, event, parent, index, spent, prompt, previous)
+            previous, turn = self._check_event(root, key, event, parent, index, spent, prompt, previous, earliest)
+            earliest = parse_utc(event["observed_at"]).timestamp()
+            if samples is not None:
+                samples.append((event["reply_bytes"], earliest-parse_utc(event["accepted_at"]).timestamp()))
             if validate is not None and validate(event["decision"], tuple(history)) is not True:
                 raise BrowserSubmissionUncertain("project policy rejected the saved decision")
             tail.append(turn)
@@ -624,11 +659,11 @@ class Review:
             if event["decision"]["action"] != "continue" or index == self.turns:
                 if limit is not None:
                     raise BrowserSubmissionUncertain("review has conflicting endings")
-                return self._result(event, spent)
+                return self._result(root, run, event, spent)
             history.append(event["decision"])
             parent = request_fingerprint(event)
 
-    def _check_event(self, root, key, event, parent, index, spent, prompt, previous):
+    def _check_event(self, root, key, event, parent, index, spent, prompt, previous, earliest):
         receipt = _accepted_receipt(_receipt(root, key))
         proof = _record(_receipt(root, key).with_suffix(".reply"))
         if (event.get("parent") != parent or type(event.get("index")) is not int or event["index"] != index
@@ -638,8 +673,9 @@ class Review:
                 or receipt["request"]["key"] != key or receipt["request"]["route"] != self.route
                 or receipt["request"]["destination"] != self.destination
                 or event.get("accepted_at") != receipt.get("accepted_at")
-                or not parse_utc(receipt["reserved_at"]) <= parse_utc(receipt["accepted_at"])
-                <= parse_utc(event.get("observed_at"))
+                or not earliest <= parse_utc(receipt["reserved_at"]).timestamp()
+                <= parse_utc(receipt["accepted_at"]).timestamp()
+                <= parse_utc(event.get("observed_at")).timestamp() < self.deadline
                 or type(event.get("reply_bytes")) is not int or not 0 < event["reply_bytes"] <= 65536
                 or spent + event["prompt_bytes"] > self.total_bytes
                 or request_fingerprint(receipt) != event.get("receipt_sha256")
@@ -659,9 +695,11 @@ class Review:
         return dict(prior_user_turns=dispatch["prior_user_turns"] + 1, prior_user_id=turn[0],
                     prior_assistant_turns=dispatch["prior_assistant_turns"] + 1, prior_assistant_id=turn[1]), turn
 
-    def _result(self, event, spent):
+    def _result(self, root, run, event, spent):
         index, action = event["index"], event["decision"]["action"]
         parent = request_fingerprint(event)
         state = ("turn_limit" if index == self.turns else "ready") if action == "continue" else action
+        if state != "ready":
+            self._check_unsent(root, run, index + 1)
         return dict(state=state, turns=index, prompt_bytes=spent, decision=event["decision"],
                     checkpoint_sha256=parent)

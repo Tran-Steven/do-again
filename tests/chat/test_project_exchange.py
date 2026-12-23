@@ -233,6 +233,38 @@ class ProjectExchangeTests(unittest.TestCase):
             render=self.render,
             interpret=lambda answer, prior: dict(action=action, seen=len(prior)+1), **options)
 
+    def test_clock_before_the_last_observation_cannot_reserve_a_followup(self):
+        review = self.review()
+        self.assertEqual(self.step(review)["state"], "submitted")
+        self.assertEqual(self.step(review)["state"], "ready")
+        with patch.object(exchange.time, "time", return_value=time.time()-3600):
+            with self.assertRaises(BrowserError):
+                self.step(review)
+        self.ui.enter.assert_called_once()
+        self.assertFalse((self.root / "pending.json").exists())
+
+    def test_stopped_review_can_report_observed_usage_without_releasing_its_reply(self):
+        review = self.review()
+        self.step(review)
+        final = self.step(review, action="stop")
+        with patch.object(runtime, "_answer_state", side_effect=AssertionError):
+            usage = review.verify_completed(self.root, render=self.render, usage_only=True)
+        seconds = usage.pop("accepted_to_observed_seconds")
+        self.assertGreaterEqual(seconds, 0)
+        self.assertEqual(usage, dict(turns=1, prompt_bytes=len(self.render(()).encode()), state="stop",
+                                     reply_bytes=len(self.response["latest"].encode()),
+                                     checkpoint_sha256=final["checkpoint_sha256"]))
+        # Recompute the file checksum as a faulty exporter might. A timestamp
+        # outside the review window must invalidate even a matching receipt.
+        path = next(self.root.glob("*.decision"))
+        record = exchange._record(path)
+        record["observed_at"] = "2099-01-01T00:00:00+00:00"
+        path.unlink()
+        exchange._reserve(path, record)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=self.render, usage_only=True)
+        self.ui.enter.assert_called_once()
+
     def test_turn_budget_and_full_reply_proof_survive_restart(self):
         review = self.review()
         self.assertEqual(self.step(review)["state"], "submitted")
@@ -313,6 +345,47 @@ class ProjectExchangeTests(unittest.TestCase):
             self.step(review)
         self.ui.enter.assert_called_once()
         self.assertTrue((self.root / "pending.json").is_file())
+
+    def test_same_id_edit_during_native_reservation_blocks_the_followup_gesture(self):
+        review = self.review()
+        window = Mock(return_value=True)
+
+        @contextmanager
+        def fence(request, proof):
+            if self.ui.messages:
+                self.ui.answers.return_value = self.response | dict(latest="edited during admission")
+            admitted = self.guard.call_count
+            try:
+                yield window
+            finally:
+                self.assertEqual(self.guard.call_count, admitted, "re-entered broker")
+
+        self.ui.enter.side_effect = lambda target, *, permit: self.ui.send(target)
+        self.assertEqual(self.step(review, fence=fence)["state"], "submitted")
+        self.ui.enter.assert_called_once_with(self.ui.target, permit=window)
+        self.assertEqual(self.step(review)["state"], "ready")
+        with self.assertRaises(BrowserError):
+            self.step(review, fence=fence)
+        self.ui.enter.assert_called_once()
+        self.assertTrue((self.root / "pending.json").is_file())
+        self.assertEqual(len(list(self.root.glob("*.decision"))), 1)
+        self.assertEqual(self.step(replace(review))["state"], "waiting")
+        self.ui.enter.assert_called_once()
+
+    def test_lost_claim_during_native_reservation_cannot_press_or_retry(self):
+        @contextmanager
+        def fence(request, proof):
+            next(self.root.glob("*.claim")).unlink()
+            yield lambda: True
+
+        self.ui.enter.side_effect = lambda target, *, permit: self.ui.send(target)
+        with self.assertRaises(BrowserError):
+            self.deliver(fence=fence)
+        self.ui.enter.assert_not_called()
+        self.assertTrue((self.root / "pending.json").is_file())
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver()
+        self.ui.enter.assert_not_called()
 
     def test_resume_after_lost_second_acceptance_rechecks_the_first_answer_before_interpreting(self):
         review = self.review()
@@ -469,6 +542,37 @@ class ProjectExchangeTests(unittest.TestCase):
         self.assertEqual(last["state"], "stop")
         self.assertEqual(self.step(review), last)
         self.assertEqual(review.verify_completed(self.root, render=self.render), last)
+        self.ui.enter.assert_called_once()
+
+    def test_early_proposal_cannot_hide_a_later_turn_during_recovery(self):
+        review = self.review(turns=5)
+        self.step(review)
+        self.assertEqual(self.step(review, "propose")["state"], "propose")
+        run = review._identity()["run"]
+        first = exchange._receipt(self.root, f"review:{run}:1")
+        later = exchange._receipt(self.root, f"review:{run}:4")
+        for src, dest in [(first, later), (first.with_suffix(".claim"), later.with_suffix(".claim")),
+                          (first.with_suffix(".reply"), later.with_suffix(".reply")),
+                          (self.root / f"{run}.1.decision", self.root / f"{run}.4.decision")]:
+            exchange._reserve(dest, exchange._record(src))
+            with self.subTest(file=dest.suffix), self.assertRaises(BrowserSubmissionUncertain):
+                review.verify_completed(self.root, render=self.render)
+            with self.subTest(resume=dest.suffix), self.assertRaises(BrowserSubmissionUncertain):
+                self.step(replace(review))
+            self.assertEqual(src.read_bytes(), dest.read_bytes())
+            dest.unlink()
+        self.ui.enter.assert_called_once()
+
+    def test_missing_middle_turn_with_a_later_reservation_cannot_dispatch(self):
+        review = self.review(turns=5)
+        self.step(review)
+        self.assertEqual(self.step(review)["state"], "ready")
+        run = review._identity()["run"]
+        later = exchange._receipt(self.root, f"review:{run}:3").with_suffix(".claim")
+        exchange._reserve(later, {"reservation_sha256": "1"*64})
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.step(replace(review))
+        self.assertTrue((self.root / "review.owner").exists() and later.exists())
         self.ui.enter.assert_called_once()
 
     def test_clean_partial_byte_limit_is_a_verifiable_stop_without_a_new_decision(self):
