@@ -390,13 +390,16 @@ def receive(root: Path, target, prompt: str, *, key: str, destination: str, rout
         previous = _record(path)
         if previous is not None and any(previous.get(k) != v for k, v in identity.items()):
             raise BrowserSubmissionUncertain("observed reply changed before interpretation")
+        # Stable observation and project interpretation can both outlive consent.
         if bind is not None:
+            _admit(guard)
             identity["decision_sha256"] = request_fingerprint(bind(reply.text))
             # Keep existing proofs readable after a restart. Do not backfill a
             # measurement into an already published record.
             if previous is None or "reply_bytes" in previous:
                 identity["reply_bytes"] = len(reply.text.encode())
         if previous is None:
+            _admit(guard)
             try:
                 _reserve(path, identity)
             except FileExistsError:

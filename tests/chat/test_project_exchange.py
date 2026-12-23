@@ -364,6 +364,35 @@ class ProjectExchangeTests(unittest.TestCase):
             exchange.verify_handoff(self.root, **identity, acknowledgment="check case B")
         self.ui.enter.assert_called_once()
 
+    def test_revoked_during_stability_check_cannot_interpret_or_publish_proof(self):
+        review = self.review()
+        self.step(review)
+        interpret = Mock(return_value=dict(action="propose"))
+        def cancel(_):
+            self.guard.return_value = False
+        with patch.object(exchange.time, "sleep", side_effect=cancel), self.assertRaises(BrowserError):
+            review.advance(self.root, self.ui.target, guard=self.guard, render=self.render, interpret=interpret)
+        interpret.assert_not_called()
+        self.assertFalse(list(self.root.glob("*.reply")))
+        self.assertFalse(list(self.root.glob("*.decision")))
+        self.guard.return_value = True
+        self.assertEqual(self.step(replace(review), "stop")["state"], "stop")
+        self.ui.enter.assert_called_once()
+
+    def test_revoked_by_interpreter_preserves_receipt_without_publishing_reply(self):
+        review = self.review()
+        self.step(review)
+        def cancel(answer, history):
+            self.guard.return_value = False
+            return dict(action="propose")
+        with self.assertRaises(BrowserError):
+            review.advance(self.root, self.ui.target, guard=self.guard, render=self.render, interpret=cancel)
+        self.assertFalse(list(self.root.glob("*.reply")))
+        self.assertFalse(list(self.root.glob("*.decision")))
+        self.guard.return_value = True
+        self.assertEqual(self.step(replace(review), "stop")["state"], "stop")
+        self.ui.enter.assert_called_once()
+
     def test_crossing_the_limit_during_readback_cannot_release_a_decision(self):
         review = self.review(response_seconds=45)
         self.step(review)
