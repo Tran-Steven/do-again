@@ -48,6 +48,12 @@ A byte, context, delivery or time limit between turns records a verifiable stop 
 
 Check the whole authorized turn range on recovery. A later claim, acceptance, reply or decision after a gap blocks a new gesture. The same conflict after an early proposal or stop blocks its use, including offline verification. Preserve the records and reconcile the original thread. A pending turn at the current position can still be observed. [Recovery tests](../tests/chat/test_project_exchange.py) exercise these cases with a synthetic browser.
 
+### Disconnected review questions on December 23
+
+Use the existing temporary receipt surface only. For one reservation compare a busy first poll with a complete first poll just before, exactly at and just after the response allowance. Vary a lost acceptance, a restart and crossing the limit between the two observations of a stable answer. The wait clock already runs from the reservation. Reopening must never give a late first observation more authority than a busy one. Distinguish this interval from the independent review deadline and from acceptance to observation lag. A late or uncertain answer should preserve the claim and prevent another gesture. Check the completed journal independently too.
+
+For a stopped review, compare the recorded UTF-8 byte count with an otherwise identical decision re-exported with a different count and a valid local checksum. Preserve legacy decision recovery if an old proof cannot corroborate usage. Do not present an unsupported amount as verified. No real account, installed state, browser session, service or external action participates.
+
 ### Browser ownership and setup
 
 Use [`dedicated_browser`](../src/do_again/browser/runtime.py) for a controller with its own profile, state directory, binary and port. It can inspect an existing instance without opening a page. Only explicit setup can launch one. Process name or PID alone cannot prove ownership. A missing, interrupted or replaced owner blocks automatic takeover. Browser status reports this separately from a clean shutdown.
