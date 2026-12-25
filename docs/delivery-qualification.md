@@ -2,6 +2,10 @@
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
+## Prospective research comparison · December 25, 2026 UTC
+
+The [disconnected portfolio readout](portfolio-readout.md) freezes one first-review choice with real future outcomes withheld. It receives only 46 coded fictional opportunities per phase. Five synthetic checks and a cross-project check of both slot maps passed. No live answers or advantage over the fixed strategy have been observed. The installed fixture and the separate permissions below are unchanged.
+
 ## Next installed decision
 
 December 23, 2026 UTC, following `3074979`. [Draft #134](https://github.com/Tran-Steven/do-again/pull/134) preserves the cancellation fix. A read-only check using the existing fixture interpreter and Git matched the retained checksum list, parent identity, disabled production setting, maintenance startup and single-gesture setting. This does not read the protected live ledger or establish that the endpoint is safe to replace. No live permission, invocation of the broker, installation or real message. Earlier grants are spent.
