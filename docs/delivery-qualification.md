@@ -2,6 +2,10 @@
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
+## Adverse evidence after the decision
+
+[The retrospective comparison](portfolio-failures.md) found one new material failure inside a double miss. Both stopping policies left 29 later material flags outside their hypothetical priority review, despite missing no qualifying signal. Use the sealed adverse list alongside the original decision. No advantage for automation, new authority or installed change.
+
 ## Offline research result · December 25, 2026 UTC
 
 The [completed readout](portfolio-result.md) reproduced an abstention from 46 coded cases before confirmation. The 46 later cases gave no qualifying signal. Stopping tied that choice. Both local reference gains coexisted with failed controls. Keep adverse findings visible even when no candidate earns priority. The [original decision rule](portfolio-readout.md) and installed hold below remain separate. No live service action or new authority.

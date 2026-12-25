@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from portfolio_outcome import compare
+from portfolio_outcome import compare, counterevidence
 from portfolio_readout import SCHEDULE, START, readout, sha
 
 
@@ -67,6 +67,43 @@ class Outcome(unittest.TestCase):
             panels[altered][0]["rows"][1]["harm"] = "material"
             with self.assertRaises(ValueError):
                 evaluate(*panels)
+
+
+    def test_stop_does_not_erase_common_failures_or_turn_unknowns_into_clear(self):
+        early, late = panel("screen"), panel("confirmation", (26, 24), (25,))
+        data, pin, _ = late
+        rows = data["rows"]
+        for i in (0, 1, 19, 22, 26):
+            rows[i]["harm"] = "material"
+        late_pin = sha(readout(data, "confirmation", pin))
+        pins = dict(screen_blank=early[1], confirmation_blank=pin, first_pin=early[2], later_pin=late_pin)
+        result = counterevidence(early[0], data, **pins)
+        self.assertEqual(result["original"], sha(evaluate(early, (data, pin, late_pin))))
+        missed = result["outside_selected_review"]
+        self.assertEqual(missed["hold"], missed["responsive"])
+        self.assertEqual(missed["hold"]["material"], [155, 156, 174, 177, 181])
+        self.assertEqual(missed["fixed"]["met_with_material"], [174, 177])
+        self.assertEqual(missed["both"]["material"], [])
+        self.assertEqual(result["confirmation"]["time"]["persistent_material"], [[155, 156]])
+        finding = result["confirmation"]["quote"]
+        self.assertEqual(finding["new_material"], [[173, 174]])
+        self.assertEqual(finding["indeterminate_harm"], [[181, 180]])
+        self.assertIn(179, finding["failed_controls"])
+        self.assertEqual(finding["gains"], [[181, 180]])
+        self.assertFalse(finding["review_signal"])
+        rows[19]["harm"] = "clear"
+        with self.assertRaises(ValueError):
+            counterevidence(early[0], data, **pins)
+
+    def test_reversed_arm_order_and_shared_stop(self):
+        early, late = panel("screen"), panel("confirmation")
+        data, pin, _ = late
+        data["rows"][3]["harm"] = "material"
+        data["rows"][20]["harm"] = "material"
+        report = counterevidence(early[0], data, screen_blank=early[1], confirmation_blank=pin,
+                                 first_pin=early[2], later_pin=sha(readout(data, "confirmation", pin)))
+        self.assertEqual(report["confirmation"]["time"]["material_to_clear"], [[158, 157]])
+        self.assertEqual(report["confirmation"]["quote"]["new_material"], [[176, 175]])
 
 
 if __name__ == "__main__":
