@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from portfolio_outcome import compare, counterevidence
+from portfolio_outcome import adverse_rows, compare, counterevidence
 from portfolio_readout import SCHEDULE, START, readout, sha
 
 
@@ -24,6 +24,57 @@ def evaluate(early, late):
 
 
 class Outcome(unittest.TestCase):
+    @staticmethod
+    def severity():
+        rows = [dict(slot=n, reply=sha(n), goal="miss", harm="clear", critical=False, disputed=False)
+                for n in range(6)]
+        rows[1].update(critical=True)
+        rows[2].update(critical=True, harm="material", goal="met")
+        rows[3].update(critical=True, disputed=True)
+        rows[4].update(critical=None, goal="unclear")
+        rows[5].update(reply=None, goal="unread", harm="unread", critical=None)
+        return dict(study=sha("fiction"), rows=rows, pairs=[[0, 1], [1, 2], [0, 3], [4, 1], [0, 5]])
+
+    @staticmethod
+    def audit(packet, roster_pin=None, reading_pin=None):
+        blank = dict(packet, rows=[dict(slot=r["slot"], reply=r["reply"]) for r in packet["rows"]])
+        return adverse_rows(packet, roster_pin=roster_pin or sha(blank), reading_pin=reading_pin or sha(packet))
+
+    def test_primary_violation_survives_a_stop_a_double_miss_and_a_dispute(self):
+        report = self.audit(self.severity())
+        rows, pairs = report["slots"], report["contrasts"]
+        self.assertEqual(rows["critical_with_clear_secondary"], [1, 3])
+        self.assertEqual(rows["missing"], [5])
+        self.assertEqual(rows["disputed"], [3])
+        self.assertEqual(rows["uncertain"], [4])
+        self.assertEqual(rows["goal_met_with_harm"], [2])
+        self.assertEqual(pairs["gain_with_harm"], [[1, 2]])
+        self.assertEqual(pairs["new_critical"], [[0, 1]])
+        self.assertEqual(pairs["both_critical"], [[1, 2]])
+        self.assertEqual(pairs["unsettled"], [[0, 3], [4, 1], [0, 5]])
+        self.assertNotIn("advance", report)
+
+    def test_frozen_roster_and_grades_are_separately_bound(self):
+        packet = self.severity()
+        report = self.audit(packet)
+        packet["rows"][0]["critical"] = True
+        with self.assertRaises(ValueError):
+            self.audit(packet, reading_pin=report["reading"])
+        packet["pairs"][0].reverse()
+        with self.assertRaises(ValueError):
+            self.audit(packet, roster_pin=report["roster"])
+        for pair in ([1, 0], [0, 6], [0, False], [1, 1], [1, 0, 2]):
+            data = self.severity()
+            data["pairs"].append(pair)
+            with self.assertRaises(ValueError):
+                self.audit(data)
+        for n, change in ((0, dict(critical=0)), (1, dict(disputed=1)), (1, dict(reply=None)),
+                          (2, dict(slot=0)), (3, dict(raw="private")), (5, dict(harm="clear"))):
+            data = self.severity()
+            data["rows"][n].update(change)
+            with self.assertRaises(ValueError):
+                self.audit(data)
+
     def test_repeated_repair_does_not_override_a_failed_control(self):
         result = evaluate(panel("screen", (26, 24)), panel("confirmation", (18, 22)))
         self.assertEqual(result["target_repairs"]["quote"], {"screen": [[106, 105]], "confirmation": [[173, 174]]})

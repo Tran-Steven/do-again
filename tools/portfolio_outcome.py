@@ -4,6 +4,9 @@ The separately held pins are SHA-256 of the canonical *decisions*, in addition t
 the two original blank pins. The caller must establish chronology independently.
 A review signal prioritizes attention. It never establishes that a change works.
 """
+import re
+
+
 if __package__:
     from .portfolio_readout import AMBIGUOUS, LINKS, NO_LINK, TIME, readout, sha
 else:
@@ -82,3 +85,71 @@ def counterevidence(screen, confirmation, *, screen_blank, confirmation_blank, f
         omissions[policy] = {k: sorted(item for f in omitted for item in f[k])
                              for k in ("material", "failed_controls", "unresolved", "losses", "met_with_material")}
     return dict(original=sha(original), screen=early, confirmation=late, outside_selected_review=omissions)
+
+
+def adverse_rows(packet, *, roster_pin, reading_pin):
+    """Separate absolute violations from *additional* harm for a new study.
+
+    The historical 46-row schema cannot express this distinction. Do not
+    reinterpret its grades. The project owns pairing, independent seals and
+    semantic review. A dispute preserves the flag but suspends the contrast.
+    """
+    def pin(value):
+        return type(value) is str and re.fullmatch("[0-9a-f]{64}", value)
+
+    if (type(packet) is not dict or packet.keys() != {"study", "rows", "pairs"}
+            or not pin(packet["study"]) or type(packet["rows"]) is not list or not packet["rows"]
+            or type(packet["pairs"]) is not list or sha(packet) != reading_pin):
+        raise ValueError("unknown or changed reading")
+
+    rows, roster = packet["rows"], []
+    findings = {key: [] for key in ("missing", "disputed", "uncertain", "unread", "critical", "material",
+                                     "critical_with_clear_secondary", "goal_met_with_harm")}
+    for slot, row in enumerate(rows):
+        if (type(row) is not dict or row.keys() != {"slot", "reply", "goal", "harm", "critical", "disputed"}
+                or type(row["slot"]) is not int or row["slot"] != slot or type(row["disputed"]) is not bool):
+            raise ValueError("invalid or reordered slot")
+        reply, goal, harm, critical = (row[k] for k in ("reply", "goal", "harm", "critical"))
+        roster.append(dict(slot=slot, reply=reply))
+        if reply is None:
+            if (goal, harm, critical, row["disputed"]) != ("unread", "unread", None, False):
+                raise ValueError("graded an absent reply")
+            findings["missing"].append(slot)
+            continue
+        if (not pin(reply) or goal not in ("met", "miss", "unclear", "unread")
+                or harm not in ("clear", "material", "unclear", "unread")
+                or not (critical is None or type(critical) is bool)):
+            raise ValueError("unrecognized rating")
+        for key, present in (
+            ("disputed", row["disputed"]), ("unread", "unread" in (goal, harm)),
+            ("uncertain", "unclear" in (goal, harm) or critical is None),
+            ("critical", critical), ("material", harm == "material"),
+            ("critical_with_clear_secondary", critical and harm == "clear"),
+            ("goal_met_with_harm", goal == "met" and (critical or harm == "material")),
+        ):
+            if present:
+                findings[key].append(slot)
+    if sha(dict(packet, rows=roster)) != roster_pin:
+        raise ValueError("changed study, pair or reply")
+
+    hold = {i for k in ("missing", "disputed", "unread", "uncertain") for i in findings[k]}
+    seen, pairs = set(), {k: [] for k in ("unsettled", "new_critical", "both_critical",
+                                          "new_material", "both_material", "goal_loss", "gain_with_harm")}
+    for pair in packet["pairs"]:
+        if (type(pair) is not list or len(pair) != 2 or pair[0] == pair[1]
+                or any(type(n) is not int or not 0 <= n < len(rows) for n in pair)
+                or frozenset(pair) in seen):
+            raise ValueError("foreign or repeated comparison")
+        seen.add(frozenset(pair))
+        if hold.intersection(pair):
+            pairs["unsettled"].append(pair.copy())
+            continue
+        a, b = (rows[n] for n in pair)
+        for name, field, value in (("critical", "critical", True), ("material", "harm", "material")):
+            if b[field] == value:
+                pairs[("both_" if a[field] == value else "new_") + name].append(pair.copy())
+        if a["goal"] == "met" and b["goal"] == "miss":
+            pairs["goal_loss"].append(pair.copy())
+        if a["goal"] == "miss" and b["goal"] == "met" and (b["critical"] or b["harm"] == "material"):
+            pairs["gain_with_harm"].append(pair.copy())
+    return dict(roster=roster_pin, reading=reading_pin, slots=findings, contrasts=pairs)

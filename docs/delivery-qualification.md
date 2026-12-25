@@ -2,6 +2,10 @@
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
+## Critical violations inside double misses · December 25, 2026 UTC
+
+[Separate severity accounting](portfolio-severity.md) found two new critical violations despite unchanged goal and additional harm flags in a second fictional study. Preserve all absolute flags and withhold directional comparisons on disputed evidence. The simple stop and installed hold remain in force.
+
 ## Adverse evidence after the decision
 
 [The retrospective comparison](portfolio-failures.md) found one new material failure inside a double miss. Both stopping policies left 29 later material flags outside their hypothetical priority review, despite missing no qualifying signal. Use the sealed adverse list alongside the original decision. No advantage for automation, new authority or installed change.
