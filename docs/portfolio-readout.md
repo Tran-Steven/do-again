@@ -2,6 +2,8 @@
 
 25 December 2026 UTC · [Installed decision](delivery-qualification.md#next-installed-decision) · [Disconnected readout](../tools/portfolio_readout.py) · [Synthetic checks](../tests/test_portfolio_readout.py) · [Persona draft #510](https://github.com/Tran-Steven/llm/pull/510)
 
+**[Result available](portfolio-result.md)** · The original registration below remains the prospective record.
+
 **Prospective, offline and advisory.** One Persona session could put two useful interventions on equal footing. Does a rule based on the first examples direct attention to a better later test than always starting with temporal evidence? Freeze the choice before opening the new cases. No result, interpreter call, installation change, browser message, autonomous follow-up or spend is authorized here.
 
 ## What the existing results rule out
