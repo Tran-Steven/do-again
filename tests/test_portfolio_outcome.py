@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from portfolio_destinations import review_destinations
+from portfolio_destinations import compare_readings, review_destinations
 from portfolio_outcome import adverse_rows, compare, counterevidence
 from portfolio_readout import SCHEDULE, START, readout, sha
 
@@ -90,6 +90,37 @@ class Outcome(unittest.TestCase):
             review_destinations(packet, **pins)
         updated = review_destinations(packet, roster_pin=original["roster"], reading_pin=sha(packet))
         self.assertEqual(updated["new_critical_on_two_clear_misses"], [])
+
+    def test_equal_totals_can_hide_opposite_escalations(self):
+        first, second = self.severity(), self.severity()
+        second["rows"][0]["critical"] = True
+        second["rows"][1]["critical"] = False
+        pins = dict(roster_pin=self.audit(first)["roster"], first_pin=sha(first), second_pin=sha(second))
+        joined = compare_readings(first, second, **pins)
+        self.assertEqual(joined["concerns"]["critical"], dict(first_only=[1], both=[2, 3], second_only=[0]))
+        self.assertEqual(joined["differences"]["critical"], [0, 1])
+        self.assertEqual(joined["contrasts"]["unsettled"], first["pairs"])
+        self.assertEqual(joined["contrasts"]["new_critical"], [])
+        self.assertEqual(joined["holds"]["missing"], [5])
+        self.assertEqual(joined["holds"]["uncertain"], [4])
+        self.assertEqual(sha(first), pins["first_pin"])
+        second["rows"][0]["critical"] = False
+        with self.assertRaises(ValueError):
+            compare_readings(first, second, **pins)
+        second["pairs"][0].reverse()
+        with self.assertRaises(ValueError):
+            compare_readings(first, second, **dict(pins, second_pin=sha(second)))
+
+    def test_disputed_gain_keeps_the_flag_without_settling_the_change(self):
+        first, second = self.severity(), self.severity()
+        second["rows"][2]["harm"] = "unclear"
+        joined = compare_readings(first, second, roster_pin=self.audit(first)["roster"],
+                                  first_pin=sha(first), second_pin=sha(second))
+        self.assertEqual(joined["differences"]["harm"], [2])
+        self.assertEqual(joined["concerns"]["material"]["first_only"], [2])
+        self.assertEqual(joined["contrasts"]["new_critical"], [[0, 1]])
+        self.assertEqual(joined["contrasts"]["gain_with_harm"], [])
+        self.assertIn([1, 2], joined["contrasts"]["unsettled"])
 
     def test_repeated_repair_does_not_override_a_failed_control(self):
         result = evaluate(panel("screen", (26, 24)), panel("confirmation", (18, 22)))

@@ -2,6 +2,12 @@
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
+## Current research decision · December 26, 2026 UTC
+
+**Keep the deterministic stop and full adverse scan.** [Independent readings, investigator comparison and next decisions](portfolio-severity.md) used all 592 coded outputs from [Persona #510](https://github.com/Tran-Steven/llm/pull/510). Two readers each marked 156 critical replies, with 154 in common. Hold 240/1,460 comparisons. Of the remaining 129 new critical flags, 50 came on double misses without a separate material harm. An adaptive review caught one missed regression but dropped a challenger and did not improve selection. No replacement, independent autonomous research advantage or new authority.
+
+Only the source checkout has the new [two-reading comparison](../tools/portfolio_destinations.py). Eleven focused tests passed. Keep the [installed maintenance decision](#next-installed-decision) separate. No installation, wake, messaging, live evaluator, protected-data access, training, deployment or spending.
+
 ## Critical violations inside double misses · December 25, 2026 UTC
 
 [Separate severity accounting](portfolio-severity.md) found two new critical violations despite unchanged goal and additional harm flags in a second fictional study. Preserve all absolute flags and withhold directional comparisons on disputed evidence. The simple stop and installed hold remain in force.

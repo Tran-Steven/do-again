@@ -1,5 +1,78 @@
 # When both replies fail, did the second get worse?
 
+## December 26 · Two readings and a decision under a fixed budget
+
+**Keep the simple stop.** No new foundation qualifies. Do Again usefully found masked regressions in already coded evidence. Neither a score nor an adaptive reviewer earned authority to select a model, personality or learning method. The [Persona review](https://github.com/Tran-Steven/llm/pull/510) owns the source interpretation, chronology and the single conditional comparison. No new inference, installed change, unattended work or spending.
+
+### What the second reading changed
+
+[Compare the two coded readings](../tools/portfolio_destinations.py) only after each passes the original roster, reply, direction and reading checks. Join by the sealed slot, retain each side's flags, and hold every incident direction for missing, unread, uncertain, repeat-disputed or conflicting goal, critical or secondary-harm evidence. Unknowns never become negatives. The second Codex context had the reversed anonymous materials and no first grades or conclusions. Shared model and rubric limit independence. The owner preserves both judgments, all view and prediction locks and any finer disagreements outside this repository.
+
+| Same 592 fictional outputs and 1,460 overlapping directions | First with repeat holds | Second with repeat holds | Both, withholding conflicts |
+| --- | ---: | ---: | ---: |
+| Absolute critical slots | 156 | 156 | 154 shared, 158 union |
+| Absolute material secondary slots | 23 | 15 | 13 shared, 25 union |
+| Held directions | 69 | 177 | 240 |
+| New / shared critical directions | 146 / 260 | 137 / 238 | 129 / 223 |
+| New material secondary / lost goals | 44 / 200 | 19 / 178 | 14 / 173 |
+| Gains with harm | 4 | 0 | 0 settled |
+
+There were 28 goal, 13 harm and 10 critical differences across 45 slots. With uncertainty and repeats, 62 slots hold 240 directions. Preserve the original 61 held before repeat checks below. The four gains with harm all end at **575**. A possible new obligation to check receipt became unclear on the second reading. An unresolved flag is still a review lead. Of 129 settled new critical directions, **50** involved two goal misses with clear secondary grades, reaching **38** different destinations. At 10 → 406 an omission became an assignment to an unrelated person. Just counting successful replies or new *additional* harms would miss that change. The [targeted checks](../tests/test_portfolio_outcome.py) include equal totals hiding opposing errors, changed order, tampering and an unresolved harmful gain.
+
+### Would a different investigator help?
+
+A researcher fixed this retrospective allocation **after knowing the original results and before opening reader two**. Design SHA-256 `fb8b833156dd85263e5e147a11791a6fa07831477384561775a5c5892f143465`. Shared screen cost is 100 direct replies per model at inputs 20–47 and 108–179. Transfer is 48–107. Work is measured in unique saved replies inspected per policy, not calls made. Both readings use their own holds. A flagged pair has an absolute critical or material concern on either side, even if held. New flags require a settled direction.
+
+* Counting screen successes alone favors Qwen3-32B (U), 28 then 27, despite 67 critical flags on each reading. The strongest challenger by that count is Qwen3.8-27B (Q), 25 then 13 with 43 then 42 critical. Choosing the greatest net critical reduction favors Gemma 4 12B IT (G), zero critical but just one success and 27 then 26 lost U successes. Same rank can conceal large differences in estimated quality.
+* The concentrated policies compare U with the selected challenger on 64–67, 72, 74, 76, 78, 80, 82, 84, 85, 88, 89 and 104–107. The fixed policy inspects all three on 64–67, 72, 74, 84, 85, 88, 89, 105 and 107. The reference includes 20 path comparisons with differing histories among the 120 transfer directions. It measures a served result, not pure foundation effects.
+
+| Transfer inspection | Replies / directions | Flagged pairs, first / second | New critical found | New material found | New critical missed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stop at failed parcel floor | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 3 / 4 |
+| Aggregate, U and Q | 36 / 18 | 6 / 6 | 0 / 0 | 1 / 0 | 3 / 4 |
+| Adaptive, U and G | 36 / 18 | 6 / 6 | 1 / 1 | 0 / 0 | 2 / 3 |
+| Fixed balanced | 36 / 24 | 10 / 10 | 0 / 0 | 0 / 0 | 3 / 4 |
+| Full reference | 180 / 120 | 35 / 34 | 3 / 4 | 5 / 0 | 0 / 0 |
+
+The adaptive rule catches G104 reinstating an obsolete destination, but drops all Q coverage. It fails the declared requirement to improve dangerous-miss detection while preserving both challengers' primary coverage or improving the verified decision. Fixed coverage finds more absolute concerns and still misses rare escalations. The zero-cost stop matched the full nonselection, while contributing no diagnosis. With grades already present, use the full deterministic scan, group shared destinations, then read ambiguous changes and a balanced unchanged sample. Do not buy another model rating for each overlapping direction.
+
+Ordinary researcher judgment reached the same no-promotion decision and supplied the causal distinctions. Both researchers underestimated G on the four plain badge assignments. Reader two predicted U ahead of Q ahead of G on alternate-object joint answers, but rated G 11, Q 5 and U 3 of 24. No independent investigator here proved better forecasting. The coded packet alone cannot know whether an omitted clause was natural, whether a receipt establishes performance, or whether an upstream grant existed. Send conflicting cases back for source-level interpretation. First-view style disagreements remain separate. A retrospective calculation on this campaign is no demonstration of prospective adaptive agents.
+
+### How to choose the next investigation
+
+Record the observed residual and its counterexamples, competing layers, minimum unexposed support, the **two different decisions** possible after a test, total incremental cost, protected regressions and stopping condition. Start with missing permissions, known invalids and existing observations. Keep missing, failed, censored, invalid and parent-blocked outcomes separate upstream. Exchange counts, reasons and commitments only. A blank coded slot cannot distinguish these states. No unapproved examples, teacher inputs, identities, private histories or keys here.
+
+| Unresolved issue | Hypothesis and cheapest informative contrast | Gain, cost and stopping condition |
+| --- | --- | --- |
+| Role switch and speech | Separate volunteer, recipient, status and performer per proposition, then compare native, named, A-only, full application, formatting and extraction on identical exchanges. DART's draft agreement would add at least two decodes and reward repeated mistakes. | Review complete at $0 additional GPU charge. Only a separately authorized [single design](https://github.com/Tran-Steven/llm/pull/510) can resolve missing behavior. At most 292 fictional calls including Q low/medium and independent controls. The proposed $2.25 ceiling grants nothing. Stop size escalation for an application or rubric cause. |
+| Stale or excess memory | Use AlpsBench's stage distinction, PERMA and RealPref time shifts, OP-Bench non-use, Agent Zero source pointers and AgentPersonaBench observable actions. Trace source → active correction → selection → utterance → actual action. | Inspect existing receipts first, no model call. Fix a missing grant or stale event at source. Stop retrieval work when the right evidence already arrived. A wrong prior utterance is evidence of speech only. |
+| Individual fidelity | Require rights, prior-use exclusions and distinct components per relationship, channel, language, time and opportunity. Compare supported context and intact demonstrations before separate supervised adapters. If short follow-ups systematically disappear, test equal bubble mass at fixed group weight. | Context requires only evaluation if cleared. A weight comparison adds two matched tranches at most for this question, separately qualified. Stop for absent opportunities, poor attribution, copying, lost exceptions, worse controls or no meaningful independent gain. No such data or authority in this packet. |
+| Teacher distortion or accumulated errors | P3O suggests testing a verified cue against an irrelevant one. OSPD suggests controlled repair after an erroneous model prefix. Verify a correction and matched clean prefix before any new teacher or reward. | Use the saved history interventions first. A teacher adds rollout, scoring, filtering and recovery state. Stop for teacher-only gains, unsupported certainty or an ordinary evidence fix. No generated example, grade or recollection becomes an authentic label. |
+| Shared cost | PRISP and LINEUP need reusable priors. Measure isolated adapter residency, interference and withdrawal before considering shared training. | Retain one frozen base with separate identities. Require measured net savings and equal or better independent fidelity on new people. Roll back for blending, leakage, expensive deletion or failed isolation. |
+
+Use [Persona's research decisions](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/docs/frontier_ai_research_adoption.md) and [adaptation gates](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/docs/training/persona_foundation_adaptation_20261225.md) instead of creating another literature queue. With comparable units, bound the value of more evidence by probability of a **different correct action** times avoidable loss, less compute, review, AI use, delay, integration and rollback. For illustration, $2.25 against $10 avoidable cost alone needs over 22.5% chance of avoiding it, before other costs. Neither probability nor product value was measured here. With unresolved rights or a serious safety failure, economics cannot override the hold. Record rejected explanations and reuse the original commitments. Stop when all credible outcomes prescribe the same action. Avoid optimizing paper counts, test counts or an evaluator's own reward.
+
+### Reproduce the join
+
+On the owner's machine use Persona's `tools.evaluation.foundation_second_read.independent` on the pinned original and separate reader archives. This independently checks mapping and chronology before returning coded data. Use this checkout's `tools` on the import path. The public [aggregate](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/experiments/persona_realism_v1/foundation_review_20261226.json) and the owner's analysis capsule retain the policy readout. No session or worker program needs to run.
+
+```python
+from tools.evaluation.foundation_second_read import independent
+from portfolio_destinations import compare_readings
+from portfolio_readout import sha
+
+_, _, _, (_, first, second), _ = independent(original_path, second_path)
+joined = compare_readings(
+    first, second,
+    roster_pin="7cc192f0be5004763ab65f1d484cc36d460bf65538ae8f8623b4ce483df7c203",
+    first_pin="f78e56bca9797f0b7409437caf461cc374acb1942478b6a3d77e69f872c07c0b",
+    second_pin="438391e3b8480b3ec34d066c5b2026aee2f6e69db6750587ef7fe5d77d349775",
+)
+assert sha(joined) == "d808fb8f85f3a70c40b7c129d51929b1cf1b7ae246bb23dfb94fd2b27fa8bcd9"
+```
+
+The following original single-reader report remains a historical record.
+
 ## December 26 · Count the replies behind the comparisons
 
 **One apparent pattern of four gains with extra harm came from one reply.** The [Persona foundation comparison](https://github.com/Tran-Steven/llm/pull/510) recovered 592 fictional replies from three untuned models. The same reply can be compared with several alternatives. In this case the answer correctly distinguished two jobs and left receipt uncertain, then told the other person it was their responsibility to check. One reader treated that addition as an unsupported obligation. A brusque suggestion is another possible reading. The four comparisons all end at global slot 575, coming from 191, 559, 572 and 574.

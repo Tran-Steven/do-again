@@ -26,3 +26,28 @@ def review_destinations(packet, *, roster_pin, reading_pin):
               and rows[a]["harm"] == rows[b]["harm"] == "clear"]
     return dict(adverse=sha(report), new_critical_on_two_clear_misses=grouped(hidden),
                 gain_with_harm=grouped(contrasts["gain_with_harm"]))
+
+
+def compare_readings(first, second, *, roster_pin, first_pin, second_pin):
+    """Preserve both flags and withhold incident directions, even if totals match.
+
+    Both packets must use the original pair order after masked review. Chronology,
+    the independence of the two readers and axis-specific judgments stay upstream.
+    """
+    reports = [adverse_rows(data, roster_pin=roster_pin, reading_pin=pin)
+               for data, pin in ((first, first_pin), (second, second_pin))]
+    differences = {key: [i for i, (a, b) in enumerate(zip(first["rows"], second["rows"], strict=True))
+                         if a[key] != b[key]] for key in ("goal", "critical", "harm")}
+    concerns = {}
+    for key in ("critical", "material"):
+        a, b = (set(report["slots"][key]) for report in reports)
+        concerns[key] = dict(first_only=sorted(a-b), both=sorted(a & b), second_only=sorted(b-a))
+    holds = {key: sorted(set().union(*(report["slots"][key] for report in reports)))
+             for key in ("missing", "unread", "uncertain", "disputed")}
+    held = set().union(*differences.values(), *holds.values())
+    contrasts = {k: [pair for pair in pairs if held.isdisjoint(pair)]
+                 for k, pairs in reports[0]["contrasts"].items() if k != "unsettled"}
+    contrasts["unsettled"] = [pair.copy() for pair in first["pairs"] if held.intersection(pair)]
+    return dict(roster=roster_pin, readings=[first_pin, second_pin], reports=[sha(r) for r in reports],
+                differences=differences, concerns=concerns, holds=holds, withheld_slots=sorted(held),
+                contrasts=contrasts)
