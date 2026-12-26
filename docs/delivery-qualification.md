@@ -2,6 +2,12 @@
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
+## Separate 276-position proposal · December 26, 2026 UTC
+
+**No new execution or spending authority.** [Persona #510](https://github.com/Tran-Steven/llm/pull/510) prepared a separate attended request. The earlier attempt stays closed. Offline fixtures exercised termination and interrupted evidence handling. The [two-person reversal check](portfolio-severity.md#when-two-repairs-cover-only-one-person--december-26) consumes opaque grades only. No access to private inputs, a credential, live monitoring or a provider is needed in Do Again.
+
+The proposed attempt still requires a new owner decision, a fresh one-use local binding, actual attendance, independent cancellation and a verified all-in bound before dispatch. Preserve the 110-second cutoff. A chat transition, a timer or the old rehearsal cannot renew it. Retain the [independent supervision hold](#one-fixed-job-without-repeated-check-ins). The proposed CPU qualification and unattended execution are separate decisions.
+
 ## Causal comparison canceled · December 26, 2026 UTC
 
 **Hold. No further authority.** [Persona #510](https://github.com/Tran-Steven/llm/pull/510) used the single authorized A100 attempt under Persona `e0372c3a` and Do Again `07377d2b`. Codex missed a manual observation during a context transition. The external controller requested cancellation 110.208 seconds after the last attestation. Two settled reads and the prepaid debit matched **$0.166668** including shutdown. No jobs remained active, queued or scheduled. Zero retries, $0 authority remaining.

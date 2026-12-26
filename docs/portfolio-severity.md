@@ -1,5 +1,13 @@
 # When both replies fail, did the second get worse?
 
+## When two repairs cover only one person · December 26
+
+**Keep the owner’s decision open.** The 276-position proposal has 48 matched independent comparisons. A count of two gains can hide a system that always assigns the work to the same speaker. The [reversal review](../tools/portfolio_reversals.py) checks the two changes separately. Changing the assignment with the requested item held fixed switches the responsible person. So does asking about the other item under the same agreement. Changing both returns to the first person.
+
+After the owner verifies the private keys and freezes both readings, pass the original `blank`, both readings, the ordered `kinds` and their separate pins to `reversal_review` using the [investigation interface](../tools/portfolio_investigation.py). Each group has two four-position settings plus eight retention comparisons. The registry orders the original reversals before their matched siblings. Both conditions must supply both sides of every change. The checker returns **direction indices**, split by person within each setting. It preserves disputed signals, losses, new harms even on two misses, and gains with harm. Unknown headroom stays unknown if a hold could change the conclusion.
+
+On the actual schedule with fabricated marks, all 48 unread pairs stayed on hold. Four apparent gains spread over two settings could still cover only one person in one of them. A reader conflict suspended a gain, and a critical flag on a double miss remained visible. The other 548 directions remain in the full investigation, including 41 touching seven old holds. These checks establish no improvement in conversation. The investigator must still verify the role and recipient changes, social losses, citation quality, adverse outcomes and confirmation. No automatic release, ranking or authority to spend.
+
 ## Following a mistake across turns · December 26
 
 **Use the simplest review that answers the question.** For a list of known breakdowns, take the 39 flagged replies directly. To investigate onset, recurrence or social fit, [follow the verified conversation](../tools/portfolio_paths.py). A polite ending can hide an earlier breakdown. Neither review establishes autonomous research value or selects a model.
