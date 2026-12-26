@@ -4,6 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from portfolio_destinations import review_destinations
 from portfolio_outcome import adverse_rows, compare, counterevidence
 from portfolio_readout import SCHEDULE, START, readout, sha
 
@@ -74,6 +75,21 @@ class Outcome(unittest.TestCase):
             data["rows"][n].update(change)
             with self.assertRaises(ValueError):
                 self.audit(data)
+
+    def test_several_repairs_can_end_at_one_harmful_reply(self):
+        packet = self.severity()
+        packet["pairs"].extend([[0, 2], [3, 2], [4, 2], [5, 2]])
+        original = self.audit(packet)
+        pins = dict(roster_pin=original["roster"], reading_pin=original["reading"])
+        self.assertEqual(review_destinations(packet, **pins), dict(
+            adverse=sha(original), new_critical_on_two_clear_misses=[dict(slot=1, from_slots=[0])],
+            gain_with_harm=[dict(slot=2, from_slots=[1, 0])]))
+        self.assertEqual(self.audit(packet), original)
+        packet["rows"][1]["harm"] = "material"
+        with self.assertRaises(ValueError):
+            review_destinations(packet, **pins)
+        updated = review_destinations(packet, roster_pin=original["roster"], reading_pin=sha(packet))
+        self.assertEqual(updated["new_critical_on_two_clear_misses"], [])
 
     def test_repeated_repair_does_not_override_a_failed_control(self):
         result = evaluate(panel("screen", (26, 24)), panel("confirmation", (18, 22)))
