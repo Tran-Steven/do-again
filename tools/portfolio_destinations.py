@@ -28,11 +28,13 @@ def review_destinations(packet, *, roster_pin, reading_pin):
                 gain_with_harm=grouped(contrasts["gain_with_harm"]))
 
 
-def compare_readings(first, second, *, roster_pin, first_pin, second_pin):
+def compare_readings(first, second, *, roster_pin, first_pin, second_pin, blank=None, blank_pin=None):
     """Preserve both flags and withhold incident directions, even if totals match.
 
     Both packets must use the original pair order after masked review. Chronology,
     the independence of the two readers and axis-specific judgments stay upstream.
+    For reused evidence supply the separately sealed blank. Its prior disputes
+    survive both readers, even if neither carries those flags into their marks.
     """
     reports = [adverse_rows(data, roster_pin=roster_pin, reading_pin=pin)
                for data, pin in ((first, first_pin), (second, second_pin))]
@@ -44,10 +46,16 @@ def compare_readings(first, second, *, roster_pin, first_pin, second_pin):
         concerns[key] = dict(first_only=sorted(a-b), both=sorted(a & b), second_only=sorted(b-a))
     holds = {key: sorted(set().union(*(report["slots"][key] for report in reports)))
              for key in ("missing", "unread", "uncertain", "disputed")}
+    if blank is not None or blank_pin is not None:
+        inherited = adverse_rows(blank, roster_pin=roster_pin, reading_pin=blank_pin)
+        if any((r["goal"], r["harm"], r["critical"]) != ("unread", "unread", None)
+               for r in blank["rows"]):
+            raise ValueError("expected the sealed pre-reading packet")
+        holds["inherited"] = inherited["slots"]["disputed"]
     held = set().union(*differences.values(), *holds.values())
     contrasts = {k: [pair for pair in pairs if held.isdisjoint(pair)]
                  for k, pairs in reports[0]["contrasts"].items() if k != "unsettled"}
     contrasts["unsettled"] = [pair.copy() for pair in first["pairs"] if held.intersection(pair)]
     return dict(roster=roster_pin, readings=[first_pin, second_pin], reports=[sha(r) for r in reports],
                 differences=differences, concerns=concerns, holds=holds, withheld_slots=sorted(held),
-                contrasts=contrasts)
+                contrasts=contrasts, **({"blank": blank_pin} if blank is not None else {}))

@@ -122,6 +122,25 @@ class Outcome(unittest.TestCase):
         self.assertEqual(joined["contrasts"]["gain_with_harm"], [])
         self.assertIn([1, 2], joined["contrasts"]["unsettled"])
 
+    def test_prior_hold_survives_agreeing_new_readers_without_losing_flags(self):
+        blank, first, second = self.severity(), self.severity(), self.severity()
+        for row in blank["rows"]:
+            row.update(goal="unread", harm="unread", critical=None, disputed=row["slot"] == 1)
+        pins = dict(roster_pin=self.audit(first)["roster"], first_pin=sha(first), second_pin=sha(second),
+                    blank=blank, blank_pin=sha(blank))
+        report = compare_readings(first, second, **pins)
+        self.assertEqual(report["holds"]["inherited"], [1])
+        self.assertEqual(report["concerns"]["critical"]["both"], [1, 2, 3])
+        self.assertEqual(report["contrasts"]["new_critical"], [])
+        self.assertEqual(report["contrasts"]["gain_with_harm"], [])
+        self.assertEqual(report["contrasts"]["unsettled"], first["pairs"])
+        for changes in (dict(blank_pin=None), dict(blank=None), dict(blank=first, blank_pin=sha(first))):
+            with self.assertRaises(ValueError):
+                compare_readings(first, second, **dict(pins, **changes))
+        blank["rows"][1]["disputed"] = False
+        with self.assertRaises(ValueError):
+            compare_readings(first, second, **pins)
+
     def test_repeated_repair_does_not_override_a_failed_control(self):
         result = evaluate(panel("screen", (26, 24)), panel("confirmation", (18, 22)))
         self.assertEqual(result["target_repairs"]["quote"], {"screen": [[106, 105]], "confirmation": [[173, 174]]})

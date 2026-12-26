@@ -2,6 +2,12 @@
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
+## Causal comparison prepared · December 26, 2026 UTC
+
+**No live action.** [Persona #510](https://github.com/Tran-Steven/llm/pull/510) has a single fictional comparison ready for a separate decision. Current spending authority is $0. Keep the installed workflow, wake and maintenance holds unchanged.
+
+The roster binds reply identities but omits grade fields. Seven saved replies already carry unresolved judgments. For this comparison pass the [sealed blank and its separate digest](portfolio-severity.md#reused-evidence--december-26) to both-reader accounting. This preserves 38 affected directions even if both readers start from a clean form. Keep the full adverse scan, stop on missing evidence and let the simplest supported intervention determine the next decision. No automatic selection, new experiment, new permission or deployment.
+
 ## Current research decision · December 26, 2026 UTC
 
 **Keep the deterministic stop and full adverse scan.** [Independent readings, investigator comparison and next decisions](portfolio-severity.md) used all 592 coded outputs from [Persona #510](https://github.com/Tran-Steven/llm/pull/510). Two readers each marked 156 critical replies, with 154 in common. Hold 240/1,460 comparisons. Of the remaining 129 new critical flags, 50 came on double misses without a separate material harm. An adaptive review caught one missed regression but dropped a challenger and did not improve selection. No replacement, independent autonomous research advantage or new authority.

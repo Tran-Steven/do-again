@@ -1,5 +1,17 @@
 # When both replies fail, did the second get worse?
 
+## Reused evidence · December 26
+
+[Persona's proposed causal comparison](https://github.com/Tran-Steven/llm/pull/510) asks whether changing the presentation of available evidence repairs conversational errors before adding reasoning calls or moving to a larger base. Current authority is preparation only. No model output, cost or improvement from this proposal.
+
+The disconnected recovery uses 292 planned positions plus 56 frozen historical references and 558 overlapping, preordered comparisons. **Seven old references have an unresolved judgment. They touch 38 comparisons.** A roster digest covers identities and direction but does not cover those earlier disputes. Erasing an old hold during re-entry could make a reversal look settled.
+
+* For this study use [compare_readings](../tools/portfolio_destinations.py) with `blank` and `blank_pin` from Persona's separately sealed recovery, in addition to the original `roster_pin` and each coded reading's digest. Keep raw text, masks, identities, eligibility data and prior rating details with Persona. Only the coded packet belongs here.
+* The additional check verifies the ungraded form against both pins and unions inherited disputes with current holds. Both new judgments and all critical and secondary flags survive. Missing, skipped, censored, blocked, invalid or rejected positions stay ungraded. Preserve their individual reasons with the owner. Do not infer clearance from an omitted reply or score extraction codes for social realism.
+* Report joint repairs and losses by dyad, affected distinct replies, both readers' disagreements and the cost of every attempt, including failed intermediate steps. Apply the predeclared family, confirmation and harm rules. Deliberate role reversals test sensitivity. They are not treatment gains. No pooling these 558 directions into a score. No eligibility decision about authentic people.
+
+The [regression check](../tests/test_portfolio_outcome.py) shows how both readers can agree on a severe violation while the historical comparison remains unresolved. Older studies with no inherited blank still reproduce the previous report. No installed change.
+
 ## December 26 · Two readings and a decision under a fixed budget
 
 **Keep the simple stop.** No new foundation qualifies. Do Again usefully found masked regressions in already coded evidence. Neither a score nor an adaptive reviewer earned authority to select a model, personality or learning method. The [Persona review](https://github.com/Tran-Steven/llm/pull/510) owns the source interpretation, chronology and the single conditional comparison. No new inference, installed change, unattended work or spending.
