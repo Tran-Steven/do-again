@@ -2,11 +2,13 @@
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
-## Causal comparison prepared · December 26, 2026 UTC
+## Causal comparison canceled · December 26, 2026 UTC
 
-**No live action.** [Persona #510](https://github.com/Tran-Steven/llm/pull/510) has a single fictional comparison ready for a separate decision. Current spending authority is $0. Keep the installed workflow, wake and maintenance holds unchanged.
+**Hold. No further authority.** [Persona #510](https://github.com/Tran-Steven/llm/pull/510) used the single authorized A100 attempt under Persona `e0372c3a` and Do Again `07377d2b`. Codex missed a manual observation during a context transition. The external controller requested cancellation 110.208 seconds after the last attestation. Two settled reads and the prepaid debit matched **$0.166668** including shutdown. No jobs remained active, queued or scheduled. Zero retries, $0 authority remaining.
 
-The roster binds reply identities but omits grade fields. Seven saved replies already carry unresolved judgments. For this comparison pass the [sealed blank and its separate digest](portfolio-severity.md#reused-evidence--december-26) to both-reader accounting. This preserves 38 affected directions even if both readers start from a clean form. Keep the full adverse scan, stop on missing evidence and let the simplest supported intervention determine the next decision. No automatic selection, new experiment, new permission or deployment.
+Both captures stopped during setup with no model requests or replies recorded. [All 292 positions remain unresolved](portfolio-severity.md#reused-evidence--december-26). No coded comparison, model selection, automatic fallback or new training signal. Do Again did not run the job. Keep the installed workflow, wake and maintenance holds unchanged.
+
+The next operational question is whether a present operator can keep observing through an assistant pause. Test that without a live job or credential. Preserve the existing cutoff and independent cancel access. No synthetic attendance or further submission.
 
 ## Current research decision · December 26, 2026 UTC
 
