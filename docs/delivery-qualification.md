@@ -8,7 +8,15 @@ The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/
 
 Both captures stopped during setup with no model requests or replies recorded. [All 292 positions remain unresolved](portfolio-severity.md#reused-evidence--december-26). No coded comparison, model selection, automatic fallback or new training signal. Do Again did not run the job. Keep the installed workflow, wake and maintenance holds unchanged.
 
-The next operational question is whether a present operator can keep observing through an assistant pause. Test that without a live job or credential. Preserve the existing cutoff and independent cancel access. No synthetic attendance or further submission.
+### One fixed job without repeated check-ins
+
+**Keep attendance as a restricted fallback.** In the [disconnected rehearsal](https://github.com/Tran-Steven/llm/blob/42d4038048397c76a750d39b2d23a212405c29dc/docs/training/persona_causal_screen_20261226.md#evidence-already-in-hand), five manual observations covered 204 seconds and a fresh context verified continuity after 120.336 seconds. With no operator, the simulated stop fired at 110.0098 seconds despite status polling. No automatic renewal. The live fallback still requires strict gaps below 110 seconds. Do not repeat the rehearsal or treat it as permission to run while away.
+
+**One decision authorizes one immutable request only.** The owner retains budget, revocation and scientific release. Do Again may evaluate a sealed outcome within scope. It cannot authorize, select a substitute, spend, retry, declare attendance or access the credential. Background execution does not require an investigator to choose the next action. Keep the installed workflow unchanged.
+
+**Next decision is a separate $0 [failure test](https://github.com/Tran-Steven/llm/blob/42d4038048397c76a750d39b2d23a212405c29dc/docs/training/persona_causal_screen_20261226.md#next-decision).** First identify a viable stop mechanism outside the Mac that cannot submit jobs. The existing signed client cannot cancel after the creating process dies. Apply the [prior deadline finding](isolated-read-fixture.md) to blocked I/O. Independently verify timely cancellation and keep both live captures through loss of chat or controller. A human can reconcile later. No host, access change, live test or job is authorized.
+
+Compare stranded billed minutes on healthy traces with continued exposure after real faults. Of $0.458337 in posted cancellations, only $0.166668 followed an attendance gap. Completion was never established. Require zero false stops on the saved successful trace, no wrong-target stop or duplicate dispatch, and no release on incomplete custody or unsettled billing. [Exposure and provider limits](https://github.com/Tran-Steven/llm/blob/42d4038048397c76a750d39b2d23a212405c29dc/docs/training/persona_causal_screen_20261226.md#exposure-and-false-stops).
 
 ## Current research decision · December 26, 2026 UTC
 
