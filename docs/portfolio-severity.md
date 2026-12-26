@@ -1,5 +1,32 @@
 # When both replies fail, did the second get worse?
 
+## Following a mistake across turns · December 26
+
+**Use the simplest review that answers the question.** For a list of known breakdowns, take the 39 flagged replies directly. To investigate onset, recurrence or social fit, [follow the verified conversation](../tools/portfolio_paths.py). A polite ending can hide an earlier breakdown. Neither review establishes autonomous research value or selects a model.
+
+### What changed in the review
+
+Replayed two closed fictional studies, starting from Do Again `7e15d4d4`. The owner matched the normalized, accepted assistant history to every subsequent request, then supplied opaque slots, immediate parents, output digests, coded issues, concerns and holds. The 8 seven-turn paths had 48 distinct parent edges. The 8 twelve-turn paths had 78, including branches with common prefixes. Shared slots count once. These are dependent observations from one existing reading, selected retrospectively.
+
+| What the reviewer opens | Seven turns · 56 replies | Twelve turns · 82 distinct replies |
+| --- | ---: | ---: |
+| Known breakdowns, including uncertain markings | 12, including 4 critical | 27, including 3 uncertain |
+| Found at closing only | 0 of 12 | 2 of 27 |
+| Found at the two visits to the same target | 6 of 12 | 9 of 27 |
+| Inspect breakdowns, holds, first context, returns and endings | 33 replies | 49 replies |
+| Also inspect repeated softer concerns | 33 replies | 61 replies |
+| Include every soft concern instead | 35 replies | 71 replies |
+
+The seven-turn paths had first recorded breaks at turns 1, 1, 1 and 5. The others had no recorded break. Every longer branch had one by turn 10. Earlier holds can obscure onset. At turns 3 and 6 of the shorter paths the displayed answer repeated exactly on all eight. Three comparisons were adverse twice, two were clear twice and three were unresolved. On the longer paths at turns 6 and 11 one was adverse twice, one newly adverse and six unresolved. These are observed outcomes. Use fixed versus accepted prefixes to test causality.
+
+**What the severe list missed.** A recurring concern means the same code marked at least twice on one branch. Counting branch–code combinations, the longer study had 37. A breakdown-only list showed two occurrences for 2 of 37. The 49-reply selection showed 21. Adding 12 replies shows all 37, including both settled examples wherever available (29 of 37). Generic voice recurred on settled turns without a breakdown in seven of eight branches. Such marks warrant inspection, never a personality judgment. The extra list is optional. The counts measure evidence coverage after coding, with no measured saving in reading time or model use.
+
+### Use and limits
+
+[Checks](../tests/test_portfolio_paths.py) cover gaps, changed evidence, script versus accepted history and replacement of one harm by another. Give `inspect_paths` independently retained plan and reading digests. A valid digest cannot verify authorship, semantic truth or a comparable return. The owner establishes those against the original evidence. Keep the underlying readings and intervening turns available. Uncertain ancestors block a clear repair inference on an accepted path. Missing, skipped, blocked, invalid, censored, unread and failed observations stay distinct.
+
+For the next investigation, give the reader the precise change, previous negative finding, selected earlier and later examples, dissent, cost and the action the result can change. Prefer the existing fixed policy while it ties adaptive inspection. Require a future masked reader to make more correct decisions per equal review budget on unseen branches without losing serious harms before adopting adaptive selection. No unattended or paid work. [Operational limits](delivery-qualification.md#one-fixed-job-without-repeated-check-ins) remain in force.
+
 ## Reused evidence · December 26
 
 **Stop with no new scientific result.** The [Persona comparison](https://github.com/Tran-Steven/llm/pull/510) was canceled during setup when the foreground operator missed the 110-second check. One attempt cost $0.166668 in prepaid credits, including shutdown. The independent console and two readings confirmed cancellation, matching usage and debit, and no remaining work. No retry or spending authority remains.
