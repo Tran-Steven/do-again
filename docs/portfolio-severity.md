@@ -10,11 +10,45 @@ Of 558 directions, **340 need two new observations, 188 need one and 30 use only
 
 The [attendance rehearsal](delivery-qualification.md#one-fixed-job-without-repeated-check-ins) supports an operational fallback only. Report time to verified stop, billed minutes and recoverable evidence separately from conversational outcomes. Any later decision to run a fixed batch leaves the grading rules, seven inherited holds and model selection authority unchanged.
 
+### Which changes actually introduced a critical flag?
+
+**Use the full paired review when both readings already exist.** An answer can look better because it avoids a bad assertion while still failing to answer. Changing the question, the history and the model also test different things. The old joint report preserved the edges but lost their type in its totals. It also hid the *direction* of a disputed harmful gain behind the hold. The [offline investigation](../tools/portfolio_investigation.py) now binds the original ordered comparison types, both sealed readings, reply roster and inherited blank. It retains each reader's adverse signals even on withheld directions, separately from settled changes.
+
+| Registered comparison | Directions | Held | New critical / lost critical flag | New material | Goal gains / losses | New critical on two misses with clear secondary grades |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Same input, U → Gemma 4 12B IT | 170 | 22 | 0 / 73 | 0 | 11 / 34 | 0 |
+| Same input, U → Qwen3.8-27B direct | 170 | 38 | 18 / 30 | 4 | 16 / 33 | 3 |
+| Model change with different generated history | 20 | 1 | 1 / 0 | 0 | 0 / 4 | 0 |
+| Repeat draw | 24 | 4 | 3 / 3 | 0 | 3 / 0 | 3 |
+| Other decode or effort comparisons | 56 | 15 | 2 / 6 | 0 | 7 / 1 | 1 |
+| Question, situation or presentation changed | 1,020 | 160 | 105 / 91 | 10 | 69 / 101 | 43 |
+
+Only settled pairs enter the change columns. U is untuned Qwen3-32B with instruction A. G is Gemma 4 12B IT and Q is Qwen3.8-27B direct. The owner split the two anonymous fixed-input arms after checking the masks. Of 73 directions where G removed a critical flag, only **five** changed a miss to a met goal. Q did so on **ten of 30**, but also introduced all 18 fixed-input critical flags. Preserve both the benefit and the loss. Stay with U as a control. The 105 changed-input flags are sensitivity leads. Their direction comes from the registered order. They cannot show the effect of switching foundations. In particular, 39 involve volunteer changes, 23 involve labels and 20 involve questions. Preserve the registered causal controls before attributing the error or spending on scale.
+
+Across all kinds, 129 new critical directions end at 91 distinct replies. Four disputed harmful gains reach one reply, one via a model change and three via changes in state, volunteer or question. None is settled. Grouping saves rereading the destination. Each comparison still requires its own source. A fresh process resumed after 81 of 548 destinations and reproduced the exact remaining 467. Rejoining preserved all 1,460 indices, 240 holds and each settled list. A section proves export position only. The owner must hold the current report and previous section digests separately. No authorization, completed human review or reliable independence follows from matching hashes.
+
+### Does adapting the review order pay?
+
+**No advantage at equal inspection cost.** The earlier transfer test dropped a challenger. This time keep 12 visits per arm, once per reply, and let a policy react to disagreements already observed. This was a retrospective replay of two existing readings in both orders. The earlier aggregates were known. We fixed the rule before this new joint analysis. No new reader, model or payment. Design SHA-256 `21bb273b2c4de0f1b50d5fb44c89d0032ae395861a090ca71935d40131ea95b8`.
+
+| Policy | New critical or material leads | Slots with a grade difference | Directions touching a difference |
+| --- | ---: | ---: | ---: |
+| Even spread, 36 replies | 0 / 0 | 1 / 1 | 11 / 11 |
+| Fixed risk first, 36 | 2 / 2 | 15 / 18 | 43 / 98 |
+| Adaptive, 36 | 2 / 2 | 15 / 18 | 45 / 90 |
+| Complete, 540 | 3 / 12 | 41 / 41 | 167 / 167 |
+
+Each cell shows first → second then second → first. Use 540 direct replies and their 1,404 internal directions. A new lead means a previously unflagged axis is flagged, even where unresolved. Count a reply once. Differences cover goal, critical or secondary harm. These are disagreements, never independent truths. Reach counts incident edges even if their other end was unvisited. The two orders reuse the same judgments.
+
+Spread samples every fifteenth input from zero. Fixed risk checks uncertain or disputed replies first, then critical or material replies, then higher comparison count. Break ties by roster and slot digest. Cycle arms. After uncertainty, adaptive adds the number of neighboring replies where a difference has already been observed. It sees no unvisited second grades. It had to find strictly more new leads than both alternatives in both orders, without losing disagreement or direction coverage. It tied fixed risk on both lead counts and lost eight directions in reverse. **Reject the extra rule.** If genuine second readings are scarce, use fixed risk for triage while protecting balanced confirmation. It still missed ten of twelve reverse leads. With saved judgments, the complete scan costs zero new reviews. No autonomous investigator advantage or stop authority follows.
+
+For reproduction, use the [owner join](#reproduce-the-join) below. Retain `kinds` as the second return of `independent`. Verify `sha(kinds)` against the study's `contrasts` and `sha(blank)` against its frozen packet before calling `investigation` with the additional `blank`, `blank_pin`, `kinds` and `kinds_pin` arguments. The archived registration and blank digests are `16bdf5127e8351961235e19d9c337f37e69a5f199756c511c2ac88df35a8d10e` and `602d8e083c0494e88205418bce3473bdca4bd1b89d26fa2d1cbf44d31a079a5d` respectively. The grouped report hashes to `052715541248c5f197289232320f98e030a51c4e19d12124b2ae0579ba935c4d`. [Checks](../tests/test_portfolio_investigation.py) reject kind substitution, switched endpoints, missing holds and stale sections. Keep labels with the owner until masking is closed.
+
 ### Rules retained for any separately qualified comparison
 
 The registered design has 292 planned positions plus 56 frozen historical references and 558 overlapping, preordered comparisons. **Seven old references have an unresolved judgment. They touch 38 comparisons.** A roster digest covers identities and direction but does not cover those earlier disputes. Erasing an old hold during re-entry could make a reversal look settled.
 
-* For this study use [compare_readings](../tools/portfolio_destinations.py) with `blank` and `blank_pin` from Persona's separately sealed recovery, in addition to the original `roster_pin` and each coded reading's digest. Keep raw text, masks, identities, eligibility data and prior rating details with Persona. Only the coded packet belongs here.
+* For this study keep [compare_readings](../tools/portfolio_destinations.py) with `blank` and `blank_pin` from Persona's separately sealed recovery, in addition to the original `roster_pin` and both coded reading digests. After all masking is closed, [index](../tools/portfolio_investigation.py) the owner's registered comparison schedule under its own digest. Only its structure was checked here for the 558 directions. No outcomes were filled. Keep text, masks, identities, eligibility and prior rating details with Persona.
 * The additional check verifies the ungraded form against both pins and unions inherited disputes with current holds. Both new judgments and all critical and secondary flags survive. Missing, skipped, censored, blocked, invalid or rejected positions stay ungraded. Preserve their individual reasons with the owner. Do not infer clearance from an omitted reply or score extraction codes for social realism.
 * Report joint repairs and losses by dyad, affected distinct replies, both readers' disagreements and the cost of every attempt, including failed intermediate steps. Apply the predeclared family, confirmation and harm rules. Deliberate role reversals test sensitivity. They are not treatment gains. No pooling these 558 directions into a score. No eligibility decision about authentic people.
 
