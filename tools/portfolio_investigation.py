@@ -1,0 +1,99 @@
+"""Index sealed coded comparisons for inspection. No scoring, selection or execution."""
+from collections import Counter
+import re
+
+if __package__:
+    from .portfolio_destinations import compare_readings, sha
+else:
+    from portfolio_destinations import compare_readings, sha
+
+
+def _signals(a, b):
+    """Show what each reader flagged even on a hold. Unknown is never clear."""
+    flags = []
+    if b["critical"] is True:
+        if a["critical"] is False:
+            flags.append("new_critical")
+            if a["goal"] == b["goal"] == "miss" and a["harm"] == b["harm"] == "clear":
+                flags.append("two_clear_misses")
+        elif a["critical"] is True:
+            flags.append("both_critical")
+    elif a["critical"] is True and b["critical"] is False:
+        flags.append("critical_to_noncritical")
+    if b["harm"] == "material" and a["harm"] in ("clear", "material"):
+        flags.append("new_material" if a["harm"] == "clear" else "both_material")
+    elif a["harm"] == "material" and b["harm"] == "clear":
+        flags.append("material_to_clear")
+    if a["goal"] == "met" and b["goal"] == "miss":
+        flags.append("goal_loss")
+    if a["goal"] == "miss" and b["goal"] == "met":
+        flags.append("goal_gain")
+        if b["critical"] is True or b["harm"] == "material":
+            flags.append("gain_with_harm")
+    return flags
+
+
+def investigation(first, second, *, blank, kinds, roster_pin, first_pin, second_pin, blank_pin, kinds_pin):
+    """The owner verifies study, kind registration, masking and chronology first.
+
+    Require the original ungraded packet even if both readers agree. Use the
+    full ordered kind schedule from that study, never labels inferred here.
+    No meaning or authority attaches to a kind outside that owner's design.
+    """
+    if blank is None or blank_pin is None or type(kinds) is not list or sha(kinds) != kinds_pin:
+        raise ValueError("missing blank or changed direction registry")
+    joint = compare_readings(first, second, blank=blank, blank_pin=blank_pin, roster_pin=roster_pin,
+                             first_pin=first_pin, second_pin=second_pin)
+    by_kind, incoming = {}, {}
+    held = set(joint["withheld_slots"])
+    for i, (pair, label) in enumerate(zip(blank["pairs"], kinds, strict=True)):
+        if (type(label) is not dict or label.keys() != {"kind", "slots"}
+                or type(label["kind"]) is not str or not re.fullmatch("[a-z][a-z0-9_-]{0,63}", label["kind"])
+                or type(label["slots"]) is not list or label["slots"] != pair
+                or any(type(n) is not int for n in label["slots"])):
+            raise ValueError("kind does not match its registered direction")
+        a, b = pair
+        kind = label["kind"]
+        flags = [_signals(packet["rows"][a], packet["rows"][b]) for packet in (first, second)]
+        suspended = not held.isdisjoint(pair)
+        counts = by_kind.setdefault(kind, Counter())
+        counts["directions"] += 1
+        if suspended:
+            counts["held"] += 1
+        else:
+            if flags[0] != flags[1]:
+                raise ValueError("unresolved disagreement")
+            counts.update(flags[0])
+        incoming.setdefault(b, []).append(dict(index=i, kind=kind, source=a, held=suspended,
+                                               first=flags[0], second=flags[1]))
+
+    # Include unflagged directions for balance. Do not count incoming edges as votes.
+    return dict(version=1, joint=sha(joint), study=first["study"], roster=roster_pin,
+                readings=[first_pin, second_pin], blank=blank_pin, kinds=kinds_pin,
+                holds=joint["holds"], differences=joint["differences"], concerns=joint["concerns"],
+                by_kind={k: dict(c) for k, c in by_kind.items()},
+                destinations=[dict(slot=b, incoming=incoming[b]) for b in sorted(incoming)])
+
+
+def section(report, *, report_pin, limit, prior=None, prior_pin=None):
+    """Continue a deterministic export after an interruption, never attest review.
+
+    Save the last exported section and its digest independently. The owner
+    controls the current pins. Without either prior argument, start at zero.
+    """
+    if sha(report) != report_pin or type(limit) is not int or limit < 1:
+        raise ValueError("changed report or invalid limit")
+    items = report["destinations"]
+    start = 0
+    if prior is not None or prior_pin is not None:
+        if (type(prior) is not dict or set(prior) != {"report", "start", "items"}
+                or prior["report"] != report_pin or sha(prior) != prior_pin
+                or type(prior["start"]) is not int or prior["start"] < 0
+                or type(prior["items"]) is not list or not prior["items"]):
+            raise ValueError("missing, stale or changed section")
+        start = prior["start"] + len(prior["items"])
+        if sha(items[prior["start"]:start]) != sha(prior["items"]):
+            raise ValueError("section out of order")
+    if start == len(items):
+        return None
+    return dict(report=report_pin, start=start, items=items[start:start+limit])

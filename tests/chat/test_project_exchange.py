@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 from dataclasses import replace
+from datetime import timedelta
 import json
 import time
 from pathlib import Path
@@ -232,6 +233,241 @@ class ProjectExchangeTests(unittest.TestCase):
             self.root, self.ui.target, guard=self.guard,
             render=self.render,
             interpret=lambda answer, prior: dict(action=action, seen=len(prior)+1), **options)
+
+    def test_first_completed_poll_cannot_outlive_its_response_allowance(self):
+        review = self.review(response_seconds=45)
+        self.assertEqual(self.step(review)["state"], "submitted")
+        receipt = exchange._record(next(self.root.glob("*.claim")).with_suffix(".json"))
+        end = exchange.parse_utc(receipt["reserved_at"]) + timedelta(seconds=45)
+        with patch.object(exchange.time, "time", return_value=end.timestamp()), \
+                patch.object(exchange, "utc_now", return_value=end.isoformat()):
+            result = self.step(replace(review), "propose")
+        self.assertEqual(result["state"], "hold")
+        self.assertTrue(result["unresolved"])
+        self.assertEqual(self.step(review), result)
+        self.assertFalse(list(self.root.glob("*.decision")))
+        self.ui.enter.assert_called_once()
+
+    def test_recovered_acceptance_cannot_switch_words_before_interpretation(self):
+        self.recover_then_change(dict(latest="check case A"))
+
+    def test_recovered_acceptance_cannot_switch_message_before_interpretation(self):
+        self.recover_then_change(dict(assistant_id="new-answer"))
+
+    def recover_then_change(self, change):
+        review = self.review()
+        self.ui.lost = True
+        self.assertEqual(self.step(review)["state"], "waiting")
+        self.ui.answers.return_value = self.response | {"busy": True, "latest": "unfinished"}
+        self.assertEqual(self.step(review)["state"], "waiting")
+        self.ui.answers.return_value = self.response
+        self.assertEqual(self.step(replace(review))["state"], "submitted")
+        self.ui.answers.return_value = self.response | change
+        interpreter = Mock(return_value=dict(action="propose"))
+        with self.assertRaises(BrowserSubmissionUncertain):
+            replace(review).advance(self.root, self.ui.target, guard=self.guard, render=self.render,
+                                    interpret=interpreter)
+        interpreter.assert_not_called()
+        self.assertFalse(list(self.root.glob("*.decision")))
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=self.render)
+        self.ui.answers.return_value = self.response
+        result = self.step(replace(review), "stop")
+        self.assertEqual(result["state"], "stop")
+        self.assertEqual(review.verify_completed(self.root, render=self.render), result)
+        self.assertNotIn(b"check case", b"".join(p.read_bytes() for p in self.root.iterdir() if p.is_file()))
+        self.ui.enter.assert_called_once()
+
+    def test_recovered_reply_and_usage_must_still_match_the_acceptance(self):
+        self.ui.lost = True
+        review = self.review()
+        for state in ("waiting", "submitted", "stop"):
+            self.assertEqual(self.step(review, "stop")["state"], state)
+        proof = next(self.root.glob("*.reply"))
+        altered = dict(exchange._record(proof), assistant_id="different")
+        proof.unlink()
+        exchange._reserve(proof, altered)
+        for usage in (True, False):
+            with self.assertRaises(BrowserSubmissionUncertain):
+                review.verify_completed(self.root, render=self.render, usage_only=usage)
+        self.ui.enter.assert_called_once()
+
+    def test_last_answer_identity_also_binds_a_normal_review_decision(self):
+        review = self.review()
+        self.step(review)
+        stopped = self.step(review, "stop")
+        self.assertEqual(review.verify_completed(self.root, render=self.render), stopped)
+        proof = next(self.root.glob("*.reply"))
+        altered = dict(exchange._record(proof), assistant_id="unrelated")
+        proof.unlink()
+        exchange._reserve(proof, altered)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=self.render)
+        self.ui.enter.assert_called_once()
+
+    def test_crash_after_proof_does_not_expose_an_edited_reply_to_the_interpreter(self):
+        original = exchange._reserve
+        def interrupted(path, value):
+            if path.suffix == ".decision":
+                raise OSError("interrupted publication")
+            original(path, value)
+        review = self.review()
+        self.step(review)
+        with patch.object(exchange, "_reserve", side_effect=interrupted), self.assertRaises(OSError):
+            self.step(review, "stop")
+        self.ui.answers.return_value = self.response | dict(latest="revised")
+        interpreter = Mock(return_value=dict(action="propose"))
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.advance(self.root, self.ui.target, guard=self.guard, render=self.render, interpret=interpreter)
+        interpreter.assert_not_called()
+        self.ui.answers.return_value = self.response
+        self.assertEqual(self.step(replace(review), "stop")["state"], "stop")
+        self.ui.enter.assert_called_once()
+
+    def test_two_distinct_answers_with_identical_words_cannot_share_one_saved_identifier(self):
+        review = self.review()
+        for state in ("submitted", "ready", "submitted"):
+            self.assertEqual(self.step(review)["state"], state)
+        self.ui.answers.return_value = self.response | dict(users=6, count=6, user_id="question-6",
+                                                           previous_user_id="question-5", assistant_id="reply-6")
+        self.assertEqual(self.step(review, "stop")["state"], "stop")
+        self.assertEqual(review.verify_completed(self.root, render=self.render)["turns"], 2)
+        # An old terminal decision has no assistant ID field. Check the whole
+        # history for aliases even when a later decision cannot corroborate it.
+        terminal = next(self.root.glob("*.2.decision"))
+        legacy = exchange._record(terminal)
+        legacy.pop("assistant_id", None)
+        terminal.unlink()
+        exchange._reserve(terminal, legacy)
+        self.assertEqual(review.verify_completed(self.root, render=self.render)["turns"], 2)
+        proof = next(p for p in self.root.glob("*.reply") if exchange._record(p)["assistant_id"] == "reply-6")
+        altered = dict(exchange._record(proof), assistant_id="reply-5")
+        proof.unlink()
+        exchange._reserve(proof, altered)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=self.render)
+        self.assertEqual(self.ui.enter.call_count, 2)
+
+    def test_recovery_evidence_continues_to_bind_a_nonreview_acknowledgment(self):
+        self.ui.lost = True
+        with self.assertRaises(BrowserSubmissionUncertain):
+            self.deliver()
+        self.assertEqual(self.receive().text, "check case B")
+        identity = dict(key=self.options["key"], destination=self.ui.url, route=PIN,
+                        prompt_sha256=hashlib.sha256(self.prompt.encode()).hexdigest())
+        exchange.verify_handoff(self.root, **identity, acknowledgment="check case B")
+        proof = next(self.root.glob("*.reply"))
+        altered = dict(exchange._record(proof), assistant_id="different")
+        proof.unlink()
+        exchange._reserve(proof, altered)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            exchange.verify_handoff(self.root, **identity, acknowledgment="check case B")
+        self.ui.enter.assert_called_once()
+
+    def test_revoked_during_stability_check_cannot_interpret_or_publish_proof(self):
+        review = self.review()
+        self.step(review)
+        interpret = Mock(return_value=dict(action="propose"))
+        def cancel(_):
+            self.guard.return_value = False
+        with patch.object(exchange.time, "sleep", side_effect=cancel), self.assertRaises(BrowserError):
+            review.advance(self.root, self.ui.target, guard=self.guard, render=self.render, interpret=interpret)
+        interpret.assert_not_called()
+        self.assertFalse(list(self.root.glob("*.reply")))
+        self.assertFalse(list(self.root.glob("*.decision")))
+        self.guard.return_value = True
+        self.assertEqual(self.step(replace(review), "stop")["state"], "stop")
+        self.ui.enter.assert_called_once()
+
+    def test_revoked_by_interpreter_preserves_receipt_without_publishing_reply(self):
+        review = self.review()
+        self.step(review)
+        def cancel(answer, history):
+            self.guard.return_value = False
+            return dict(action="propose")
+        with self.assertRaises(BrowserError):
+            review.advance(self.root, self.ui.target, guard=self.guard, render=self.render, interpret=cancel)
+        self.assertFalse(list(self.root.glob("*.reply")))
+        self.assertFalse(list(self.root.glob("*.decision")))
+        self.guard.return_value = True
+        self.assertEqual(self.step(replace(review), "stop")["state"], "stop")
+        self.ui.enter.assert_called_once()
+
+    def test_crossing_the_limit_during_readback_cannot_release_a_decision(self):
+        review = self.review(response_seconds=45)
+        self.step(review)
+        receipt = exchange._record(next(self.root.glob("*.claim")).with_suffix(".json"))
+        now = exchange.parse_utc(receipt["reserved_at"]) + timedelta(seconds=44)
+        def delay(_):
+            nonlocal now
+            now += timedelta(seconds=2)
+        interpret = Mock(return_value={"action": "propose"})
+        with patch.object(exchange.time, "time", side_effect=lambda: now.timestamp()), \
+                patch.object(exchange, "utc_now", side_effect=lambda: now.isoformat()), \
+                patch.object(exchange.time, "sleep", side_effect=delay):
+            held = review.advance(self.root, self.ui.target, guard=self.guard, render=self.render, interpret=interpret)
+        self.assertEqual(held["state"], "hold")
+        interpret.assert_not_called()
+        self.assertEqual(self.step(replace(review)), held)
+        self.ui.enter.assert_called_once()
+
+    def test_reconciling_a_late_lost_ack_does_not_restart_the_response_window(self):
+        review = self.review(response_seconds=45)
+        self.ui.lost = True
+        self.assertEqual(self.step(review)["state"], "waiting")
+        pending = exchange._record(self.root / "pending.json")
+        now = exchange.parse_utc(pending["reserved_at"]) + timedelta(seconds=46)
+        with patch.object(exchange.time, "time", return_value=now.timestamp()), \
+                patch.object(exchange, "utc_now", return_value=now.isoformat()):
+            held = self.step(replace(review), "propose")
+        self.assertEqual(held["state"], "hold")
+        self.assertTrue(held["unresolved"])
+        self.assertEqual(self.step(review), held)
+        self.ui.enter.assert_called_once()
+
+    def test_early_reply_passes_but_late_reexport_does_not(self):
+        review = self.review(response_seconds=45)
+        self.step(review)
+        receipt = exchange._record(next(self.root.glob("*.claim")).with_suffix(".json"))
+        at = exchange.parse_utc(receipt["reserved_at"]) + timedelta(seconds=44)
+        with patch.object(exchange.time, "time", return_value=at.timestamp()), \
+                patch.object(exchange, "utc_now", return_value=at.isoformat()):
+            stopped = self.step(review, "stop")
+        self.assertEqual(stopped["state"], "stop")
+        self.assertEqual(review.verify_completed(self.root, render=self.render), stopped)
+        event = next(self.root.glob("*.decision"))
+        changed = dict(exchange._record(event), observed_at=(at+timedelta(seconds=1)).isoformat())
+        event.unlink()
+        exchange._reserve(event, changed)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            review.verify_completed(self.root, render=self.render)
+        self.ui.enter.assert_called_once()
+
+    def test_usage_rejects_changed_byte_count_and_withholds_uncorroborated_legacy_totals(self):
+        self.ui.answers.return_value = self.response | {"latest": "café 👀"}
+        review = self.review()
+        self.step(review)
+        stopped = self.step(review, action="stop")
+        def usage():
+            return review.verify_completed(self.root, render=self.render, usage_only=True)
+        self.assertEqual(usage()["reply_bytes"], len("café 👀".encode()))
+        event = next(self.root.glob("*.decision"))
+        row = exchange._record(event)
+        event.unlink()
+        exchange._reserve(event, dict(row, reply_bytes=len("café 👀")))
+        with self.assertRaises(BrowserSubmissionUncertain):
+            usage()
+        event.unlink()
+        exchange._reserve(event, row)
+        proof = next(self.root.glob("*.reply"))
+        legacy = exchange._record(proof)
+        del legacy["reply_bytes"]
+        proof.unlink()
+        exchange._reserve(proof, legacy)
+        self.assertEqual(review.verify_completed(self.root, render=self.render), stopped)
+        with self.assertRaises(BrowserSubmissionUncertain):
+            usage()
+        self.ui.enter.assert_called_once()
 
     def test_clock_before_the_last_observation_cannot_reserve_a_followup(self):
         review = self.review()
