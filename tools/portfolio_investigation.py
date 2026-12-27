@@ -316,3 +316,60 @@ def countercheck(first, second, *, panel, panel_pin, **pins):
     return dict(report=sha(report), panel=panel_pin, unavailable=unavailable, changes=changes,
                 absolute=absolute, goal_gains=gains, revisit=[versions[v] for v in revisit],
                 contrast=[versions[v] for v in others])
+
+
+def matched_histories(first, second, *, groups, groups_pin, **pins):
+    """Keep both sides of a context change together, even if only one improves.
+
+    Each two-by-two group contains original and changed conditions over the
+    same pair of histories. Reusing the histories on another model gives
+    another observation of that source. Only the owner can check the change
+    in meaning, voice and social response against the independent source key.
+    """
+    report = investigation(first, second, **pins)
+    if type(groups) is not list or not groups or sha(groups) != groups_pin:
+        raise ValueError("unbound context groups")
+    entries = {(e["source"], row["slot"]): e
+               for row in report["destinations"] for e in row["incoming"]}
+    used, sources, members, registered = set(), {}, set(), set()
+    items = []
+    for j, group in enumerate(groups):
+        if (type(group) is not dict or group.keys() != {"kind", "model", "cases", "arms"}
+                or any(type(group[k]) is not str or not group[k] for k in ("kind", "model"))
+                or type(group["cases"]) is not list or len(group["cases"]) != 2
+                or any(type(n) is not int or n < 0 for n in group["cases"])
+                or group["cases"][0] >= group["cases"][1]
+                or type(group["arms"]) is not list or len(group["arms"]) != 2
+                or any(type(a) is not list or len(a) != 2 or any(type(n) is not int for n in a)
+                       for a in group["arms"])):
+            raise ValueError("unrecognized context comparison")
+        before, after = group["arms"]
+        slots = before + after
+        tag = (group["kind"], group["model"])
+        keys = {(*tag, case) for case in group["cases"]}
+        if len(set(slots)) != 4 or used.intersection(slots) or members.intersection(keys):
+            raise ValueError("repeated outcome or history")
+        used.update(slots)
+        members.update(keys)
+        directions = [entries.get(pair) for pair in zip(before, after, strict=True)]
+        if any(not e or e["kind"] != group["kind"] for e in directions):
+            raise ValueError("wrong history direction")
+        registered.update(e["index"] for e in directions)
+        source = (group["kind"], *group["cases"])
+        sources.setdefault(source, []).append(j)
+        held = [e["index"] for e in directions if e["held"]]
+        # A held side suspends the entire claim. Keep every concern, including
+        # common failures and harms on the readable side of a broken pair.
+        stable = None
+        if not held:
+            stable = dict(both_met=[all(first["rows"][n]["goal"] == "met" for n in arm)
+                                    for arm in (before, after)],
+                          gains=[e["index"] for e in directions if "goal_gain" in e["first"]],
+                          losses=[e["index"] for e in directions if "goal_loss" in e["first"]])
+        items.append(dict(group=j, directions=[e["index"] for e in directions], held=held, joint=stable,
+                          concerns={area: {name: sorted(set(ns).intersection(slots)) for name, ns in flags.items()}
+                                    for area, flags in report["concerns"].items()}))
+    areas = {g["kind"] for g in groups}
+    if registered != {e["index"] for e in entries.values() if e["kind"] in areas}:
+        raise ValueError("missing member of a registered context family")
+    return dict(report=sha(report), groups=groups_pin, observations=items, sources=list(sources.values()))

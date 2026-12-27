@@ -1,6 +1,16 @@
 # When both replies fail, did the second get worse?
 
-## Current decision · Would anyone keep talking to this contact?
+## Current decision · Check both histories before crediting a conversational change
+
+**Prepared with scripted codes only.** A cue can improve the reply to one history and make the opposite history worse. The [paired review](../tools/portfolio_investigation.py) keeps both histories, two conditions and both readers together. Repeating a history on another model still counts as one source.
+
+Use `matched_histories` with the same original blank, ordered directions, reader pins and kinds as `investigation`. Supply the separately registered groups and their digest. The owner verifies their direction, speakers, source identity and appropriate change of interpretation against the locked evidence. Every direction of each selected family must appear exactly once. A missing, unread, disputed or uncertain endpoint suspends the whole comparison. The underlying report preserves adverse findings, including common failures and concerns on a held group. Even meeting the goal in both histories leaves voice, naturalness, appropriateness and harm to review.
+
+[Persona #510](https://github.com/Tran-Steven/llm/pull/510) registers 18 such groups across 14 source pairs. Four social pairs are used on two models. Thirteen pairs change visible history while preserving the last line. The remaining development pair changes only relationship evidence, so relationship fit must wait for the supported read. An injected gain and opposite loss survived together in 17 complete groups. The deliberately disputed eighteenth stayed suspended. A separate missing-endpoint check retained the other side's material harm. These are checks on accounting and cannot establish model quality.
+
+The 244 core and at most 20 conditional positions use 61 existing references and 243 directions. The blank preserves nine prior holds affecting 12 directions. The owner must verify the staged reads and independent transfer boundaries. No automatic selection, activation, spending or live authority.
+
+## Prior decision · Would anyone keep talking to this contact?
 
 **A technically successful change can still reduce trust.** The progress ledger can bind operator review to a changed revision or a narrower set of hypotheses. It cannot tell whether the reviewer's objective is worthwhile. A changed commit, a complete packet and a review signal cannot authorize a product claim. Keep [Persona #510](https://github.com/Tran-Steven/llm/pull/510) at investigation only.
 

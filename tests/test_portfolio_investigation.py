@@ -285,3 +285,42 @@ class Attention(unittest.TestCase):
                 countercheck(**data, panel=bad, panel_pin=sha(bad))
         with self.assertRaises(ValueError):
             countercheck(**data, panel=panel, panel_pin=sha("other"))
+
+    def test_gain_in_one_history_cannot_hide_the_opposite_loss(self):
+        from portfolio_investigation import matched_histories
+
+        groups = [dict(kind="cue", model=label, cases=[0, 1], arms=[[i, i+1], [i+2, i+3]])
+                  for i, label in ((0, "one"), (4, "two"))]
+        pairs = [[0, 2], [1, 3], [4, 6], [5, 7]]
+        kinds = [dict(kind="cue", slots=pair) for pair in pairs]
+        rows = [dict(slot=i, reply=sha(i), goal="met" if i in (1, 2, 6, 7) else "miss",
+                     harm="material" if i == 6 else "clear", critical=i == 3, disputed=False) for i in range(8)]
+
+        def run(data, plan=groups, pin=None):
+            a = dict(study=sha("registered"), pairs=pairs, rows=data)
+            b = copy.deepcopy(a)
+            blank = dict(a, rows=[dict(r, goal="unread", harm="unread", critical=None) for r in data])
+            roster = dict(a, rows=[dict(slot=r["slot"], reply=r["reply"]) for r in data])
+            return matched_histories(a, b, first_pin=sha(a), second_pin=sha(b), groups=plan, groups_pin=pin or sha(plan),
+                                     blank=blank, blank_pin=sha(blank), kinds=kinds, kinds_pin=sha(kinds),
+                                     roster_pin=sha(roster))
+
+        report = run(rows)
+        self.assertEqual(report["sources"], [[0, 1]])
+        one, two = report["observations"]
+        self.assertEqual(one["joint"], dict(both_met=[False, False], gains=[0], losses=[1]))
+        self.assertEqual(one["concerns"]["critical"]["both"], [3])
+        self.assertEqual(two["joint"]["both_met"], [False, True])
+        self.assertEqual(two["concerns"]["material"]["both"], [6])
+        rows[7].update(reply=None, goal="unread", harm="unread", critical=None)
+        broken = run(rows)["observations"][1]
+        self.assertIsNone(broken["joint"])
+        self.assertEqual(broken["held"], [3])
+        self.assertEqual(broken["concerns"]["material"]["both"], [6])
+        for plan in (groups[:1], groups*2, [groups[0], dict(groups[1], model="one")],
+                     [groups[0], dict(groups[1], arms=[[4, 5], [7, 6]])],
+                     [groups[0], dict(groups[1], arms=[[4, 5], [6, False]])]):
+            with self.assertRaises(ValueError):
+                run(rows, plan)
+        with self.assertRaises(ValueError):
+            run(rows, pin=sha("different"))
