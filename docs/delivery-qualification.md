@@ -2,6 +2,14 @@
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 
+## One authorization and later review · December 27, 2026 UTC
+
+**Prospective only. Retire the CPU stop test and isolated host for short fictional inference.** Keep the original attendance decisions closed. Both attendance stops together cost $0.291669 and produced no usable answers. The [Persona revision](https://github.com/Tran-Steven/llm/pull/510) uses existing terminal evidence to separate output integrity from operator presence. All 1,452 replies in six completed jobs appear in the terminal logs. No detached launch, delegation, credential change or new execution authority.
+
+Use the provider's [queue, timeout and attempt controls](https://huggingface.co/docs/hub/en/jobs-configuration#scheduling-timeout), one locked submission, the existing worker deadlines, [retained terminal output](https://huggingface.co/docs/hub/en/jobs-manage), an emergency owner stop and later reconciliation. No automatic resubmission even after a lost response. No reasoning wake loop. Full timeout cost and possible evidence loss must be acceptable. A runtime bound cannot enforce a per-job dollar ceiling. Require independent containment for larger exposure and recoverable checkpoints before paid training.
+
+Do Again receives vetted receipts after closure. [Compare supplied records](portfolio-severity.md#which-facts-changed-on-the-same-turn) mechanically, retain holds, then reason about the failure and the next decision. The [276-position plan](portfolio-severity.md#no-readings-after-the-setup-stop--december-27) stays unresolved. The historical qualification below remains evidence about a fallback only.
+
 ## One short independent stop · December 27, 2026 UTC
 
 **Offline preparation only. $0 spent. No authority to act.** The [CPU probe](https://github.com/Tran-Steven/llm/blob/26b4c2b8b5a40c6ff71f8e44004f31a4e4e06a36/docs/training/persona_causal_screen_20261226.md#next-decision) tests whether a supervisor can retain custody and cancel one verified job after the submitting process exits. Do Again has no provider credential, launch route, renewal, wake schedule or duty to confirm a person's presence.

@@ -1,5 +1,23 @@
 # When both replies fail, did the second get worse?
 
+## Which facts changed on the same turn?
+
+**December 27 · Use deterministic comparison before requesting a judgment.** In the [Persona offline changes](https://github.com/Tran-Steven/llm/pull/510), a preliminary selector avoided one historical substitution while inheriting a new wrong person after “with” in three name variants. The aggregate stayed at 36 unwanted items. Both mistakes would have been easy to miss by checking only the number of full answers.
+
+[`selection_changes`](../tools/portfolio_investigation.py) compares actual evidence identities within each question. Supply the frozen question key and two maps from question ID to the selected item IDs. Bind identity to the source, owner, version and field in that question. Keep the same history, user, eligibility and budget. An absent receipt remains unresolved. An empty verified selection is observable. Duplicate identities, unregistered rows and booleans fail validation. The tool returns the gained, lost, newly unwanted and removed items even on a double miss. Check timestamp, rendering, adverse disclosures and interpretation separately.
+
+| Matched application requests with 64 distractions | Required facts recovered / lost | Unwanted introduced / removed |
+| --- | ---: | ---: |
+| Earlier → revised, 34 exposed | 8 / 0 | 0 / 0 |
+| Earlier → revised, 40 now seen, 25 positive | 6 / 0 | 0 / 0 |
+| Earlier → revised, 114 constructed challenges | 33 / 0 | 0 / 36 |
+| Revised → positive BM25 top two, 34 exposed | 13 / 0 | 19 / 0 |
+| Revised → positive BM25 top two, 40 now seen | 11 / 1 | 39 / 0 |
+
+**Decision.** Retain the narrow change for development and reject the general BM25 replacement. It would look attractive by full coverage (32 → 48 of 59 positive requests). It also worsened at least one item on 47 of 74 turns, including 37 where coverage of the required set did not change. Thirteen turns gained a required item and introduced an unwanted one together. Ten of 15 negative turns gained an unwanted fact. These are changes to supplied inputs. No generated improvement or new independent confirmation follows.
+
+**What earns reasoning time.** Show one consequential conflict with its exact request, eligible record, selected version, prior utterance, alternative explanation and counterexample. Determine whether disclosure, missing evidence, speaker binding, interpretation or response choice calls for a different intervention. Stop expanding retrieval when the necessary facts were already present. The [equal-cost comparison](#does-adapting-the-review-order-pay) still gives no adaptive advantage. There is no demonstrated advantage over a small deterministic set difference for this check either. Do Again adds reproducible triage and continuity across comparisons. It should neither poll a healthy worker with reasoning calls nor autonomously approve another rental.
+
 ## No readings after the setup stop · December 27
 
 **Leave every prospective result open.** The [single A100 attempt](https://github.com/Tran-Steven/llm/blob/4010e1a4b8b0c53ee09767785bf9c052d901bed6/docs/training/persona_integrated_screen_20261226.md#what-the-evidence-permits) ended before any recorded model request. Keep all 276 positions unresolved, including the 96 endpoints of the 48 independent comparisons. Of the 596 overlapping directions, 388 require two new answers and 138 require one. The 70 historical-only directions supply no new evidence. Keep the 56 references and seven inherited holds affecting 41 directions.

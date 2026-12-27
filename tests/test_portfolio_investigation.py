@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from portfolio_investigation import investigation, section, sha
+from portfolio_investigation import investigation, section, selection_changes, sha
 
 
 def example():
@@ -30,6 +30,27 @@ def example():
 
 
 class Investigation(unittest.TestCase):
+    def test_same_counts_can_hide_a_different_owner_or_an_unnecessary_disclosure(self):
+        keys = [dict(id=8, need=[1, 2, 3], allow=[4]), dict(id=2, need=[], allow=[])]
+        changed, negative = selection_changes(keys, {2: [], 8: [1, 5, 4]}, {8: [2, 6], 2: [9]})
+        self.assertEqual(changed, dict(id=8, gained=[2], lost=[1], introduced=[6], removed=[5],
+                                       missing=[1, 3], extra=[6]))
+        self.assertEqual(negative["introduced"], [9])
+        self.assertEqual(negative["missing"], [])
+        reversed_row = selection_changes(keys, {8: [2, 6]}, {8: [1, 5, 4]})[0]
+        self.assertEqual(reversed_row["lost"], changed["gained"])
+        self.assertEqual(reversed_row["introduced"], changed["removed"])
+
+    def test_unavailable_selection_and_invalid_keys_never_count_as_a_clean_change(self):
+        keys = [dict(id=1, need=[1], allow=[]), dict(id=2, need=[], allow=[])]
+        self.assertEqual(selection_changes(keys, {2: []}, {1: [1], 2: None}),
+                         [dict(id=1, missing_receipt=["before"]), dict(id=2, missing_receipt=["after"])])
+        for before in ({True: []}, {1: [1, 1]}, {1: [-1]}, {1: [False]}, {3: []}, {1: ""}):
+            with self.assertRaises(ValueError):
+                selection_changes(keys, before, {})
+        with self.assertRaises(ValueError):
+            selection_changes(keys + keys, {}, {})
+
     def test_separate_changes_and_keep_every_held_lead(self):
         report = investigation(**example())
         self.assertEqual(report["by_kind"]["model"], dict(directions=4, held=3, new_critical=1, two_clear_misses=1))

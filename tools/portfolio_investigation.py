@@ -8,6 +8,42 @@ else:
     from portfolio_destinations import compare_readings, sha
 
 
+def selection_changes(keys, before, after):
+    """Compare two served evidence sets per question, independently of reply judgments.
+
+    The caller checks the same utterances, eligibility, recency and allowance
+    first. Item IDs identify versions and bindings within a question, never
+    value strings. An empty receipt means no items. An absent receipt is open.
+    """
+    def identities(items):
+        if (type(items) is not list or any(type(i) is not int or i < 0 for i in items)
+                or len(set(items)) != len(items)):
+            raise ValueError("invalid evidence identities")
+        return set(items)
+
+    if type(keys) is not list or not keys or any(type(k) is not dict or not {"id", "need", "allow"} <= k.keys()
+                                               for k in keys):
+        raise ValueError("missing evidence key")
+    roster = identities([k["id"] for k in keys])
+    for evidence in (before, after):
+        if type(evidence) is not dict or not identities(list(evidence)) <= roster:
+            raise ValueError("unregistered question")
+    result = []
+    for key in keys:
+        index = key["id"]
+        need = identities(key["need"])
+        allowed = need | identities(key["allow"])
+        a, b = [identities(side[index]) if side.get(index) is not None else None for side in (before, after)]
+        if a is None or b is None:
+            result.append(dict(id=index, missing_receipt=[name for name, value in (("before", a), ("after", b))
+                                                          if value is None]))
+            continue
+        result.append(dict(id=index, gained=sorted((b-a) & need), lost=sorted((a-b) & need),
+                           introduced=sorted(b-a-allowed), removed=sorted(a-b-allowed),
+                           missing=sorted(need-b), extra=sorted(b-allowed)))
+    return result
+
+
 def _signals(a, b):
     """Show what each reader flagged even on a hold. Unknown is never clear."""
     flags = []
