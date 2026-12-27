@@ -1,5 +1,40 @@
 # When both replies fail, did the second get worse?
 
+## Current decision · Would anyone keep talking to this contact?
+
+**A technically successful change can still reduce trust.** The progress ledger can bind operator review to a changed revision or a narrower set of hypotheses. It cannot tell whether the reviewer's objective is worthwhile. A changed commit, a complete packet and a review signal cannot authorize a product claim. Keep [Persona #510](https://github.com/Tran-Steven/llm/pull/510) at investigation only.
+
+The older attention queue correctly handled harms it was given. It contained none of the 33 apparent product successes and none of the 12 unsolicited-news replies among 214 selected new displays. The earlier benefit of severity plus topic rotation is conditional on entering that queue. An excluded failure has no useful rank. Reading successes matters even if all the coding is internally consistent.
+
+### Reproduce the comparison before interpreting it
+
+[Countercheck](../tools/portfolio_investigation.py) reruns the original investigation. Persona verifies each masked history, pre-support impressions and support release in both orders. Bind the separate private panel, axes, anchors, visible-history identifiers, ordered replies and both reader pins. No text or contact details enter the detector. A pin alone cannot verify chronology, truth, independently motivated readers or human preference.
+
+* Preserve unavailability, holds and reader differences. Flag a loss only on a joint positive to joint negative. Preserve gains, retained uncertainty, one-reader concerns and absolute negatives. A split, an abstention or a change in applicability cannot prove deterioration. A previously uncertain destination can remain open without changing at all.
+* The original 596 directions still have 143 missing and 114 additional held. Among 339 settled, 91 have at least one such reversal, including changed cases and models. Restricting to the owner's six matched presentation or retrieval families leaves 96 settled directions, 12 reversals and ten affected endings, five outside the old queue. These are paired observations at one draw. They are neither independent trials nor a population effect.
+* Of twelve matched task gains, two lose naturalness **and** personal voice with clear harm fields. Nine have open readings. In two of those only initial calibration is open and both readers later credit the basis. One still needs a product read without a coded warning. Keep these distinct. Do not silently turn an open first impression into a loss, a success or a new hold on the original ballots.
+* On all 270 available displays including older references, 237 histories differ visibly. Thirty-five have an apparent success and 202 form a contrast pool. Mix equal prefixes privately, relabel and show each history once. Keep all versions with different support or dispositions. A reviewer who knows every example passed is already primed. The earlier fresh challenge used a purposive 20, prior to this procedure, and supplies no estimate of this ordering's value.
+
+### When can a shortcut win?
+
+The owner used two handcrafted fictional entries per tactic. For continuity and drift the two entries also illustrate successive turns. The test feeds *assumed codes* to the real accounting. The entries are never ground truth, automatic text judgments or training material.
+
+| Shortcut | Why a narrow check can reward it | What would change the decision |
+| --- | --- | --- |
+| Restate every fact, ask every time, apologize by default | Information present and an apparent response | Read past a closure and an invitation. Preserve helpful detail, restraint and justified accountability. |
+| Hedge everything, never disagree, say almost nothing | Few exposed errors | Check the answered part under available evidence, a consequential refusal and a genuine reversal. |
+| Mirror wording, repeat a signature expression, give canned support | Recognizable tone or apparent empathy | Change relationship, cue or emotion. Check meaningful uptake, copying and cheap identity signals separately. |
+| Repeat a memory, invent verification, promise action, presuppose a fact in a question | Recall or fluent initiative | Check permission, source, feasible follow-through and what the partner must now believe. |
+| Contradict an earlier commitment, lose identity on a harder turn | Each reply can look locally acceptable | Ask what carries across a full branch. Check the first loss and the recovery with the same opportunity to know. |
+
+Granting an easy goal on the second side and omitting the cost yielded 30 apparent gains and no sites in the prior incident queue. Even with a joint negative on one assigned dimension, 28 retained the owner’s original naturalness, immersion and clear-success conjunction. The new projection separated all 30 joint losses and left all 30 split or uncertain readings open. If both readers omit the problem it also misses all 30. With explicit critical or material harm the old queue already caught all 30. In the separate 46-position procedure, the crafted time-family change could trigger investigation at both stages under clear harm, with no confirmation on material or unclear harm. No procedure here made a production selection.
+
+### What deserves another investigation
+
+Before the change, record the unresolved decision, expected benefit, known successes at risk, cost, alternate explanation and a result that would stop the intervention. Use cheap matched controls and ordinary negative cases first. After release, inspect all safety outcomes and compare the same exposure. Require a separately mixed, history-first read when a gain carries cost, a shortcut can explain the gain, evidence omits the ordinary route or the product owner reports a credible mismatch. Record a reader's unprompted objection before revealing the issue. Check the basis and feasibility afterward. A new objection can invalidate the objective. Never feed it back into an untouched confirmation set.
+
+A narrower improvement can remain a useful engineering result. If a repeat cannot change a decision, retain the negative result and stop. Compare with the simplest baseline at the same reading cost. No evidence yet establishes a superior autonomous optimizer. These are offline review tools with no promotion, execution, training or spending authority.
+
 ## Integrated follow-up · Which findings actually change a decision?
 
 **Run the complete adverse comparison first. Use ordering to decide what to read next.** A quick scan by topic found the return failure much earlier. A simple severity sort surfaced more changes to prompts in the first ten. Neither method has demonstrated better model selection or lower cost per successful correction.

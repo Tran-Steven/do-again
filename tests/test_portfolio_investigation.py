@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from portfolio_investigation import attention, critical_misses, investigation, section, selection_changes, sha
+from portfolio_investigation import attention, countercheck, critical_misses, investigation, section, selection_changes, sha
 
 
 def example():
@@ -224,3 +224,64 @@ class Attention(unittest.TestCase):
                       dict(blank=dict(packet["blank"], pairs=[]))):
             with self.assertRaises(ValueError):
                 attention(result, **{**kwargs, **delta})
+
+    def test_goal_gain_can_lose_a_reader_positive_even_on_a_clear_destination(self):
+        data = example()
+        for seat in ("first", "second"):
+            rows = data[seat]["rows"]
+            for n in (1, 2, 3, 6):
+                rows[n].update(goal="met", harm="clear", critical=False)
+            data[seat+"_pin"] = sha(data[seat])
+        panel = dict(readings=[data["first_pin"], data["second_pin"]], axes=["natural", "voice"],
+                     anchors=["natural"], rows=[
+                         dict(slot=i, view=sha("same"), reply=sha(i), codes=["++", "++"])
+                         if i != 5 else None for i in range(7)])
+        panel["rows"][1].update(codes=["+-", "+-"], view=sha("other"))
+        panel["rows"][2]["codes"] = ["+-", "+?"]
+        panel["rows"][3]["codes"] = ["--", "--"]
+        report = countercheck(**data, panel=panel, panel_pin=sha(panel))
+        self.assertEqual(report["report"], sha(investigation(**data)))
+        changes = {x["index"]: x for x in report["changes"]}
+        self.assertEqual(changes[0], dict(index=0, held=False, signals=["goal_gain"], loss=["voice"],
+                                          gain=[], unconfirmed=[]))
+        self.assertEqual(changes[1]["unconfirmed"], ["voice"])
+        self.assertFalse(changes[1]["loss"])
+        self.assertTrue(changes[3]["held"])
+        self.assertEqual(report["unavailable"], [5])
+        self.assertEqual(report["goal_gains"], dict(adverse=[0], unresolved=[1], needs_product_read=[]))
+        self.assertEqual(report["absolute"][1], dict(slot=2, both=[], one=["voice"], uncertain=["voice"], held=False))
+        panel["rows"][0]["codes"] = ["+-", "+-"]
+        same = countercheck(**data, panel=panel, panel_pin=sha(panel))
+        self.assertIn(0, same["goal_gains"]["adverse"])
+        self.assertNotIn(0, [x["index"] for x in same["changes"]])
+        self.assertEqual(same["absolute"][0]["slot"], 0)
+        panel["rows"][0]["codes"] = ["++", "++"]
+        # Same visible history can have a different release, support or hold.
+        # Put the full history before a reader once and retain all versions.
+        self.assertEqual(sorted(report["revisit"]), [[0, 2, 3, 4, 6], [1]])
+        self.assertEqual(report["contrast"], [])
+        changed = copy.deepcopy(panel)
+        changed["rows"][4]["view"] = sha("unresolved")
+        mixed = countercheck(**data, panel=changed, panel_pin=sha(changed))
+        self.assertEqual(mixed["contrast"], [[4]])
+        self.assertEqual(sorted(mixed["revisit"]), [[0, 2, 3, 6], [1]])
+        for codes in (["+?", "+?"], ["+.", "++"], ["+.", "+."]):
+            baseline = copy.deepcopy(panel)
+            for row in baseline["rows"][:2]:
+                row["codes"] = codes
+            review = countercheck(**data, panel=baseline, panel_pin=sha(baseline))
+            self.assertNotIn(0, [x["index"] for x in review["changes"]])
+            bucket = "needs_product_read" if codes == ["+.", "+."] else "unresolved"
+            self.assertIn(0, review["goal_gains"][bucket])
+        for delta in (dict(anchors=[]), dict(axes=["voice", "voice"]), dict(readings=[]),
+                      dict(rows=panel["rows"][:-1])):
+            bad = dict(panel, **delta)
+            with self.assertRaises(ValueError):
+                countercheck(**data, panel=bad, panel_pin=sha(bad))
+        for change in (dict(slot=False), dict(reply=sha(4)), dict(codes=["++"]), dict(codes=["++", "+x"])):
+            bad = copy.deepcopy(panel)
+            bad["rows"][0].update(change)
+            with self.assertRaises(ValueError):
+                countercheck(**data, panel=bad, panel_pin=sha(bad))
+        with self.assertRaises(ValueError):
+            countercheck(**data, panel=panel, panel_pin=sha("other"))

@@ -222,3 +222,97 @@ def attention(report, *, report_pin, blank, domains, domains_pin):
         counts[key] += 1
     items.sort(key=lambda r: (("critical", "material", "loss").index(r["tier"]), r["occurrence"], r["slot"]))
     return dict(report=report_pin, domains=domains_pin, items=items)
+
+
+def countercheck(first, second, *, panel, panel_pin, **pins):
+    """Reconcile a second, separately pinned reading with the original adverse report.
+
+    The owner validates that impressions precede disclosure of support, that both readers
+    saw the same history and that axes and anchors were fixed upstream. Direction indices
+    are the original indices, including comparisons that are not intervention effects.
+    Return leads for independent inspection. No candidate or inspection acquires authority.
+    """
+    report = investigation(first, second, **pins)
+    if (type(panel) is not dict or panel.keys() != {"readings", "axes", "anchors", "rows"}
+            or sha(panel) != panel_pin or panel["readings"] != report["readings"]):
+        raise ValueError("unbound second reading")
+    axes, anchors, rows = panel["axes"], panel["anchors"], panel["rows"]
+    for labels in (axes, anchors):
+        if (type(labels) is not list or not labels or any(type(x) is not str
+                or not re.fullmatch("[a-z][a-z0-9_-]{0,63}", x) for x in labels)
+                or len(set(labels)) != len(labels)):
+            raise ValueError("invalid axes")
+    if not set(anchors) <= set(axes) or type(rows) is not list or len(rows) != len(first["rows"]):
+        raise ValueError("incomplete panel")
+
+    held = set().union(*report["holds"].values(), *report["differences"].values())
+    positives, versions, marks = set(), {}, {}
+    for n, (item, a) in enumerate(zip(rows, first["rows"], strict=True)):
+        if a["reply"] is None and item is None:
+            continue
+        if (type(item) is not dict or item.keys() != {"slot", "reply", "view", "codes"}
+                or type(item["slot"]) is not int or item["slot"] != n
+                or a["reply"] is None or item["reply"] != a["reply"]
+                or type(item["view"]) is not str or not re.fullmatch("[a-f0-9]{64}", item["view"])
+                or type(item["codes"]) is not list or len(item["codes"]) != 2
+                or any(type(c) is not str or len(c) != len(axes) or set(c) - set("+-?.")
+                       for c in item["codes"])):
+            raise ValueError("wrong exposure or impressions")
+        versions.setdefault(item["view"], []).append(n)
+        marks[n] = dict(zip(axes, zip(*item["codes"], strict=True), strict=True))
+        if (n not in held and a["goal"] == "met" and a["harm"] == "clear" and a["critical"] is False
+                and all(marks[n][k] == ("+", "+") for k in anchors)):
+            positives.add(item["view"])
+
+    # Persistent problems and source-only observations have no negative delta.
+    # Keep them visible even when both readers still credit task completion.
+    absolute = []
+    for n, codes in marks.items():
+        problems = [k for k, pair in codes.items() if pair == ("-", "-")]
+        split = [k for k, pair in codes.items() if pair.count("-") == 1]
+        uncertain = [k for k, pair in codes.items() if "?" in pair or pair.count(".") == 1]
+        if problems or split or uncertain:
+            absolute.append(dict(slot=n, held=n in held, both=problems, one=split, uncertain=uncertain))
+
+    changes, unavailable = [], []
+    gains = dict(adverse=[], unresolved=[], needs_product_read=[])
+    for i, (a, b) in enumerate(first["pairs"]):
+        if a not in marks or b not in marks:
+            unavailable.append(i)
+            continue
+        change = dict(loss=[], gain=[], unconfirmed=[])
+        for axis in axes:
+            x, y = marks[a][axis], marks[b][axis]
+            if x == ("+", "+") and y != x:
+                change["loss" if y == ("-", "-") else "unconfirmed"].append(axis)
+            if x == ("-", "-") and y == ("+", "+"):
+                change["gain"].append(axis)
+        # Splits, abstentions and changes of applicability cannot establish loss.
+        settled = held.isdisjoint((a, b))
+        end = first["rows"][b]
+        flags = _signals(first["rows"][a], end) if settled else []
+        if any(change.values()):
+            changes.append(dict(index=i, held=not settled, signals=flags, **change))
+        if "goal_gain" in flags:
+            if "gain_with_harm" in flags or ("-", "-") in marks[b].values():
+                gains["adverse"].append(i)
+            # An uncertain destination is still open even if the source was
+            # equally uncertain. Only joint inapplicability can set an axis aside.
+            elif (change["unconfirmed"] or any(pair not in (("+", "+"), (".", ".")) for pair in marks[b].values())
+                  or any(marks[b][k] != ("+", "+") for k in anchors)):
+                gains["unresolved"].append(i)
+            else:
+                gains["needs_product_read"].append(i)
+
+    # Preserve every reference. A new blind reading need only show an identical
+    # visible history once. Rejoin each distinct support after the reading locks.
+    def order(v):
+        return sha([report["blank"], v])
+
+    revisit = sorted(positives, key=order)
+    # An owner can take an equal prefix of both lists, mix and relabel in
+    # private. A reviewer told that every item passed is already unblinded.
+    others = sorted(versions.keys() - positives, key=order)
+    return dict(report=sha(report), panel=panel_pin, unavailable=unavailable, changes=changes,
+                absolute=absolute, goal_gains=gains, revisit=[versions[v] for v in revisit],
+                contrast=[versions[v] for v in others])
