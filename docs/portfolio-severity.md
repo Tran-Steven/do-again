@@ -1,5 +1,19 @@
 # When both replies fail, did the second get worse?
 
+## Separate selection from conversational success · December 27
+
+**Keep the original 596 comparisons and the ten new directions separate.** The [Persona comparison](https://github.com/Tran-Steven/llm/pull/510) retains 276 positions, 56 historical references and seven earlier holds. None of its inputs changed under the latest selector. The complementary study adds 20 calls only on the control. No live replies, grading, inference, spending or promotion follow from this review.
+
+The [item comparison](../tools/portfolio_investigation.py) found one further required fact gained on each exposed set without a lost requirement or an added story fact. The final application supplied 24/34 and 10/25 fully. The independent first result remains 4/25. The development panel of 64 yielded 14 gained facts, six unwanted additions removed and no losses against the previous selector. Same-author variants have shared wording and were inspected. They cannot supply independent confirmation.
+
+**After authorization, recovery and separate masked readings only**
+
+1. Verify the owner’s original blank, both signed readings, ordered directions, support, prior disputes and independent chronology. Use [reversal_review](../tools/portfolio_reversals.py) only for the original study. Require headroom and repairs on both sides of the assignment and recipient changes. Never pool exposure to repeated tasks into a vote.
+2. Use [investigation](../tools/portfolio_investigation.py) on the separate selection ballot, its own kinds and five matching pins. The owner’s rows retain global IDs 332–351 in order. Add 332 to a local ballot slot to find the global row. Pair order is always original → corrected, even when the corrected prompt ran first. The masked order remains private. Keep missing, skipped, blocked, invalid, censored and failed dispositions in the owner’s record. Absent replies must stay ungraded.
+3. Check the visible exchange before support. Distinguish new harm on two misses, a factual gain with a social loss, a dispute and a real joint repair. Track attribution, uptake, uncertainty, disclosure, recurrence, naturalness and latency separately. A documented retrieval failure calls for an application fix. A response that ignored correct evidence calls for a different investigation. Supply only the smallest decisive conflict to a reader. A tie with no room for improvement is inconclusive.
+
+**Disconnected check.** Both formats reproduced from the same scripted worker journal. The initial global numbering was incompatible with the reader’s required zero-based slots. A sealed one-to-one mapping now preserves the original numbering and supplies local indices to the existing reader. Injected labels exposed a goal gain with material harm, a critical regression hidden by two clear misses and a disagreement that withheld the pair. These were fixtures. No change to the reader’s rules, paid service or additional reasoning call was needed.
+
 ## Which facts changed on the same turn?
 
 **December 27 · Use deterministic comparison before requesting a judgment.** In the [Persona offline changes](https://github.com/Tran-Steven/llm/pull/510), a preliminary selector avoided one historical substitution while inheriting a new wrong person after “with” in three name variants. The aggregate stayed at 36 unwanted items. Both mistakes would have been easy to miss by checking only the number of full answers.
