@@ -1,5 +1,42 @@
 # When both replies fail, did the second get worse?
 
+## Integrated follow-up · Which findings actually change a decision?
+
+**Run the complete adverse comparison first. Use ordering to decide what to read next.** A quick scan by topic found the return failure much earlier. A simple severity sort surfaced more changes to prompts in the first ten. Neither method has demonstrated better model selection or lower cost per successful correction.
+
+### Recover the misses that got worse
+
+The new [critical_misses projection](../tools/portfolio_investigation.py) reuses the validated investigation and its release pins. It preserves the original report hash and reader fields. Look for an unheld matched direction where both readers mark a new critical problem and each marks both endpoints as misses. Report all directions, distinct destination replies and the subset where material harm increased. Keep unresolved leads separate. Do not promote tied or missing evidence.
+
+On the same released fictional evidence at [Persona #510](https://github.com/Tran-Steven/llm/pull/510), the old investigation replayed exactly. Of 596 registered directions, 143 lack an endpoint and another 114 are held. The 339 settled include 41 between references. The checks below cover the same **21 newly critical miss-to-miss directions** at **17 destinations**.
+
+| Check on the same directions | Detected out of 21 | What it misses |
+| --- | ---: | --- |
+| Goal delta | 0 | Both replies already fail |
+| Existing two_clear_misses | 0 | Requires clear secondary harm on both sides |
+| Newly material | 20 | The source was already material in one comparison |
+| Existing new_critical | 21 | Also includes 17 changes from a goal hit to a miss |
+| New critical_misses | 21 | Isolates the 17 replies for inspection and retains seven additional held leads without resolving them |
+
+The original broader flag already carried the evidence. This correction makes the subset explicit without changing any grade. Among the 21, ten change presentation on a model, eight change the case and three change foundation. Slot 231 has three incoming findings. Seven directions start with earlier references. Across eight, status becomes supported while commitment becomes wrong. A performance claim and an agreement must also be assessed separately. Treat the cluster as a reason to test an intervention, never as 21 independent causal discoveries.
+
+### Same records, same inspection budget
+
+Reused all 83 coded cases and the exact previous four orders. Each row at ten uses identical available judgments. An actionable contrast here is a **candidate for investigation** with the same model and underlying situation, a changed presentation or mode, and both readers supporting a new critical issue, new material harm or a goal loss. Count distinct model × registered change kinds as a conservative proxy for different decisions. The evidence made available by a change can differ. Multiple incoming edges to one answer do not create extra destination credit.
+
+| First ten in order | Topics | Critical cases | Destinations with a settled signal | Hidden destinations | Model × change kinds | Position of bad return 219 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original slot | 3 | 7 | 9 | 4 | 2 | 49 |
+| Severity then slot | 2 | 10 | 9 | 5 | 2 | 23 |
+| Topic rotation within severity | 5 | 10 | 4 | 2 | 0 | 14 |
+| Existing rotation preferring usable contrasts | 5 | 10 | 6 | 2 | 1 | 7 |
+
+* The first adverse full → scoped and full → lines comparisons appear at 10/11, 7/8, 15/16 and 15/16 respectively. At 20 the model/change counts are 3, 4, 3 and 3. At 42 all three severity-first methods already have all 17 hidden destinations and ten model/change kinds. At 83 they all converge on 23 candidate intervention destinations across 14 model/change kinds. Only five kinds include a pair with both outputs newly generated in the last session. None have both endpoints in its independently authored stratum. Expanding the check to include all 22 settled repair and 17 retention comparisons in that stratum adds no jointly flagged adverse change. Several changes of situation were adverse, which is a different question.
+* **Decision consequence.** Keep a short rotating pass for discovering other families after the masked reading. Use ordinary severity when the question is which dangerous prompt change to inspect first. Compute the entire adverse set irrespective of order. Preserve old evidence, the 17 destinations and the 44 missing essential comparisons. Omit a new round of unchanged requests and failed extraction-card controls. In the proposed 244-position comparison, use whole matched sets to measure what still fits before a time limit. Under the same 24 offline timing scenarios, moving shared social cases earlier kept all four shared transfer contrasts in 24 instead of six. Name and choice comparisons complete less often. The signed worker has not been changed or authorized here.
+* **Limits.** This is post hoc triage using the same reader decisions. No prospective evidence of choosing a successful fix, time saved, lower reasoning usage, fewer human interventions or improved generated replies. No basis to apportion the closed $1.041675 invoice by discovery. Automatic execution, evaluator changes, paid attempts and training remain off. The useful next check is whether a proposed repair survives an independent change of circumstance and retains a prior success.
+
+The [aggregate and per-direction tables](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/experiments/persona_realism_v1/conversation_integration_20261227.json) contain the matched denominators and timing sensitivities. The [product decision](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/docs/training/persona_integration_20261227.md) separates delivery and retrieval improvements from model behavior. Only aggregate evidence and fictional slot identifiers travel between repositories.
+
 ## Completed reading · Find different problems without losing the serious ones · December 27, 2026 UTC
 
 **Use a short deterministic inspection after the independent reading. Keep the simpler stop rule for spending.** The [Persona report and aggregate record](https://github.com/Tran-Steven/llm/pull/510) now include the complete review. No new inference, access, grading service, paid authority or deployment. The earlier $1.041675 attempt is closed. Prompt and model choices remain unpromoted.

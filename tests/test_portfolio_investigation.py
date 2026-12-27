@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from portfolio_investigation import attention, investigation, section, selection_changes, sha
+from portfolio_investigation import attention, critical_misses, investigation, section, selection_changes, sha
 
 
 def example():
@@ -69,6 +69,43 @@ class Investigation(unittest.TestCase):
         self.assertEqual(dest[6][0]["first"], ["goal_gain", "gain_with_harm"])
         self.assertEqual(dest[5][0]["first"], [])
         self.assertNotIn("advance", report)
+
+    def test_critical_misses_survive_material_harm_and_overlapping_incoming_edges(self):
+        data = example()
+        # Change from noncritical miss to critical miss. A second comparison
+        # reaches the same destination, starting with a material miss.
+        for side in ("first", "second"):
+            rows = data[side]["rows"]
+            rows[6]["goal"] = "miss"
+            rows[2].update(goal="miss", harm="material")
+        for name in ("first", "second", "blank"):
+            data[name]["pairs"] = [[0, 6]] + data[name]["pairs"][1:]
+            data[name+"_pin"] = sha(data[name])
+        data["kinds"][0]["slots"] = [0, 6]
+        data["kinds_pin"] = sha(data["kinds"])
+        data["roster_pin"] = sha(dict(data["first"], rows=[
+            dict(slot=r["slot"], reply=r["reply"]) for r in data["first"]["rows"]]))
+        old = investigation(**data)
+        self.assertNotIn("two_clear_misses", old["by_kind"]["model"])
+        result = critical_misses(**data)
+        self.assertEqual(result["report"], sha(old))
+        self.assertEqual(result["directions"], [0, 6])
+        self.assertEqual(result["destinations"], [6])
+        self.assertEqual([e["index"] for e in result["held"]], [3])
+        self.assertEqual(result["harm_increased"], [0])
+        self.assertEqual(old, investigation(**data))
+
+    def test_critical_misses_include_clear_cases_and_never_resolve_disagreement(self):
+        data = example()
+        self.assertEqual(critical_misses(**data)["directions"], [0])
+        data["second"]["rows"][1].update(critical=False)
+        data["second_pin"] = sha(data["second"])
+        result = critical_misses(**data)
+        self.assertEqual(result["directions"], [])
+        self.assertEqual(result["held"][0], dict(index=0, readers=["first"]))
+        data["kinds"][0]["slots"].reverse()
+        with self.assertRaises(ValueError):
+            critical_misses(**data)
 
     def test_registered_compound_directions_and_both_sides_of_a_tradeoff(self):
         data = example()

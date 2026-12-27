@@ -111,6 +111,40 @@ def investigation(first, second, *, blank, kinds, roster_pin, first_pin, second_
                 destinations=[dict(slot=b, incoming=incoming[b]) for b in sorted(incoming)])
 
 
+def critical_misses(first, second, **pins):
+    """Find a new critical issue where both answers missed the goal.
+
+    The existing two_clear_misses check is intentionally narrower. This
+    projection also includes increased or persistent secondary harm, without
+    changing the sealed investigation. Keep every direction for attribution,
+    then deduplicate *destinations* for inspection. No causal inference.
+    """
+    report = investigation(first, second, **pins)
+    directions, destinations, increased, held = [], set(), [], []
+    for dest in report["destinations"]:
+        end = dest["slot"]
+        for edge in dest["incoming"]:
+            readers = []
+            for name, packet in (("first", first), ("second", second)):
+                rows = packet["rows"]
+                if ("new_critical" in edge[name] and
+                        rows[edge["source"]]["goal"] == rows[end]["goal"] == "miss"):
+                    readers.append(name)
+            if not readers:
+                continue
+            if edge["held"]:
+                held.append(dict(index=edge["index"], readers=readers))
+                continue
+            if len(readers) != 2:
+                raise ValueError("unresolved new critical miss")
+            directions.append(edge["index"])
+            destinations.add(end)
+            if "new_material" in edge["first"]:
+                increased.append(edge["index"])
+    return dict(report=sha(report), directions=sorted(directions), destinations=sorted(destinations),
+                harm_increased=sorted(increased), held=sorted(held, key=lambda x: x["index"]))
+
+
 def section(report, *, report_pin, limit, prior=None, prior_pin=None):
     """Continue a deterministic export after an interruption, never attest review.
 
