@@ -327,6 +327,38 @@ class Attention(unittest.TestCase):
 
 
 class ConversationReview(unittest.TestCase):
+    def test_gains_from_one_failure_share_a_source_and_retain_other_comparisons(self):
+        from portfolio_investigation import CONVERSATION_AXES, conversation_review, gain_context
+
+        # The first two gains only undo a regression. One has another, disputed control.
+        pairs = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [4, 1], [4, 3], [5, 2]]
+        rows = [dict(slot=i, reply=sha(i), goal="miss" if i in (1, 5) else "met",
+                     harm="material" if i == 1 else "clear", critical=False, disputed=i == 4)
+                for i in range(6)]
+        packet = dict(study=sha("triangle"), pairs=pairs, rows=rows)
+        blank = dict(packet, rows=[dict(r, goal="unread", harm="unread", critical=None) for r in rows])
+        roster = dict(packet, rows=[dict(slot=r["slot"], reply=r["reply"]) for r in rows])
+        kinds = [dict(kind="voice", slots=pair) for pair in pairs]
+        marks = [dict(slot=i, reply=r["reply"], view=sha([i]), codes=["+"*9]*2)
+                 for i, r in enumerate(rows)]
+        panel = dict(readings=[sha(packet)]*2, axes=list(CONVERSATION_AXES),
+                     anchors=["natural", "immersion"], rows=marks)
+        pins = dict(first_pin=sha(packet), second_pin=sha(packet), panel=panel, panel_pin=sha(panel),
+                    groups=None, groups_pin=None, blank=blank, blank_pin=sha(blank), kinds=kinds,
+                    kinds_pin=sha(kinds), roster_pin=sha(roster))
+        original = conversation_review(packet, packet, **pins)
+        result = gain_context(packet, packet, **pins)
+        self.assertEqual(result["review"], sha(original))
+        self.assertEqual([(x["source"], [g["index"] for g in x["gains"]]) for x in result["sources"]],
+                         [(1, [3, 4]), (5, [7])])
+        self.assertEqual(result["sources"][0]["gains"][1]["alternatives"], [
+            dict(origin=0, to_source=0, to_target=2), dict(origin=4, to_source=5, to_target=6)])
+        self.assertEqual(result["sources"][1]["gains"][0]["alternatives"], [])
+        self.assertEqual([original["directions"][j]["state"] for j in (0, 2, 5, 6)],
+                         ["adverse", "inspect", "withheld", "withheld"])
+        with self.assertRaises(ValueError):
+            gain_context(packet, packet, **dict(pins, panel_pin=sha("different")))
+
     def test_first_view_qualifies_both_histories_even_if_all_tasks_met(self):
         from portfolio_investigation import CONVERSATION_AXES, conversation_review
 

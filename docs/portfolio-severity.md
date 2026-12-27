@@ -1,6 +1,18 @@
 # When both replies fail, did the second get worse?
 
-## Current decision · Qualify factual gains against the first reading
+## Current decision · Trace an apparent gain back to the original alternative
+
+The [Persona comparison](https://github.com/Tran-Steven/llm/pull/510) completed under Persona `59efc0b4` and Do Again `9e0bc5dc`. One attempt, no retry, **$0.958341 prepaid** and **$0** remaining authority. The 241 new displays, two length censors, 17 skipped core positions, 20 closed conditional positions and 61 saved replies remain distinct. The final period invoice is separate. No action or service is enabled by this review.
+
+The original [joint review](../tools/portfolio_investigation.py) kept 141 directions withheld, 39 adverse, 56 unresolved and 23 for inspection. No history comparison cleared both sides across 18 groups and 14 source pairs. Among 118 non-withheld directions, 11 lost a goal and three introduced critical harm. Fifteen of 26 common misses retained critical harm. Six joint first-impression losses on held directions remain visible in addition to 13 on non-held directions. The two masked readers were separate Codex contexts. Their judgments are not independent human preferences.
+
+**What a simpler count missed.** Sixteen apparent goal gains had 16 different destinations, but only 13 starting replies. Five gains still had adverse first impressions and nine were unresolved. The two left for inspection shared one response that trivialized grief. A comparison with no writing examples had already met the goal. Both changes recovered from the harm introduced by one set of examples. One recovery also repeated a whole normalized example. Four reasoning gains came from two familiar delivery problems. None of this demonstrates repeatable improvement over the simplest alternative.
+
+After sealing the result, [`gain_context`](../tools/portfolio_investigation.py) reproduced the original review digest and linked each such gain to its exact starting slot and all registered alternatives with directions to both endpoints. Check those original decisions, including holds. No invented baseline, new grade, automatic success or statistical independence follows. The direct links can expose an apparent improvement over a self-inflicted failure. Simple counting by unique starting slot already finds overlap. Distinct sources may still share a situation and independent review of the actual conversation remains necessary. No learned prioritization advantage is established.
+
+**Next decision.** Keep the ordinary control. Inspect a change in how verified progress is expressed before broadening speaker instructions or adding capacity. An independent authentic baseline has separate eligibility. Keep Do Again offline. Original review digest `3aade1ac920d52ba4d70710ef96bdd26172db5f4d3568165247a85bd32fdb6fd`. The owner retains the verified evidence and full dispositions outside Git.
+
+## Prior decision · Qualify factual gains against the first reading
 
 [Persona #510](https://github.com/Tran-Steven/llm/pull/510) supersedes its 264 proposal with 260 core and up to 20 conditional fictional generations. No job is approved. The new first-load observations address personal progress, timing, impossible promises and returns after a request for space. Only after a separate decision and a verified return could this produce conversational evidence.
 

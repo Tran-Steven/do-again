@@ -433,3 +433,29 @@ def conversation_review(first, second, *, panel, panel_pin, groups, groups_pin, 
     return dict(report=sha(report), countercheck=sha(checked), matches=sha(matched) if matched else None,
                 directions=directions, comparisons=comparisons, absolute=checked["absolute"],
                 gains=checked["goal_gains"], unavailable=checked["unavailable"])
+
+
+def gain_context(first, second, **pins):
+    """Expose shared starting replies and registered alternatives behind apparent gains.
+
+    A gain B -> C might only undo a loss A -> B. Link both original directions
+    from A, including holds. Never infer an unregistered control, the meaning of
+    a change, or independent replication from separate slot numbers.
+    """
+    review = conversation_review(first, second, **pins)
+    incoming = {}
+    for row in review["directions"]:
+        source, target = row["slots"]
+        incoming.setdefault(target, {})[source] = row["index"]
+    by_source = {}
+    for disposition, indices in review["gains"].items():
+        for i in indices:
+            source, target = review["directions"][i]["slots"]
+            left, right = incoming.get(source, {}), incoming[target]
+            alternatives = [dict(origin=a, to_source=left[a], to_target=right[a])
+                            for a in sorted(left.keys() & right.keys())]
+            by_source.setdefault(source, []).append(dict(index=i, disposition=disposition,
+                                                        alternatives=alternatives))
+    return dict(review=sha(review), sources=[
+        dict(source=slot, gains=sorted(items, key=lambda g: g["index"]))
+        for slot, items in sorted(by_source.items())])
