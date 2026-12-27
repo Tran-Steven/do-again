@@ -1,8 +1,28 @@
 # When both replies fail, did the second get worse?
 
+## Which comparisons actually contain new evidence? · December 27, 2026 UTC
+
+**One Persona A100 attempt ended. $1.041675 posted. No new authority.** Both independent console and meter observations agree on 25 billed minutes. The signed client required one local start and no recurring human attendance. The [Persona study](https://github.com/Tran-Steven/llm/pull/510) used Persona `8aaee48f` and Do Again `54474c44`. The post-run check below cannot alter the registered decisions.
+
+**Before sending any text to a reader**, [review_coverage](../tools/portfolio_destinations.py) validates the sealed blank and roster with the existing adverse reader, then partitions ordered comparison indices. Supply the historical slot list from the owner's verified design. The blank cannot prove which replies came from another experiment. An available pair is still unread. The function sees no utterance or label for correctness and makes no decision about quality.
+
+| Original 596 directions | Both available without prior hold | Missing only | Prior hold only | Both problems |
+| --- | ---: | ---: | ---: | ---: |
+| Two new endpoints | 304 | 84 | 0 | 0 |
+| New and historical | 68 | 47 | 11 | 12 |
+| Only historical | 52 | 0 | 18 | 0 |
+
+That leaves **372 directions with new evidence** before later disagreements and exclusions. The 52 readable historical pairs cannot add confirmation. Adding 143 missing to 41 affected by a hold would double-count 12. Keep the seven prior slot holds. All ten separate application comparisons lack both endpoints. Do not pool either denominator, discard absolute harms or treat overlapping directions as votes.
+
+**What changed the decision.** Of 296 planned calls, 223 ran. Three length censors, one control-token violation and five invalid cards triggered shared stops on the three foundations. The other 214 were available. No corrected-selector or Qwen3.8 effort call ran. The stop at each logged clock was a format stop. More accelerator time would not have released those arms. Preserve that rule. In any new registration, put critical missing contrasts before optional diagnostics and record non-content causes of schema rejection.
+
+**Next useful work.** No grades or model judge. Keep the two readers independent through all phases. Each seals first impressions on 139 screen views before seeing support, records the empty card phase and then inspects 36 path responses. Commit predictions by anonymous arm before opening 95 fresh items. Verify repeated views and signed readings before [adverse review](../tools/portfolio_investigation.py) or [reversal review](../tools/portfolio_reversals.py). Do not reveal this summary, assignments or prior judgments to readers. Gemma's missing disclosure control blocks advancement. All others remain unresolved.
+
+The implementation reproduced both owner blanks without importing replies or inferring missing grades. The [focused regression](../tests/test_portfolio_outcome.py) covers the intersection of a missing reply and an inherited hold, historical-only directions, invalid source slots, changed order and premature grading.
+
 ## Separate selection from conversational success · December 27
 
-**Keep the original 596 comparisons and the ten new directions separate.** The [Persona comparison](https://github.com/Tran-Steven/llm/pull/510) retains 276 positions, 56 historical references and seven earlier holds. None of its inputs changed under the latest selector. The complementary study adds 20 calls only on the control. No live replies, grading, inference, spending or promotion follow from this review.
+**Earlier preparation.** Keep the original 596 comparisons and the ten new directions separate. The [Persona comparison](https://github.com/Tran-Steven/llm/pull/510) retains 276 positions, 56 historical references and seven earlier holds. None of its inputs changed under the latest selector. The complementary study adds 20 calls only on the control. No live replies, grading, inference, spending or promotion follow from this review.
 
 The [item comparison](../tools/portfolio_investigation.py) found one further required fact gained on each exposed set without a lost requirement or an added story fact. The final application supplied 24/34 and 10/25 fully. The independent first result remains 4/25. The development panel of 64 yielded 14 gained facts, six unwanted additions removed and no losses against the previous selector. Same-author variants have shared wording and were inspected. They cannot supply independent confirmation.
 

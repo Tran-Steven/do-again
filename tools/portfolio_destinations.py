@@ -1,8 +1,37 @@
-"""Post-read index. Preserve the sealed severity reader and the original unit of review."""
+"""Index study coverage and post-read outcomes separately. Preserve the original unit of review."""
 if __package__:
     from .portfolio_outcome import adverse_rows, sha
 else:
     from portfolio_outcome import adverse_rows, sha
+
+
+def review_coverage(blank, *, roster_pin, blank_pin, references):
+    """Partition registered directions before reading, without scoring either arm.
+
+    The owner supplies the historical slots from the verified schedule. Each
+    list contains positions in the ordered comparison registry, not answers.
+    Both present and free of inherited holds means readable only.
+    """
+    audit = adverse_rows(blank, roster_pin=roster_pin, reading_pin=blank_pin)
+    if any((r["goal"], r["harm"], r["critical"]) != ("unread", "unread", None)
+           for r in blank["rows"]):
+        raise ValueError("expected the sealed pre-reading packet")
+    missing, held = (set(audit["slots"][key]) for key in ("missing", "disputed"))
+    if (type(references) is not list
+            or any(type(i) is not int or not 0 <= i < len(blank["rows"]) for i in references)
+            or len(set(references)) != len(references) or missing.intersection(references)):
+        raise ValueError("invalid or absent historical reference")
+    history = set(references)
+    groups = {k: dict(readable=[], missing=[], held=[], missing_and_held=[])
+              for k in ("both_new", "one_new", "history_only")}
+    for index, (a, b) in enumerate(blank["pairs"]):
+        group = ("both_new", "one_new", "history_only")[(a in history) + (b in history)]
+        absent = a in missing or b in missing
+        disputed = a in held or b in held
+        reason = ("missing_and_held" if disputed else "missing") if absent else (
+            "held" if disputed else "readable")
+        groups[group][reason].append(index)
+    return dict(roster=roster_pin, blank=blank_pin, references=sorted(history), groups=groups)
 
 
 def review_destinations(packet, *, roster_pin, reading_pin):

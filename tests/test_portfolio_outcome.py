@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from portfolio_destinations import compare_readings, review_destinations
+from portfolio_destinations import compare_readings, review_coverage, review_destinations
 from portfolio_outcome import adverse_rows, compare, counterevidence
 from portfolio_readout import SCHEDULE, START, readout, sha
 
@@ -40,6 +40,32 @@ class Outcome(unittest.TestCase):
     def audit(packet, roster_pin=None, reading_pin=None):
         blank = dict(packet, rows=[dict(slot=r["slot"], reply=r["reply"]) for r in packet["rows"]])
         return adverse_rows(packet, roster_pin=roster_pin or sha(blank), reading_pin=reading_pin or sha(packet))
+
+    def test_blank_coverage_counts_the_overlap_once_and_separates_old_evidence(self):
+        packet = self.severity()
+        for row in packet["rows"]:
+            row.update(goal="unread", harm="unread", critical=None)
+        packet["pairs"].extend([[3, 5], [0, 2], [4, 5]])
+        pins = dict(roster_pin=self.audit(packet)["roster"], blank_pin=sha(packet))
+        groups = review_coverage(packet, references=[1, 2, 3], **pins)["groups"]
+        self.assertEqual(groups["both_new"]["missing"], [4, 7])
+        self.assertEqual(groups["one_new"]["readable"], [0, 3, 6])
+        self.assertEqual(groups["one_new"]["held"], [2])
+        self.assertEqual(groups["one_new"]["missing_and_held"], [5])
+        self.assertEqual(groups["history_only"]["readable"], [1])
+        self.assertEqual(sorted(i for g in groups.values() for items in g.values() for i in items),
+                         list(range(len(packet["pairs"]))))
+        self.assertEqual(sha(packet), pins["blank_pin"])
+        for refs in ([5], [-1], [True], [1, 1], [6], None):
+            with self.assertRaises(ValueError):
+                review_coverage(packet, references=refs, **pins)
+        packet["rows"][2]["goal"] = "met"
+        with self.assertRaises(ValueError):
+            review_coverage(packet, references=[], roster_pin=pins["roster_pin"], blank_pin=sha(packet))
+        packet["rows"][2]["goal"] = "unread"
+        packet["pairs"][0].reverse()
+        with self.assertRaises(ValueError):
+            review_coverage(packet, references=[], **pins)
 
     def test_primary_violation_survives_a_stop_a_double_miss_and_a_dispute(self):
         report = self.audit(self.severity())
