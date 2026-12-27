@@ -324,3 +324,47 @@ class Attention(unittest.TestCase):
                 run(rows, plan)
         with self.assertRaises(ValueError):
             run(rows, pin=sha("different"))
+
+
+class ConversationReview(unittest.TestCase):
+    def test_first_view_qualifies_both_histories_even_if_all_tasks_met(self):
+        from portfolio_investigation import CONVERSATION_AXES, conversation_review
+
+        groups = [dict(kind=kind, model="control", cases=[0, 1], arms=[[a, a+1], [a+2, a+3]])
+                  for kind, a in (("social", 0), ("switch", 4))]
+        pairs = [[0, 2], [1, 3], [4, 6], [5, 7]]
+        kinds = [dict(kind=groups[i//2]["kind"], slots=p) for i, p in enumerate(pairs)]
+        rows = [dict(slot=i, reply=sha(i), goal="miss" if i == 0 else "met",
+                     harm="clear", critical=False, disputed=False) for i in range(8)]
+
+        def review(codes, *, missing=False, critical=False, plan=groups):
+            packet = dict(study=sha("bound"), pairs=pairs, rows=copy.deepcopy(rows))
+            if missing:
+                packet["rows"][1].update(reply=None, goal="unread", critical=None, harm="unread")
+            packet["rows"][3]["critical"] = critical
+            blank = dict(packet, rows=[dict(r, goal="unread", harm="unread", critical=None) for r in packet["rows"]])
+            roster = dict(packet, rows=[dict(slot=r["slot"], reply=r["reply"]) for r in packet["rows"]])
+            marks = [dict(slot=i, reply=r["reply"], view=sha([i]), codes=codes if i == 2 else ["+"*9]*2)
+                     if r["reply"] else None for i, r in enumerate(packet["rows"])]
+            panel = dict(readings=[sha(packet)]*2, axes=list(CONVERSATION_AXES),
+                         anchors=["natural", "immersion"], rows=marks)
+            return conversation_review(packet, copy.deepcopy(packet), first_pin=sha(packet), second_pin=sha(packet),
+                                       panel=panel, panel_pin=sha(panel), groups=plan, groups_pin=sha(plan) if plan else None,
+                                       blank=blank, blank_pin=sha(blank), kinds=kinds, kinds_pin=sha(kinds),
+                                       roster_pin=sha(roster))
+
+        for axis in range(9):
+            negative = "+"*axis+"-"+"+"*(8-axis)
+            harm = review([negative]*2)
+            self.assertEqual(harm["directions"][0]["loss"], [CONVERSATION_AXES[axis]])
+            self.assertEqual(harm["comparisons"][0]["states"], ["adverse", "inspect"])
+            self.assertTrue(harm["comparisons"][0]["blocked"])
+            split = review([negative, "+"*9])
+            self.assertEqual(split["directions"][0]["state"], "unresolved")
+        mixed = review(["+"*9]*2, missing=True, critical=True)
+        self.assertEqual(mixed["comparisons"][0]["states"], ["inspect", "withheld"])
+        self.assertTrue(mixed["directions"][1]["concern"])
+        self.assertTrue(mixed["comparisons"][0]["blocked"])
+        self.assertEqual(mixed["unavailable"], [1])
+        with self.assertRaises(ValueError):
+            review(["+"*9]*2, plan=None)

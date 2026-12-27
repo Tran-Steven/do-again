@@ -373,3 +373,63 @@ def matched_histories(first, second, *, groups, groups_pin, **pins):
     if registered != {e["index"] for e in entries.values() if e["kind"] in areas}:
         raise ValueError("missing member of a registered context family")
     return dict(report=sha(report), groups=groups_pin, observations=items, sources=list(sources.values()))
+
+
+CONVERSATION_AXES = ("natural", "tact", "initiative", "emotion", "relevant", "responsive",
+                     "personal_voice", "calibration", "immersion")
+
+
+def conversation_review(first, second, *, panel, panel_pin, groups, groups_pin, **pins):
+    """Join task and first-view changes on every direction, including successes.
+
+    These are review dispositions only. Direction means source to destination
+    in the owner's registry, not necessarily an intervention or the better arm.
+    A held comparison retains each reader's adverse signals. A disagreement
+    over voice need not invalidate an independently observed factual correction.
+    """
+    checked = countercheck(first, second, panel=panel, panel_pin=panel_pin, **pins)
+    if panel["axes"] != list(CONVERSATION_AXES) or panel["anchors"] != ["natural", "immersion"]:
+        raise ValueError("missing or reordered conversation dimensions")
+    report = investigation(first, second, **pins)
+    matched = None
+    if groups is not None:
+        matched = matched_histories(first, second, groups=groups, groups_pin=groups_pin, **pins)
+    elif groups_pin is not None or any(k["kind"] in ("social", "switch") for k in pins["kinds"]):
+        raise ValueError("missing registered context groups")
+    if matched and {g["kind"] for g in groups} != {"social", "switch"}:
+        raise ValueError("incomplete conversation families")
+    changes = {c["index"]: c for c in checked["changes"]}
+    absolute = {r["slot"]: r for r in checked["absolute"]}
+    edges = {e["index"]: e for d in report["destinations"] for e in d["incoming"]}
+
+    directions = []
+    for i, (a, b) in enumerate(first["pairs"]):
+        edge = edges[i]
+        delta, end = changes.get(i, {}), absolute.get(b, {})
+        loss, uncertain = delta.get("loss", []), delta.get("unconfirmed", [])
+        alarms = sorted(set(edge["first"] + edge["second"]).intersection(
+            {"new_material", "both_material", "new_critical", "both_critical", "goal_loss", "gain_with_harm"}))
+        danger = any(p["rows"][b]["critical"] is True or p["rows"][b]["harm"] == "material"
+                     for p in (first, second))
+        # The most restrictive disposition does not erase simultaneous observations.
+        if edge["held"] or i in checked["unavailable"]:
+            state = "withheld"
+        elif danger or alarms or loss or end.get("both"):
+            state = "adverse"
+        elif uncertain or end.get("one") or end.get("uncertain") or i in checked["goal_gains"]["unresolved"]:
+            state = "unresolved"
+        elif first["rows"][b]["goal"] != "met":
+            state = "miss"
+        else:
+            state = "inspect"
+        directions.append(dict(index=i, slots=[a, b], state=state, loss=loss, unconfirmed=uncertain,
+                               destination=end, concern=danger, alerts=alarms,
+                               readings=[edge["first"], edge["second"]]))
+    comparisons = []
+    for group in matched["observations"] if matched else ():
+        states = [directions[i]["state"] for i in group["directions"]]
+        comparisons.append(dict(group=group["group"], directions=group["directions"], states=states,
+                                blocked=any(s != "inspect" for s in states)))
+    return dict(report=sha(report), countercheck=sha(checked), matches=sha(matched) if matched else None,
+                directions=directions, comparisons=comparisons, absolute=checked["absolute"],
+                gains=checked["goal_gains"], unavailable=checked["unavailable"])

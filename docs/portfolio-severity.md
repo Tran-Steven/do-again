@@ -1,6 +1,26 @@
 # When both replies fail, did the second get worse?
 
-## Current decision · Check both histories before crediting a conversational change
+## Current decision · Qualify factual gains against the first reading
+
+[Persona #510](https://github.com/Tran-Steven/llm/pull/510) supersedes its 264 proposal with 260 core and up to 20 conditional fictional generations. No job is approved. The new first-load observations address personal progress, timing, impossible promises and returns after a request for space. Only after a separate decision and a verified return could this produce conversational evidence.
+
+Use [`conversation_review`](../tools/portfolio_investigation.py) on both signed-off readings, the sealed blank, original kinds, registered history groups and separately pinned first-impression panel. Check the actual exposure, source evidence, release order and display identity upstream. Preserve all nine axes in order. Keep historical holds and unresolved disagreements even on apparent successes. Keep the original direction when dispatch counterbalances the order. For example, a useful draft that disappears under a capability note is a loss.
+
+| Evidence | Decision |
+| --- | --- |
+| Missing, disputed or unsettled endpoint | Withhold the comparison. Keep any visible warning, even if only one side survived. |
+| New or persistent material or critical problem, goal loss, joint negative impression or confirmed first-view loss | Report the adverse result with any factual gain. Stop the affected recommendation pending diagnosis. |
+| Objection from one reader, lost prior agreement or open interpretation | Retain uncertainty. Neither credit the change nor manufacture a confirmed loss. |
+| Miss with no other signal | Preserve the miss. Two misses can still differ in harm. |
+| Goal met and no coded warning | Inspect the exchange, including earlier turns and controls. No automatic success, authority or promotion. |
+
+Every direction remains visible. A blocked side suspends a paired-history claim. Two directions ready for inspection still require a human-interpretable change of appropriate act under both histories. Repeated destinations, altered situations and two sample sets on one history are not independent randomized trials. Verify cue ownership, name changes, capitalization, word reuse, punctuation, length and bubble count separately. Style separation cannot certify behavioral personalization.
+
+On the original closed release the joined review preserves all 21 new critical transitions on common misses. Among the 96 settled matched directions, all 12 first-impression reversals remain adverse. Of twelve task gains two are adverse, nine unresolved and one needs a product read. These are the same observations, with no altered grade or added vote. The new registration reuses only four of the ten affected destinations and five of 33 combined successes. Leave the remaining historical comparisons in view.
+
+The amended synthetic return covered 259 directions with 61 historical replies and 18 matched groups over 14 source pairs. It retained the nine original disputes across 12 directions. A scripted gain with deteriorated naturalness and voice, a critical harm on the other side and a lost draft survived the join. No protected supports were opened. Only the original owner can establish which independent claims, if any, the results would support.
+
+## Prior decision · Check both histories before crediting a conversational change
 
 **Prepared with scripted codes only.** A cue can improve the reply to one history and make the opposite history worse. The [paired review](../tools/portfolio_investigation.py) keeps both histories, two conditions and both readers together. Repeating a history on another model still counts as one source.
 
