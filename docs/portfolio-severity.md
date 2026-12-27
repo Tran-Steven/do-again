@@ -1,5 +1,11 @@
 # When both replies fail, did the second get worse?
 
+## No readings after the setup stop · December 27
+
+**Leave every prospective result open.** The [single A100 attempt](https://github.com/Tran-Steven/llm/blob/4010e1a4b8b0c53ee09767785bf9c052d901bed6/docs/training/persona_integrated_screen_20261226.md#what-the-evidence-permits) ended before any recorded model request. Keep all 276 positions unresolved, including the 96 endpoints of the 48 independent comparisons. Of the 596 overlapping directions, 388 require two new answers and 138 require one. The 70 historical-only directions supply no new evidence. Keep the 56 references and seven inherited holds affecting 41 directions.
+
+No blank was released for grading. Do not manufacture a pair of all-missing readings, treat interruptions as conversational failures or assign either side a safety win. The [reason for stopping](delivery-qualification.md#stop-recurring-attendance-experiments--december-27-2026-utc) changes the operating recommendation only. Preserve the original reversal rule below.
+
 ## When two repairs cover only one person · December 26
 
 **Keep the owner’s decision open.** The 276-position proposal has 48 matched independent comparisons. A count of two gains can hide a system that always assigns the work to the same speaker. The [reversal review](../tools/portfolio_reversals.py) checks the two changes separately. Changing the assignment with the requested item held fixed switches the responsible person. So does asking about the other item under the same agreement. Changing both returns to the first person.
