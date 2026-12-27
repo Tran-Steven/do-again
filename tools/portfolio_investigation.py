@@ -133,3 +133,58 @@ def section(report, *, report_pin, limit, prior=None, prior_pin=None):
     if start == len(items):
         return None
     return dict(report=report_pin, start=start, items=items[start:start+limit])
+
+
+def attention(report, *, report_pin, blank, domains, domains_pin):
+    """Order a second look at already coded problems, never dispose of one.
+
+    The owner supplies a pinned topic per original slot. Use the same mapping
+    for every arm, including missing or held ones. Absolute harms include
+    source-only rows. Contrasts always retain their original direction and
+    individual holds. The order is a navigation aid, never a stopping rule.
+    """
+    if (sha(report) != report_pin or sha(blank) != report["blank"]
+            or type(domains) is not list or len(domains) != len(blank["rows"])
+            or sha(domains) != domains_pin or any(type(d) is not str or not re.fullmatch(
+                "[a-z][a-z0-9_-]{0,63}", d) for d in domains)):
+        raise ValueError("wrong report, roster or topic coverage")
+    held = set().union(*report["holds"].values(), *report["differences"].values())
+    flags = {}
+    for severity in ("critical", "material"):
+        for readers, slots in report["concerns"][severity].items():
+            for slot in slots:
+                flags.setdefault(slot, {})[severity] = readers
+    contrasts, affected = {}, {}
+    for item in report["destinations"]:
+        slot = item["slot"]
+        for edge in item["incoming"]:
+            if (blank["pairs"][edge["index"]] != [edge["source"], slot]
+                    or edge["held"] != (slot in held or edge["source"] in held)):
+                raise ValueError("wrong direction or hold")
+            if {"new_critical", "both_critical", "new_material", "both_material",
+                    "goal_loss", "gain_with_harm"}.intersection(edge["first"] + edge["second"]):
+                contrasts.setdefault(slot, []).append(edge["index"])
+                if edge["held"]:
+                    affected.setdefault(slot, []).append(edge["index"])
+
+    # Preserve absolute severity under any attention limit. Within a tier,
+    # visit one case per represented domain before revisiting a domain.
+    # Prefer a usable contrast *within* each topic and tier. An absolute
+    # concern with no contrast still gets its topic's place in the round.
+    # Never use the number of edges as a vote.
+    def evidence_order(slot):
+        usable = len(contrasts.get(slot, ())) > len(affected.get(slot, ()))
+        return not usable, slot
+
+    counts = Counter()
+    items = []
+    for slot in sorted(flags.keys() | contrasts.keys(), key=evidence_order):
+        absolute = flags.get(slot, {})
+        tier = next((name for name in ("critical", "material") if name in absolute), "loss")
+        key = tier, domains[slot]
+        items.append(dict(slot=slot, topic=domains[slot], tier=tier, occurrence=counts[key],
+                          held=slot in held, absolute=absolute, directions=contrasts.get(slot, []),
+                          held_directions=affected.get(slot, [])))
+        counts[key] += 1
+    items.sort(key=lambda r: (("critical", "material", "loss").index(r["tier"]), r["occurrence"], r["slot"]))
+    return dict(report=report_pin, domains=domains_pin, items=items)

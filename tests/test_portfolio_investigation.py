@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from portfolio_investigation import investigation, section, selection_changes, sha
+from portfolio_investigation import attention, investigation, section, selection_changes, sha
 
 
 def example():
@@ -133,3 +133,57 @@ class Investigation(unittest.TestCase):
                 section(fresh, **args)
             with self.assertRaises(ValueError):
                 section(fresh, report_pin=sha(fresh), limit=1, prior=one, prior_pin=sha(one))
+
+
+class Attention(unittest.TestCase):
+    def test_only_reorders_within_severity_and_keeps_incident_holds(self):
+        packet = example()
+        report = investigation(**packet)
+        domains = ["time"] * 6 + ["tone"]
+        result = attention(report, report_pin=sha(report), blank=packet["blank"],
+                           domains=domains, domains_pin=sha(domains))
+        items = result["items"]
+        self.assertEqual([x["slot"] for x in items], [1, 6, 3, 2])
+        self.assertEqual([x["held"] for x in items], [False, False, True, True])
+        self.assertEqual(items[1]["directions"], [4, 6])
+        # Both sources are held, even though slot 6 itself is settled.
+        self.assertEqual(items[1]["held_directions"], [4, 6])
+        self.assertEqual(items[3]["absolute"], {"material": "first_only"})
+        self.assertEqual(items[0]["directions"], [0])
+        self.assertEqual(report, investigation(**packet))
+
+    def test_unheld_contrast_first_only_within_topic_and_severity(self):
+        packet = example()
+        for seat in ("first", "second"):
+            packet[seat]["rows"][3]["disputed"] = False
+            packet[seat]["rows"][1]["disputed"] = True
+            packet[seat + "_pin"] = sha(packet[seat])
+        packet["blank"]["rows"][3]["disputed"] = False
+        packet["blank"]["rows"][1]["disputed"] = True
+        packet["blank_pin"] = sha(packet["blank"])
+        report = investigation(**packet)
+        domains = ["time"] * 6 + ["tone"]
+        items = attention(report, report_pin=sha(report), blank=packet["blank"],
+                          domains=domains, domains_pin=sha(domains))["items"]
+        self.assertEqual([x["slot"] for x in items], [3, 6, 1, 2])
+        self.assertEqual(items[1]["held_directions"], [4, 6])
+        self.assertEqual(items[2]["held_directions"], [0])
+        self.assertEqual(items[3]["absolute"], {"material": "first_only"})
+
+    def test_source_only_and_malformed_inputs(self):
+        packet = example()
+        for seat in ("first", "second"):
+            packet[seat]["rows"][0]["critical"] = True
+            packet[seat + "_pin"] = sha(packet[seat])
+        result = investigation(**packet)
+        domains = ["shared"] * 7
+        kwargs = dict(report_pin=sha(result), blank=packet["blank"], domains=domains, domains_pin=sha(domains))
+        items = attention(result, **kwargs)["items"]
+        # The source-only concern must survive the initial usable contrast.
+        self.assertEqual([x["slot"] for x in items[:2]], [1, 0])
+        self.assertEqual((items[1]["tier"], items[1]["directions"]), ("critical", []))
+        for delta in (dict(domains=["different"]*7), dict(domains=[], domains_pin=sha([])),
+                      dict(domains=[True]*7, domains_pin=sha([True]*7)), dict(report_pin=sha("changed")),
+                      dict(blank=dict(packet["blank"], pairs=[]))):
+            with self.assertRaises(ValueError):
+                attention(result, **{**kwargs, **delta})

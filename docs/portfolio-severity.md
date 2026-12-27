@@ -1,5 +1,46 @@
 # When both replies fail, did the second get worse?
 
+## Completed reading · Find different problems without losing the serious ones · December 27, 2026 UTC
+
+**Use a short deterministic inspection after the independent reading. Keep the simpler stop rule for spending.** The [Persona report and aggregate record](https://github.com/Tran-Steven/llm/pull/510) now include the complete review. No new inference, access, grading service, paid authority or deployment. The earlier $1.041675 attempt is closed. Prompt and model choices remain unpromoted.
+
+Two separated masked Codex contexts read opposite orders of the 214 displays and 56 prior references. They locked first impressions before evidence and forecasts before fresh transfer. They belong to one model family. There were 540 presentations before support and follow-up passes. This says nothing about time saved for a human. The verified supplement records seven releases per reader and private source-key checks. Neither raw text nor identity keys enter this repository.
+
+**Preserve the distinction between an endpoint and an effect.** 104/332 slots were held, including 62 absent. Disagreement in goal, critical and material codes affected 13, seven and seven views. Overlapping reasons also include uncertain codes, inconsistent repeats and inherited disputes. Of 596 directions, 257 are suspended. Among 339 settled directions, 239 join current endpoints, 50 go from reference to current, nine from current to reference and 41 join only old references. Thus **298** of the 372 potentially informative directions in the earlier inventory remain. The separate application comparison has no observed endpoint. No placeholder grades.
+
+The [existing comparison](../tools/portfolio_destinations.py) found **38 new critical directions at 27 destinations**, including five directions between references. Seventeen changed a success to a miss. The other **21** were two misses. Also preserve 17 critical on both sides, 45 newly material, 26 material on both sides and 48 goal losses. Zero settled goal gains introduced a flagged harm. Categories overlap. Exposed controls changed tasks as well as treatments. No independent vote count or implied model ranking follows.
+
+### A limited second look
+
+The [attention function](../tools/portfolio_investigation.py) takes a verified investigation, sealed blank and a pinned topic per slot. It includes source-only and single-reader flags, absolute harms, original directions and holds. Critical cases come first, then additional material cases, then remaining losses. Within severity it visits each topic before repeating one. Within a topic, a case with an unheld adverse direction comes first, then original order. Many incoming edges confer no priority. This changes navigation only. Existing grades, original section order, holds and decisions stay intact.
+
+Of 332 slots, 224 concern assignment, 36 longitudinal history, 24 memory, 18 social responses, 18 disclosure and 12 agency. All methods retain the same **83 cases** across 42 critical, 14 additional material and 27 remaining losses. Ten cases are held and 22 are references. A usable contrast below means at least one unheld adverse direction. A concern without one still merits inspection.
+
+| Order on the same coded cases | Topics in first ten | Critical | Assignment | Usable contrast | Position of callback 219 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original slot | 3 | 7 | 7 | 9 | 49 |
+| Severity then slot | 2 | 10 | 9 | 9 | 23 |
+| Rotate topics within severity | 5 | 10 | 3 | 4 | 14 |
+| Also prefer usable evidence within topic | 5 | 10 | 3 | 6 | 7 |
+
+The last order exposes a correction turning the recipient into the performer earlier. Three of its first ten are references. By 20, both rotation orders have 14 usable contrasts versus 15 by severity. There is a genuine tradeoff between coverage and speed of inspecting interpretable changes. Use rotation for investigating causes across domains. Use fixed severity for concentrated review. Always scan the full adverse set and resolve or preserve outstanding holds before any decision. This is a retrospective order change on known results. No independent gain in decision quality, saved judgments or improved model outputs was measured.
+
+### Where to spend attention next
+
+The [earlier 316-reply study](portfolio-result.md) reached the same decision as immediate stopping. A fixed temporal pass would have opened 18 more rows for no incremental repair. The [previous transition audit](https://github.com/Tran-Steven/llm/blob/273169815bebf07515b2be6e46fe53b3a425f08b/docs/training/persona_qualification_20261221.md) linked both releases in 37/46 transitions. Seven repeated candidate and evaluation set, five more repeated the procedure despite changed candidates. Later verdicts and actionable defects show why a repeat flag should prompt the investigator to explain which evidence could change the decision. Cost per improved decision remains unidentified.
+
+| Open question | Least expensive evidence that can change the decision | Stop or move |
+| --- | --- | --- |
+| Is social behavior conditional? All six requests for space missed. | In the proposed shared load, 48 social replies and 24 conditioned replies. Vary the preceding cue or relationship and include a reassigned example control. | If transfer fails, examples are copied or restraint regresses, retain the plain role. No more badge variants. |
+| Is a corrected record being ignored? | Only 20 missed selector calls and six changed displays of evidence. Compare the same prior speech, roles, facts and warrant. | Correct missing input locally. If already supplied, inspect uptake. A new false claim or material loss stops the affected change. |
+| Does early behavior contaminate later replies? | Inspect the six saved branches first. Twenty proposed thread replies and six known adverse controls test different behavior. | Preserve the first serious break, recurrence, affected returns and any blocked branch. A good closing line cannot clear earlier harm. |
+| Will slower reasoning change model selection? | Twenty-four unexecuted low/medium endpoints on the original twelve sources only if a plausible result would alter the decision. | Prefer the cheaper adequate policy. No standalone rental. Missing or held direct references remain held. |
+| Are personal examples eligible? | Use permitted aggregate coverage and disjointness first. Zero newly admitted. | Wait for independent eligibility on this branch alone. Do not infer a person from fictional results. |
+
+For any new hypothesis record the changed mechanism, disconfirming observation, exposed versus fresh comparison, marginal resource and decision it could reverse. Prefer deterministic evidence selection, schedule replay and format checks before requesting contextual judgment. The current proposal costs $0 to inspect. The modeled combined historical-rate range of $0.92–$1.46 conveys no authority. A real attempt needs separate qualification and explicit approval. Keep original deadlines, independent ledger reconciliation, recovery checks and no recurring attendance. No autonomous loop.
+
+The following sections preserve the earlier inventories and pre-review decisions.
+
 ## Which comparisons actually contain new evidence? · December 27, 2026 UTC
 
 **One Persona A100 attempt ended. $1.041675 posted. No new authority.** Both independent console and meter observations agree on 25 billed minutes. The signed client required one local start and no recurring human attendance. The [Persona study](https://github.com/Tran-Steven/llm/pull/510) used Persona `8aaee48f` and Do Again `54474c44`. The post-run check below cannot alter the registered decisions.
