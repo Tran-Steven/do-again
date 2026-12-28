@@ -26,6 +26,26 @@ The simplest direct-neighbor check on those 16 gains found 27 directions and **a
 
 No automatic routing or forwarding is enabled. Reasoning remains useful to interpret what a contact implied, what support was available, and whether an alternative tests the same decision. A claim that autonomous triage improves decisions would require independent bad and good campaigns with known outcomes and an equal-budget comparison against direct-neighbor and severity-first review.
 
+### Start with replies as well as comparisons
+
+The [owner replay](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/tools/evaluation/conversation_progress.py) now measures what would fall outside each reading list. This uses the **existing** `attention` function and locked ratings. See `attention` in the [released aggregate](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/experiments/persona_realism_v1/conversation_progress_20261228.json). These are workload counts after coding. The same ratings determine both selection and coverage, so this does not test a predictor.
+
+| Starting selection | Directions (held) | Adverse | Goal losses | New critical transitions | First-impression losses | Unheld critical new replies reached on either side |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Apparent goal gains | 16 (0) | 5 | 0 | 0 | 0 | 1 |
+| Gains plus immediate neighbors | 27 (3) | 7 | 2 | 0 | 2 | 1 |
+| Gains plus all linked directions | 51 (15) | 7 | 2 | 0 | 2 | 1 |
+| Lost goals alone | 11 (0) | 11 | 11 | 3 | 7 | 3 |
+| Destination material or critical, or lost goal | 28 (0) | 28 | 11 | 3 | 9 | 23 |
+| All adverse directions | 39 (0) | 39 | 11 | 3 | 13 | 24 |
+| Full inventory | 259 (141) | 39 | 11 | 3 | 13 | 26 |
+
+Two of 26 new unheld jointly critical replies, 18 and 97, had no unheld comparison. Their counterpart’s hold limits attribution. It does not clear the individual reply. Both appear in the absolute list. Preserve other concerns, including those inside holds. Lost goals alone found all three new critical transitions **here**. The older double-miss examples show why that finding does not transfer.
+
+For a separate equal-budget comparison, label each of 280 scheduled positions by registered domain and give all 61 reused records a shared saved category. On 98 attention entries, in the first eight, topic rotation within severity reached eight categories, six unheld critical new replies and five usable contrasts. Sorting by severity then slot reached two, four and one respectively. At 16 entries both reached 12 such replies. At 39, rotation reached 22 versus 23. Counting a saved category does not imply a new scientific topic. Avoid claiming a universal efficiency gain.
+
+First preserve the complete absolute list, holds and success controls. Then inspect lost goals, new critical harms and first-impression declines. Pull the small linked context for a specific decision. A reader must still inspect the claim, timeline and alternative explanations. No single list licenses stopping, changing the baseline or starting another job.
+
 ## Prior decision · Trace an apparent gain back to the original alternative
 
 The [Persona comparison](https://github.com/Tran-Steven/llm/pull/510) completed under Persona `59efc0b4` and Do Again `9e0bc5dc`. One attempt, no retry, **$0.958341 prepaid** and **$0** remaining authority. The 241 new displays, two length censors, 17 skipped core positions, 20 closed conditional positions and 61 saved replies remain distinct. The final period invoice is separate. No action or service is enabled by this review.
