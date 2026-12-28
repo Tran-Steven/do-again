@@ -34,6 +34,47 @@ def review_coverage(blank, *, roster_pin, blank_pin, references):
     return dict(roster=roster_pin, blank=blank_pin, references=sorted(history), groups=groups)
 
 
+def case_coverage(blank, cases, *, cases_pin, **pins):
+    """Check complete cases as well as individual pairs before any reading.
+
+    Include compulsory guards, accepted prefixes and later replies even when
+    they aren't endpoints. A complete case is readable, never an automatic
+    win. A repeated endpoint isn't independent evidence.
+    """
+    coverage = review_coverage(blank, **pins)
+    if type(cases) is not list or not cases or sha(cases) != cases_pin:
+        raise ValueError("missing or changed cases")
+    used, directions, results = set(), set(), []
+    pairs, slots = blank["pairs"], blank["rows"]
+    for case in cases:
+        if type(case) is not dict or case.keys() != {"pairs", "companions"}:
+            raise ValueError("wrong case fields")
+        indices, others = case["pairs"], case["companions"]
+        for values, bound in ((indices, len(pairs)), (others, len(slots))):
+            if (type(values) is not list or any(type(i) is not int or not 0 <= i < bound for i in values)
+                    or len(values) != len(set(values))):
+                raise ValueError("invalid case positions")
+        endpoints = {i for j in indices for i in pairs[j]}
+        if not indices or directions.intersection(indices) or endpoints.intersection(others):
+            raise ValueError("duplicate or absent comparison")
+        members = endpoints.union(others)
+        if used.intersection(members):
+            raise ValueError("shared history must stay in one case")
+        used.update(members)
+        directions.update(indices)
+        missing = sorted(i for i in members if slots[i]["reply"] is None)
+        held = sorted(i for i in members if slots[i]["disputed"])
+        blocked = set(missing+held)
+        readable = [j for j in indices if blocked.isdisjoint(pairs[j])]
+        results.append(dict(readable_pairs=readable, missing=missing, inherited=held,
+                            outside_pairs=sorted(blocked.intersection(others)), complete=not blocked))
+    if len(used) != len(slots) or len(directions) != len(pairs):
+        raise ValueError("unaccounted comparison or slot")
+    return dict(coverage=sha(coverage), cases=cases_pin, results=results,
+                incomplete_with_all_pairs=[i for i, (case, row) in enumerate(zip(cases, results))
+                                           if not row["complete"] and row["readable_pairs"] == case["pairs"]])
+
+
 def review_destinations(packet, *, roster_pin, reading_pin):
     """Index the evidence to inspect, retaining every incoming contrast.
 

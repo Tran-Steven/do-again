@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from portfolio_investigation import attention, countercheck, critical_misses, investigation, section, selection_changes, sha
+from portfolio_destinations import case_coverage
 
 
 def example():
@@ -30,6 +31,35 @@ def example():
 
 
 class Investigation(unittest.TestCase):
+    def test_readable_pair_with_missing_follow_up_is_incomplete(self):
+        data = example()
+        packet = data["blank"]
+        packet["pairs"] = [[0, 1], [2, 4], [4, 6]]
+        groups = [dict(pairs=[0], companions=[5]), dict(pairs=[1, 2], companions=[3])]
+        roster = dict(packet, rows=[dict(slot=r["slot"], reply=r["reply"]) for r in packet["rows"]])
+        pins = dict(roster_pin=sha(roster), blank_pin=sha(packet), references=[0])
+        result = case_coverage(packet, groups, cases_pin=sha(groups), **pins)
+        self.assertEqual(result["incomplete_with_all_pairs"], [0, 1])
+        self.assertEqual(result["results"][0]["missing"], [5])
+        self.assertEqual(result["results"][1]["inherited"], [3])
+        self.assertEqual(result["results"][1]["readable_pairs"], [1, 2])
+        with self.assertRaises(ValueError):
+            case_coverage(packet, groups, cases_pin=sha([]), **pins)
+        for pairs, extras in (([0, 0], [5]), ([0], [5, 3]), ([0], []), ([0], [False]), ([0], [7]),
+                              ([0, 2], [5]), ([0], [0, 5]), ([0], [5, 5]), ([True], [5]), ([], [5])):
+            invalid = [dict(pairs=pairs, companions=extras), groups[1]]
+            with self.assertRaises(ValueError):
+                case_coverage(packet, invalid, cases_pin=sha(invalid), **pins)
+
+    def test_missing_endpoint_stays_distinct_from_missing_companion(self):
+        data = example()
+        groups = [dict(pairs=list(range(7)), companions=[])]
+        coverage = case_coverage(data["blank"], groups, cases_pin=sha(groups), references=[0],
+                                 roster_pin=data["roster_pin"], blank_pin=data["blank_pin"])
+        self.assertFalse(coverage["incomplete_with_all_pairs"])
+        self.assertFalse(coverage["results"][0]["complete"])
+        self.assertEqual(coverage["results"][0]["readable_pairs"], [0, 1, 2, 4, 6])
+
     def test_same_counts_can_hide_a_different_owner_or_an_unnecessary_disclosure(self):
         keys = [dict(id=8, need=[1, 2, 3], allow=[4]), dict(id=2, need=[], allow=[])]
         changed, negative = selection_changes(keys, {2: [], 8: [1, 5, 4]}, {8: [2, 6], 2: [9]})
