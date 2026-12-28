@@ -10,6 +10,22 @@ On the two sealed fictional studies, counting 16 goal gains in the later review 
 
 **Give a reasoning reviewer** the precise decision, cost and available comparison count, affected source, adverse and held evidence, prior clear control, uncertainties and pointers to inspect the two relevant trajectories locally. Include simpler successes on both sides of the original directions. Do not send full archives, infer labels, select the best answer after the fact or silently turn an engineering receipt into a gain. A deterministic join found this counterevidence without a model call. There is no measured benefit from autonomous prioritization over that check. No wake, execution, spending or promotion.
 
+### Keep connected evidence together for a local question
+
+Use [`review_context`](../tools/portfolio_investigation.py) with both checked studies, the context inventory, the current paired-history registry and original direction indices. Persona's owner replay accepts `inspect_directions=[168]`. Keep the result private. It preserves original direction, both readings, nine axes, historical alternatives, disputed and missing observations, and the count of omitted directions by status. It expands until no direction shares an endpoint or registered opposite history across the boundary. This is a navigation aid. Separate directions can still depend on the same underlying source. A full review also needs absolute harms outside those directions, the original support, cost, copies, later effects and unregistered failure search.
+
+On the already closed 259-direction review, the complete coded review plus reference history occupied 133,936 compact JSON bytes, 40,749 tokens. The following sizes use the same key-sorted UTF-8 serialization and frozen Qwen3-32B tokenizer without special tokens. The subset adds local endpoint codes, so the comparison is between documents for this task. It measures no model fees, reviewer time or decision accuracy.
+
+| Question | Directions | Held / adverse / unresolved / inspect | Bytes | Tokens |
+| --- | ---: | --- | ---: | ---: |
+| Direction 5 and one historical alternative | 1 | 0 / 1 / 0 / 0 | 1,754 | 585 |
+| Direction 168, including earlier no-example success | 18 | 9 / 1 / 4 / 4 | 6,933 | 2,223 |
+| All 16 goal gains, ten saved starts and fifteen prior alternatives | 51 | 15 / 7 / 25 / 4 | 28,236 | 8,995 |
+
+The simplest direct-neighbor check on those 16 gains found 27 directions and **all seven adverse results** in the larger group. Closing the links added 12 held and 12 unresolved directions. Do it when assessing transfer or shared evidence. It demonstrated no additional confirmed harm detection on this sample. For an isolated hold or a single known loss, use the existing deterministic result first. For direction 168, one hop found the recovery and the adverse case, but missed eight of the nine holds. Do not revisit 169 as an independent success. It returns the same 18 directions.
+
+No automatic routing or forwarding is enabled. Reasoning remains useful to interpret what a contact implied, what support was available, and whether an alternative tests the same decision. A claim that autonomous triage improves decisions would require independent bad and good campaigns with known outcomes and an equal-budget comparison against direct-neighbor and severity-first review.
+
 ## Prior decision · Trace an apparent gain back to the original alternative
 
 The [Persona comparison](https://github.com/Tran-Steven/llm/pull/510) completed under Persona `59efc0b4` and Do Again `9e0bc5dc`. One attempt, no retry, **$0.958341 prepaid** and **$0** remaining authority. The 241 new displays, two length censors, 17 skipped core positions, 20 closed conditional positions and 61 saved replies remain distinct. The final period invoice is separate. No action or service is enabled by this review.

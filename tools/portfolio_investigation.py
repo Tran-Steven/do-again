@@ -461,6 +461,15 @@ def gain_context(first, second, **pins):
         for slot, items in sorted(by_source.items())])
 
 
+def _evidence(study, n, holds):
+    rows = [study[key]["rows"][n] for key in ("first", "second")]
+    item = study["panel"]["rows"][n]
+    if item is None:
+        return dict(slot=n, held=True, missing=True)
+    return dict(slot=n, held=n in holds, codes=item["codes"].copy(),
+                readings=[[r["goal"], r["harm"], r["critical"]] for r in rows])
+
+
 def reference_history(prior, current, *, contexts, contexts_pin):
     """Find older alternatives and changed judgments behind reused results.
 
@@ -506,14 +515,6 @@ def reference_history(prior, current, *, contexts, contexts_pin):
             for x, y in ((a, b), (b, a)):
                 adjacent.setdefault(x, []).append((i, y))
 
-    def evidence(study, n, holds):
-        rows = [study[key]["rows"][n] for key in ("first", "second")]
-        item = study["panel"]["rows"][n]
-        if item is None:
-            return dict(slot=n, held=True, missing=True)
-        return dict(slot=n, held=n in holds, codes=item["codes"].copy(),
-                    readings=[[r["goal"], r["harm"], r["critical"]] for r in rows])
-
     aliases, history = {}, []
     for reply, k in reused.items():
         if reply not in original:
@@ -522,9 +523,9 @@ def reference_history(prior, current, *, contexts, contexts_pin):
         if old[n] != new[k] or (n in held and not current["blank"]["rows"][k]["disputed"]):
             raise ValueError("changed reference context or lost historical hold")
         aliases[k] = n
-        history.append(dict(prior=evidence(prior, n, held), current=evidence(current, k, disputed),
+        history.append(dict(prior=_evidence(prior, n, held), current=_evidence(current, k, disputed),
                             view_changed=prior["panel"]["rows"][n]["view"] != current["panel"]["rows"][k]["view"],
-                            alternatives=[dict(direction=i, result=evidence(prior, j, held))
+                            alternatives=[dict(direction=i, result=_evidence(prior, j, held))
                                           for i, j in adjacent.get(n, ())]))
     links = []
     for i, (a, b) in enumerate(current["blank"]["pairs"]):
@@ -536,3 +537,56 @@ def reference_history(prior, current, *, contexts, contexts_pin):
                           same_task=new[a]["task"] == new[b]["task"] if complete else None,
                           same_policy=new[a]["policy"] == new[b]["policy"] if complete else None))
     return dict(prior=before, current=after, contexts=contexts_pin, references=history, directions=links)
+
+
+def _linked(directions, comparisons, requested):
+    """Close transitively over shared endpoints and both halves of each registered switch."""
+    if (type(requested) is not list or not requested
+            or any(type(i) is not int or not 0 <= i < len(directions) for i in requested)
+            or len(set(requested)) != len(requested)):
+        raise ValueError("unbound review direction")
+    neighbors = [set() for _ in directions]
+    first = {}
+    for i, row in enumerate(directions):
+        for slot in row["slots"]:
+            other = first.setdefault(slot, i)
+            neighbors[i].add(other)
+            neighbors[other].add(i)
+    for pair in comparisons:
+        i, j = pair["directions"]
+        neighbors[i].add(j)
+        neighbors[j].add(i)
+    linked, pending = set(requested), list(requested)
+    while pending:
+        more = neighbors[pending.pop()] - linked
+        linked.update(more)
+        pending.extend(more)
+    return linked
+
+
+def review_context(prior, current, *, contexts, contexts_pin, groups, groups_pin, requested):
+    """Return a local reading aid. A subset never certifies the rest of a study.
+
+    Keep the actual rather than inferred directions, both readers, unresolved
+    evidence, previously observed alternatives, and a count of omitted work.
+    There is no implicit truncation or claim of statistical independence.
+    """
+    trail = reference_history(prior, current, contexts=contexts, contexts_pin=contexts_pin)
+    review = conversation_review(**current, groups=groups, groups_pin=groups_pin)
+    if trail["current"] != review["countercheck"]:
+        raise ValueError("changed decision")
+    rows = review["directions"]
+    linked = _linked(rows, review["comparisons"], requested)
+    selected = [dict(rows[i], kind=current["kinds"][i]["kind"]) for i in sorted(linked)]
+    slots = {n for row in selected for n in row["slots"]}
+    held = set(compare_readings(**{k: current[k] for k in (
+        "first", "second", "roster_pin", "first_pin", "second_pin", "blank", "blank_pin")})["withheld_slots"])
+    return dict(review=sha(review), history=sha(trail), requested=requested.copy(), directions=selected,
+                omitted=dict(Counter(row["state"] for row in rows if row["index"] not in linked)),
+                slots_outside=len(current["blank"]["rows"])-len(slots),
+                comparisons=[p for p in review["comparisons"] if linked.intersection(p["directions"])],
+                unavailable=[i for i in review["unavailable"] if i in linked],
+                gains={k: [i for i in ids if i in linked] for k, ids in review["gains"].items()},
+                axes=current["panel"]["axes"].copy(), observations=[_evidence(current, n, held) for n in sorted(slots)],
+                references=[r for r in trail["references"] if r["current"]["slot"] in slots],
+                links=[r for r in trail["directions"] if r["index"] in linked])

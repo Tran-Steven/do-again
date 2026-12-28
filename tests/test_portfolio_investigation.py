@@ -493,6 +493,42 @@ class ReferenceHistory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "historical hold"):
             self.run_check()
 
+    def test_local_read_keeps_both_readings_absences_holds_and_prior_success(self):
+        from portfolio_investigation import review_context, CONVERSATION_AXES
+        for study in self.prior, self.now:
+            panel = study["panel"]
+            panel.update(axes=list(CONVERSATION_AXES), anchors=["natural", "immersion"])
+            for r in panel["rows"]:
+                if r is not None:
+                    r["codes"] = ["+"*9, "?"*9]
+            study.update(panel_pin=sha(panel))
+        def read(ids):
+            return review_context(self.prior, self.now, contexts=self.contexts,
+                                  contexts_pin=sha(self.contexts), groups=None, groups_pin=None, requested=ids)
+        data = read([0])
+        self.assertEqual(data["history"], sha(self.run_check()))
+        self.assertEqual(data["omitted"], {})
+        self.assertEqual(data["unavailable"], [1])
+        self.assertEqual(data["references"][0]["alternatives"][0]["result"]["slot"], 0)
+        self.assertTrue(data["observations"][2]["held"])
+        self.assertTrue(data["observations"][3]["missing"])
+        self.assertEqual(data["observations"][4]["codes"], ["+"*9, "?"*9])
+        for bad in ([], [False], [1, 1], [-1], [4]):
+            with self.assertRaises(ValueError):
+                read(bad)
+        self.now["panel"]["rows"][0]["codes"][0] = "-"*9
+        with self.assertRaises(ValueError):
+            read([0])
+
+    def test_include_remote_loss_via_opposite_history_and_no_unrelated_arm(self):
+        from portfolio_investigation import _linked
+        rows = [dict(slots=p) for p in ([1, 2], [3, 4], [2, 5], [6, 7], [8, 7], [9, 10])]
+        groups = [dict(directions=p) for p in ([2, 1], [1, 3])]
+        self.assertEqual(_linked(rows, groups, [0]), set(range(5)))
+        self.assertEqual(_linked(rows, groups, [4]), set(range(5)))
+        self.assertEqual(_linked(rows, groups, [5]), {5})
+        self.assertEqual(_linked(rows, groups, [0, 5]), set(range(6)))
+
     def test_never_repair_a_broken_join_by_matching_the_text(self):
         for key in ("policy", "task", "reply"):
             original = self.contexts["current"][1][key]
