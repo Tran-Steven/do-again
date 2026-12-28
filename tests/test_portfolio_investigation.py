@@ -430,3 +430,79 @@ class ConversationReview(unittest.TestCase):
         self.assertEqual(mixed["unavailable"], [1])
         with self.assertRaises(ValueError):
             review(["+"*9]*2, plan=None)
+
+
+class ReferenceHistory(unittest.TestCase):
+    def setUp(self):
+        from portfolio_investigation import reference_history
+        self.check = reference_history
+
+        def fixture(name, ids, pairs, outcomes, disputes=()):
+            rows = [dict(slot=i, reply=sha(k) if k else None, goal=g,
+                         critical=False if k else None, harm="clear" if k else "unread", disputed=i in disputes)
+                    for i, (k, g) in enumerate(zip(ids, outcomes, strict=True))]
+            packet = dict(study=sha(name), rows=rows, pairs=pairs)
+            blank = dict(packet, rows=[dict(r, goal="unread", harm="unread", critical=None) for r in rows])
+            kinds = [dict(kind="test", slots=p) for p in pairs]
+            panel = dict(readings=[sha(packet)] * 2, axes=["natural"], anchors=["natural"],
+                         rows=[dict(slot=r["slot"], reply=r["reply"], codes=["+", "+"],
+                                    view=sha([name, r["slot"]])) if r["reply"] else None for r in rows])
+            keys = [dict(task=sha("task"), policy=sha("direct"), reply=r["reply"]) if r["reply"] else None
+                    for r in rows]
+            roster = dict(packet, rows=[dict(slot=r["slot"], reply=r["reply"]) for r in rows])
+            return dict(first=packet, second=packet, first_pin=sha(packet), second_pin=sha(packet), blank=blank,
+                        blank_pin=sha(blank), kinds=kinds, kinds_pin=sha(kinds), panel=panel, panel_pin=sha(panel),
+                        roster_pin=sha(roster)), keys
+
+        self.prior, earlier = fixture("a", ["strong", "miss", "held", "other", "unlinked"],
+                                      [[0, 1], [1, 2], [1, 3]], ["met", "miss", "met", "met", "met"], (2,))
+        self.now, later = fixture("b", ["trial", "miss", "held", None, "new task"],
+                                   [[1, 0], [1, 3], [2, 1], [4, 1]], ["met", "met", "met", "unread", "met"], (2,))
+        earlier[3]["policy"] = later[0]["policy"] = sha("slow")
+        later[4]["task"] = sha("other")
+        self.contexts = dict(prior=earlier, current=later)
+
+    def run_check(self):
+        return self.check(self.prior, self.now, contexts=self.contexts, contexts_pin=sha(self.contexts))
+
+    def test_prior_control_reappears_without_changing_either_review(self):
+        pin = sha([self.prior, self.now])
+        report = self.run_check()
+        self.assertEqual(pin, sha([self.prior, self.now]))
+        source, held = report["references"]
+        self.assertTrue(source["view_changed"])
+        self.assertEqual(source["prior"]["readings"][0][0], "miss")
+        self.assertEqual(source["current"]["readings"][0][0], "met")
+        self.assertEqual([(x["direction"], x["result"]["held"]) for x in source["alternatives"]],
+                         [(0, False), (1, True)])
+        self.assertTrue(held["current"]["held"])
+        a, b, c, d = report["directions"]
+        self.assertTrue(a["same_task"])
+        self.assertFalse(a["same_policy"])
+        self.assertTrue(b["held"])
+        self.assertIsNone(b["same_task"])
+        self.assertEqual(c["prior"], [2, 1])
+        self.assertEqual(d["prior"], [None, 1])
+        self.assertFalse(d["same_task"])
+        self.contexts["prior"][0]["task"] = sha("different support")
+        self.assertEqual(len(self.run_check()["references"][0]["alternatives"]), 1)
+
+    def test_reused_hold_cannot_disappear_even_if_both_new_readers_agree(self):
+        self.now["blank"]["rows"][2]["disputed"] = False
+        self.now["blank_pin"] = sha(self.now["blank"])
+        with self.assertRaisesRegex(ValueError, "historical hold"):
+            self.run_check()
+
+    def test_never_repair_a_broken_join_by_matching_the_text(self):
+        for key in ("policy", "task", "reply"):
+            original = self.contexts["current"][1][key]
+            self.contexts["current"][1][key] = sha("changed")
+            with self.assertRaises(ValueError):
+                self.run_check()
+            self.contexts["current"][1][key] = original
+        for key in ("prior", "current"):
+            with self.assertRaises(ValueError):
+                self.check(self.prior, self.now, contexts=self.contexts, contexts_pin=sha(key))
+        self.contexts["prior"].pop()
+        with self.assertRaises(ValueError):
+            self.run_check()

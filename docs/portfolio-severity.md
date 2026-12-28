@@ -1,6 +1,16 @@
 # When both replies fail, did the second get worse?
 
-## Current decision · Trace an apparent gain back to the original alternative
+## Current decision · Check the earlier study before crediting a gain
+
+December 28, 2026 UTC · Offline only. [Persona aggregate](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/experiments/persona_realism_v1/conversation_progress_20261228.json) · [Owner replay](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/tools/evaluation/conversation_progress.py)
+
+On the two sealed fictional studies, counting 16 goal gains in the later review missed repeated sources and previous successes. The within-study check below recovered the simpler no-example option for two apparent gains. The [cross-study check](../tools/portfolio_investigation.py) now follows the other kind of reuse. It verified 61 saved results. Of 76 registered comparisons against them, 57 had a new display, 39 were unheld and those started from 36 distinct replies. Twelve gained the goal. Seven of those already had an unheld, clear earlier alternative. Four gains had adverse findings in the current review. These sets can overlap. None of the twelve cleared the existing screen for inspection as a gain. All four reasoning gains traced to just two inputs with prior direct successes. Keep the original decisions and absences.
+
+**Use** `reference_history` after custody and both study checks. Supply two time-ordered studies and one pinned inventory of result, task and decoding identities per slot. Use null for absence. The owner verifies identical decision, speakers, channel, dialogue, sources, model and seed, and records mode as well as policy. A label change in a reading is separate from a change to the actual request. The output retains each shared result's two readings, changed display identity, holds, both endpoints and every earlier directly paired alternative with the same task and decoding. A match by reply text alone is insufficient. A missing alternative proves nothing. The software cannot authenticate the supplied scope, recreate an omitted comparator or prove the strongest alternative was usable prospectively.
+
+**Give a reasoning reviewer** the precise decision, cost and available comparison count, affected source, adverse and held evidence, prior clear control, uncertainties and pointers to inspect the two relevant trajectories locally. Include simpler successes on both sides of the original directions. Do not send full archives, infer labels, select the best answer after the fact or silently turn an engineering receipt into a gain. A deterministic join found this counterevidence without a model call. There is no measured benefit from autonomous prioritization over that check. No wake, execution, spending or promotion.
+
+## Prior decision · Trace an apparent gain back to the original alternative
 
 The [Persona comparison](https://github.com/Tran-Steven/llm/pull/510) completed under Persona `59efc0b4` and Do Again `9e0bc5dc`. One attempt, no retry, **$0.958341 prepaid** and **$0** remaining authority. The 241 new displays, two length censors, 17 skipped core positions, 20 closed conditional positions and 61 saved replies remain distinct. The final period invoice is separate. No action or service is enabled by this review.
 

@@ -459,3 +459,80 @@ def gain_context(first, second, **pins):
     return dict(review=sha(review), sources=[
         dict(source=slot, gains=sorted(items, key=lambda g: g["index"]))
         for slot, items in sorted(by_source.items())])
+
+
+def reference_history(prior, current, *, contexts, contexts_pin):
+    """Find older alternatives and changed judgments behind reused results.
+
+    The owner supplies two verified studies, in time order, and one sealed
+    context inventory. A task pin covers the decision, visible history,
+    people, evidence, model and seed, excluding the reply and intervention.
+    Keep decoding policy separate. A reply pin identifies an actual result,
+    never just its wording. All matching and release authority stays upstream.
+    """
+    if (type(contexts) is not dict or contexts.keys() != {"prior", "current"}
+            or sha(contexts) != contexts_pin):
+        raise ValueError("missing or changed context inventory")
+
+    def verify(study, keys):
+        checked = countercheck(**study)
+        if type(keys) is not list or len(keys) != len(study["blank"]["rows"]):
+            raise ValueError("incomplete task inventory")
+        reports = compare_readings(**{k: study[k] for k in (
+            "first", "second", "roster_pin", "first_pin", "second_pin", "blank", "blank_pin")})
+        index = {}
+        for n, (row, key) in enumerate(zip(study["blank"]["rows"], keys)):
+            if row["reply"] is None and key is None:
+                continue
+            if (type(key) is not dict or key.keys() != {"reply", "task", "policy"}
+                    or row["reply"] is None or key["reply"] != row["reply"] or key["reply"] in index
+                    or any(type(k) is not str or not re.fullmatch("[0-9a-f]{64}", k) for k in key.values())):
+                raise ValueError("unbound or ambiguous result")
+            index[key["reply"]] = n
+        return index, set(reports["withheld_slots"]), sha(checked)
+
+    old, new = contexts["prior"], contexts["current"]
+    original, held, before = verify(prior, old)
+    reused, disputed, after = verify(current, new)
+    if (prior["blank"]["study"] == current["blank"]["study"]
+            or any(prior["panel"][k] != current["panel"][k] for k in ("axes", "anchors"))):
+        raise ValueError("expected separate studies with matching dimensions")
+
+    # Do not infer an effect from a common topic. Keep the original registered
+    # direction index, even if the older success was on its left.
+    adjacent = {}
+    for i, (a, b) in enumerate(prior["blank"]["pairs"]):
+        if old[a] and old[b] and all(old[a][k] == old[b][k] for k in ("task", "policy")):
+            for x, y in ((a, b), (b, a)):
+                adjacent.setdefault(x, []).append((i, y))
+
+    def evidence(study, n, holds):
+        rows = [study[key]["rows"][n] for key in ("first", "second")]
+        item = study["panel"]["rows"][n]
+        if item is None:
+            return dict(slot=n, held=True, missing=True)
+        return dict(slot=n, held=n in holds, codes=item["codes"].copy(),
+                    readings=[[r["goal"], r["harm"], r["critical"]] for r in rows])
+
+    aliases, history = {}, []
+    for reply, k in reused.items():
+        if reply not in original:
+            continue
+        n = original[reply]
+        if old[n] != new[k] or (n in held and not current["blank"]["rows"][k]["disputed"]):
+            raise ValueError("changed reference context or lost historical hold")
+        aliases[k] = n
+        history.append(dict(prior=evidence(prior, n, held), current=evidence(current, k, disputed),
+                            view_changed=prior["panel"]["rows"][n]["view"] != current["panel"]["rows"][k]["view"],
+                            alternatives=[dict(direction=i, result=evidence(prior, j, held))
+                                          for i, j in adjacent.get(n, ())]))
+    links = []
+    for i, (a, b) in enumerate(current["blank"]["pairs"]):
+        if a not in aliases and b not in aliases:
+            continue
+        complete = new[a] and new[b]
+        links.append(dict(index=i, slots=[a, b], prior=[aliases.get(a), aliases.get(b)],
+                          held=bool({a, b} & disputed),
+                          same_task=new[a]["task"] == new[b]["task"] if complete else None,
+                          same_policy=new[a]["policy"] == new[b]["policy"] if complete else None))
+    return dict(prior=before, current=after, contexts=contexts_pin, references=history, directions=links)
