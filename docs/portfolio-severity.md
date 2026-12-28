@@ -1,6 +1,21 @@
 # When both replies fail, did the second get worse?
 
-## Current decision · Check the earlier study before crediting a gain
+## Current decision · Keep later turns with the comparison that prompted them
+
+December 28, 2026 UTC · [Closed Persona study](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/docs/training/persona_dialogue_result_20261228.md) · [Counts](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/experiments/persona_realism_v1/dialogue_outcome_20261228.json) · [Case review](../tools/portfolio_destinations.py)
+
+**Offline only.** A later answer correctly reported completion of a task and treated a separate, unverified delivery as fact. Both readers credited the goal and flagged a critical error. That turn never appears in a pair. The absolute list already included it. A reviewer following only comparisons could miss the connection with the earlier unsupported prediction.
+
+After the original readings closed, `case_review` joined both packets to the pre-reading inventory. The existing checks enforce the exact roster, both readings, registered directions, prior holds and complete case membership. Each affected slot carries both goal readings and the source of each warning. It links to every incident comparison, including ones on hold. A companion has no incident comparisons. An endpoint can have only held comparisons while the individual reply is settled. These cases require different follow-up.
+
+* Of 188 positions including eight saved replies, 185 were visible. The 94 directions share endpoints. There were 37 distinct positions flagged critical or material by either reader in 20 of 30 stories. Four had no comparison, 16 appeared only in held comparisons and 17 had an unheld comparison. Twelve stories had no held positions. Six had neither flag nor hold. Even those can lose a goal or sound wrong.
+* On 52 unheld comparisons, six goal gains led to 14 directions when all immediate neighbors were included. Those touched none of the 13 unheld critical new replies. Four goal losses caught both newly critical directions, but those ended at the **same reply**. Eight other directions stayed critical on both sides. All 94 comparisons reached only 12 of 13. The full absolute list reached the remaining turn. This measures coverage of already coded observations. It cannot find an error both readers failed to record.
+* At eight positions, rotation by subject within severity reached seven topic labels versus four for severity and position alone. Each reached six of the 13. At 16, both reached all 13 and seven labels. The labels include a saved category. A broader early sample has navigation value. There is no evidence for superior autonomous prioritization or a stopping threshold.
+* Of the six gains, the simpler goal-plus-impression screen left three for inspection. Two restored earlier successes after an intervening cue damaged them. Only one met the study's local repair rule. None supports automatic selection. A separate owner check found two offers to contact an outsider in a reply-only host. The support cards lacked this common constraint. A mechanical join cannot supply unrecorded facts.
+
+**Next use.** Start with the full concern list and retain unresolved and missing evidence. For a specific change, bring its affected case, the matched alternatives, earlier successes, competing interpretations and the operational limits of the host. Check the original trajectory before assigning cause. A nearby warning does not prove the change produced it. Leave installed behavior unchanged. No activation, paid execution or automatic training. The one Persona attempt closed for $0.583338 with no further authority. No private inputs, conversations, credentials or ballots belong in this repository.
+
+## Prior decision · Check the earlier study before crediting a gain
 
 December 28, 2026 UTC · Offline only. [Persona aggregate](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/experiments/persona_realism_v1/conversation_progress_20261228.json) · [Owner replay](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/tools/evaluation/conversation_progress.py)
 

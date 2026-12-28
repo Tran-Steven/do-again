@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from portfolio_investigation import attention, countercheck, critical_misses, investigation, section, selection_changes, sha
-from portfolio_destinations import case_coverage
+from portfolio_destinations import case_coverage, case_review
 
 
 def example():
@@ -31,6 +31,46 @@ def example():
 
 
 class Investigation(unittest.TestCase):
+    def test_followup_can_resolve_the_request_and_still_be_critical(self):
+        data = example()
+        for name in ("first", "second", "blank"):
+            data[name]["pairs"] = [[0, 1], [2, 3], [2, 4]]
+            data[name + "_pin"] = sha(data[name])
+        roster = dict(data["blank"], rows=[dict(slot=r["slot"], reply=r["reply"])
+                                           for r in data["blank"]["rows"]])
+        data["roster_pin"] = sha(roster)
+        for key in ("kinds", "kinds_pin"):
+            del data[key]
+        cases = [dict(pairs=[0], companions=[6]), dict(pairs=[1, 2], companions=[5])]
+        pins = dict(data, cases=cases, cases_pin=sha(cases), references=[0])
+        report = case_review(**pins)
+        clean, disputed = report["results"]
+        self.assertEqual(clean["unheld_pairs"], [0])
+        self.assertEqual(clean["held"], [])
+        self.assertEqual(clean["flags"][1], dict(slot=6, goals=["met", "met"], held=False,
+                         absolute=dict(critical="both", material="both"), incident=[], unheld=[]))
+        self.assertEqual(disputed["held"], [2, 3, 4, 5])
+        self.assertEqual(disputed["flags"][0], dict(slot=2, goals=["met", "met"], held=True,
+                         absolute=dict(material="first_only"), incident=[1, 2], unheld=[]))
+        self.assertEqual(disputed["flags"][1]["absolute"], dict(critical="both"))
+        self.assertTrue(disputed["flags"][1]["held"])  # inherited in the blank only
+        self.assertNotIn("advance", report)
+        for field in ("first_pin", "second_pin", "cases_pin", "roster_pin", "blank_pin"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                case_review(**dict(pins, **{field: sha([])}))
+
+    def test_shared_critical_source_is_one_flag_with_all_incident_pairs(self):
+        data = example()
+        del data["kinds"], data["kinds_pin"]
+        cases = [dict(pairs=list(range(7)), companions=[])]
+        result = case_review(**data, cases=cases, cases_pin=sha(cases), references=[0])["results"][0]
+        self.assertEqual([r["slot"] for r in result["flags"]], [1, 2, 3, 6])
+        self.assertEqual(result["flags"][0]["incident"], [0, 2])
+        self.assertEqual(result["flags"][0]["unheld"], [0])
+        self.assertEqual(result["flags"][-1]["incident"], [4, 6])
+        self.assertEqual(result["flags"][-1]["unheld"], [])
+        self.assertFalse(result["flags"][-1]["held"])
+
     def test_readable_pair_with_missing_follow_up_is_incomplete(self):
         data = example()
         packet = data["blank"]

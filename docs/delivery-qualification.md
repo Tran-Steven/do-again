@@ -1,6 +1,6 @@
 # Delivery and wake qualification
 
-**December 28 offline review.** [Check prior alternatives on exact saved results](portfolio-severity.md#current-decision--check-the-earlier-study-before-crediting-a-gain) before interpreting any apparent gains. Keep the current delivery and spending restrictions. This change neither runs a study nor changes the installed service.
+**December 28 offline review.** [Inspect warnings on every turn](portfolio-severity.md) including follow-ups without paired alternatives. [Check earlier successes](portfolio-severity.md#prior-decision--check-the-earlier-study-before-crediting-a-gain) before crediting a gain. The Persona attempt is closed. No new authority, installation or change to delivery.
 
 The original record starts at `c209d143`. [#128](https://github.com/Tran-Steven/do-again/pull/128) carries the source changes after [#126](https://github.com/Tran-Steven/do-again/pull/126) and [#127](https://github.com/Tran-Steven/do-again/pull/127). The [installed canary](macos-execution.md#proposed-one-request-ordinary-chat-canary) remains on hold.
 

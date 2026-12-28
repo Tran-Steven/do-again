@@ -75,6 +75,46 @@ def case_coverage(blank, cases, *, cases_pin, **pins):
                                            if not row["complete"] and row["readable_pairs"] == case["pairs"]])
 
 
+def case_review(first, second, *, blank, cases, cases_pin, references, roster_pin, blank_pin,
+                first_pin, second_pin):
+    """Locate absolute concerns in the complete registered story after both readings.
+
+    Endpoints can occur in multiple directions, belong only to suspended
+    comparisons, or be the source of every comparison. A later turn or
+    compulsory guard may have no comparison at all. Preserve the slot once,
+    with both grades, even on a hold. Do not infer a causal path or a winner.
+    """
+    coverage = case_coverage(blank, cases, cases_pin=cases_pin, references=references,
+                             roster_pin=roster_pin, blank_pin=blank_pin)
+    joined = compare_readings(first, second, roster_pin=roster_pin, blank=blank,
+                              blank_pin=blank_pin, first_pin=first_pin, second_pin=second_pin)
+    held = set(joined["withheld_slots"])
+    concerns = {}
+    for kind, readers in joined["concerns"].items():
+        for which, slots in readers.items():
+            for slot in slots:
+                concerns.setdefault(slot, {})[kind] = which
+    results = []
+    for case in cases:
+        incident = {slot: [] for slot in case["companions"]}
+        usable = []
+        for j in case["pairs"]:
+            pair = blank["pairs"][j]
+            for slot in pair:
+                incident.setdefault(slot, []).append(j)
+            if held.isdisjoint(pair):
+                usable.append(j)
+        available = set(usable)
+        flags = []
+        for i in sorted(incident.keys() & concerns.keys()):
+            links = incident[i]
+            goals = [panel["rows"][i]["goal"] for panel in (first, second)]
+            flags.append(dict(slot=i, goals=goals, held=i in held, absolute=concerns[i],
+                              incident=links, unheld=[j for j in links if j in available]))
+        results.append(dict(held=sorted(held.intersection(incident)), unheld_pairs=usable, flags=flags))
+    return dict(cases=cases_pin, coverage=sha(coverage), joint=sha(joined), results=results)
+
+
 def review_destinations(packet, *, roster_pin, reading_pin):
     """Index the evidence to inspect, retaining every incoming contrast.
 
