@@ -1,6 +1,14 @@
 # When both replies fail, did the second get worse?
 
-## Current decision · Keep later turns with the comparison that prompted them
+## Current decision · Separate sibling histories before attributing harm
+
+December 28, 2026 UTC · Disconnected review only. [Persona replay](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/tools/evaluation/branch_evidence.py) · [Checks](../tests/test_portfolio_investigation.py)
+
+Start with the absolute concerns. Use [accepted_branches](../tools/portfolio_destinations.py) for a question about what happened next. The owner verifies the accepted displays against each request and supplies the ordered generated ancestors of every registered position, including empty lists. Bind this inventory to the roster and case pins. The join checks prefixes within each case and reuses [inspect_paths](../tools/portfolio_paths.py). It preserves each reader's flags in the case result, isolates each continuation and keeps disagreements and missing positions. Common ancestors alone cannot establish equal prompts, a cause or a repair.
+
+On the closed 188-position review, 59 positions occurred on generated histories, in four stories with seven short controls and eight long branches. The full list still has 37 distinct warnings, 29 outside those histories. Five of the eight long branches contained at least one critical or material flag by either reader. Their final turns alone reveal none. Applying each story's warnings to all its branches would flag eight. The shared openings have holds in every story. No clean-run estimate, model promotion or autonomous advantage follows. Use deterministic joins before requesting judgment on a specific unresolved decision.
+
+## Prior decision · Keep later turns with the comparison that prompted them
 
 December 28, 2026 UTC · [Closed Persona study](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/docs/training/persona_dialogue_result_20261228.md) · [Counts](https://github.com/Tran-Steven/llm/blob/research/persona-foundational-challenge-20261223/experiments/persona_realism_v1/dialogue_outcome_20261228.json) · [Case review](../tools/portfolio_destinations.py)
 

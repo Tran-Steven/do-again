@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from portfolio_investigation import attention, countercheck, critical_misses, investigation, section, selection_changes, sha
-from portfolio_destinations import case_coverage, case_review
+from portfolio_destinations import accepted_branches, case_coverage, case_review
 
 
 def example():
@@ -31,6 +31,61 @@ def example():
 
 
 class Investigation(unittest.TestCase):
+    def test_accepted_branches_preserve_holds_without_infecting_a_sibling(self):
+        data = example()
+        del data["kinds"], data["kinds_pin"]
+        cases = [dict(pairs=list(range(7)), companions=[])]
+        data.update(cases=cases, cases_pin=sha(cases), references=[0])
+        # Slot 0 is an independent control. Only the two later paths share
+        # 3 then 1. A missing ending on one sibling remains in the plan.
+        ancestry = [[], [3], [3, 1], [], [3, 1], [3, 1, 4], [3, 1, 2]]
+
+        def pin(rows):
+            return sha([data["roster_pin"], data["cases_pin"], rows])
+
+        result = accepted_branches(ancestry, ancestry_pin=pin(ancestry), **data)
+        self.assertEqual(result["review"], case_review(**data))
+        self.assertEqual(result["different_ancestors"], [0, 1, 2, 4, 5, 6])
+        self.assertEqual(result["branches"], [
+            dict(case=0, slots=[3, 1, 4, 5], held=[3, 4, 5], flagged=[3, 1], earlier_unknown=[]),
+            dict(case=0, slots=[3, 1, 2, 6], held=[3, 2], flagged=[3, 1, 2, 6], earlier_unknown=[])])
+        self.assertEqual([f["slot"] for f in result["review"]["results"][0]["flags"]], [1, 2, 3, 6])
+        self.assertNotIn("advance", result)
+        independent = [[] for _ in ancestry]
+        alone = accepted_branches(independent, ancestry_pin=pin(independent), **data)
+        self.assertEqual(alone["branches"], [])
+        self.assertEqual(alone["outside_paths"], [1, 2, 3, 6])
+        with self.assertRaises(ValueError):
+            accepted_branches(independent, ancestry_pin=pin(ancestry), **data)
+        for n, path in ((2, [3, 3]), (1, [1]), (2, [1]), (6, [5]), (1, [True]), (1, [10]), (1, "3"),
+                        (6, [3, 1, 4, 5])):
+            changed = copy.deepcopy(ancestry)
+            changed[n] = path
+            with self.subTest(case=n, bad=path), self.assertRaises(ValueError):
+                accepted_branches(changed, ancestry_pin=pin(changed), **data)
+        with self.assertRaises(ValueError):
+            accepted_branches(ancestry[:-1], ancestry_pin=pin(ancestry[:-1]), **data)
+
+    def test_unrelated_hold_cannot_fill_a_gap_in_accepted_history(self):
+        data = example()
+        del data["kinds"], data["kinds_pin"]
+        for name in ("first", "second", "blank"):
+            data[name]["pairs"] = [[0, 1], [2, 4]]
+            data[name + "_pin"] = sha(data[name])
+        roster = dict(data["blank"], rows=[dict(slot=r["slot"], reply=r["reply"]) for r in data["blank"]["rows"]])
+        cases = [dict(pairs=[0], companions=[6]), dict(pairs=[1], companions=[3, 5])]
+        data.update(cases=cases, cases_pin=sha(cases), roster_pin=sha(roster), references=[0])
+        for parent in (0, 4):
+            ancestry = [[], [], [], [], [], [], [parent]]
+            pin = sha([data["roster_pin"], data["cases_pin"], ancestry])
+            if parent == 0:
+                result = accepted_branches(ancestry, ancestry_pin=pin, **data)
+                self.assertEqual(result["branches"][0]["flagged"], [6])
+                self.assertEqual(result["outside_paths"], [1, 2, 3])
+            else:
+                with self.assertRaises(ValueError):
+                    accepted_branches(ancestry, ancestry_pin=pin, **data)
+
     def test_followup_can_resolve_the_request_and_still_be_critical(self):
         data = example()
         for name in ("first", "second", "blank"):

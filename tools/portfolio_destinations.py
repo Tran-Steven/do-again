@@ -115,6 +115,69 @@ def case_review(first, second, *, blank, cases, cases_pin, references, roster_pi
     return dict(cases=cases_pin, coverage=sha(coverage), joint=sha(joined), results=results)
 
 
+def accepted_branches(ancestry, *, ancestry_pin, **study):
+    """Join the already verified case review to accepted histories.
+
+    Each slot has an owner-verified ordered list of all earlier generated
+    slots on its path. Keep independent endpoints in the absolute review.
+    This inventory cannot establish equivalent prompts, causes or repairs.
+    """
+    if __package__:
+        from .portfolio_paths import inspect_paths
+    else:
+        from portfolio_paths import inspect_paths
+
+    review = case_review(**study)
+    blank, cases = study["blank"], study["cases"]
+    rows, pairs = blank["rows"], blank["pairs"]
+    if (type(ancestry) is not list or len(ancestry) != len(rows)
+            or sha([study["roster_pin"], review["cases"], ancestry]) != ancestry_pin):
+        raise ValueError("changed ancestry inventory")
+    owner, held, flags = {}, set(), {}
+    for index, (case, result) in enumerate(zip(cases, review["results"], strict=True)):
+        held.update(result["held"])
+        flags.update((flag["slot"], flag) for flag in result["flags"])
+        for slot in [*case["companions"], *(n for j in case["pairs"] for n in pairs[j])]:
+            owner[slot] = index
+    parents, linked = set(), set()
+    for i, path in enumerate(ancestry):
+        if (type(path) is not list or any(type(n) is not int or owner.get(n) != owner[i] for n in path)
+                or i in path or len(set(path)) != len(path)
+                or path and ancestry[path[-1]] != path[:-1]):
+            raise ValueError("inconsistent or foreign accepted history")
+        if path:
+            parents.add(path[-1])
+            linked.update((i, path[-1]))
+
+    # A leaf determines a complete branch. Never count a prefix again as
+    # a short, successful conversation or distribute a warning to siblings.
+    plan = [dict(history="accepted", slots=[*ancestry[i], i], returns=[]) for i in sorted(linked-parents)]
+    coded = []
+    for i in sorted(linked):
+        path = ancestry[i]
+        reply = rows[i]["reply"]
+        if reply is None:
+            status = "blocked" if path and rows[path[-1]]["reply"] is None else "missing"
+        else:
+            status = "disputed" if i in held else "read"
+        issues = sorted(flags[i]["absolute"]) if i in flags else []
+        coded.append(dict(slot=i, output=reply, previous=path[-1] if path else None,
+                          status=status, issues=issues, concerns=[]))
+    # Both derived inputs come from the two sealed readings and the bound
+    # inventory. The full case result retains each warning's reader and goal.
+    linked_review = (inspect_paths(plan, coded, plan_pin=sha(plan), reading_pin=sha(coded))
+                     if plan else None)
+    branches = []
+    if linked_review:
+        for path, result in zip(plan, linked_review["paths"], strict=True):
+            slots = path["slots"]
+            branches.append(dict(case=owner[slots[0]], slots=slots, held=result["holds"],
+                                 flagged=result["adverse"], earlier_unknown=result["earlier_unknown"]))
+    return dict(review=review, ancestry=ancestry_pin, linked=sha(linked_review), branches=branches,
+                outside_paths=sorted(flags.keys()-linked),
+                different_ancestors=[j for j, (a, b) in enumerate(pairs) if ancestry[a] != ancestry[b]])
+
+
 def review_destinations(packet, *, roster_pin, reading_pin):
     """Index the evidence to inspect, retaining every incoming contrast.
 
